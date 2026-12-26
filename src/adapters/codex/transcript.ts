@@ -1,0 +1,534 @@
+/**
+ * Codex local rollout transcript parser & discovery.
+ *
+ * Verified against `openai/codex` (`codex-rs/rollout/`, `codex-rs/history/src/rollout_payload.rs`,
+ * `codex-rs/protocol/src/{protocol.rs,models.rs}`):
+ * - Rollout path: `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<timestamp>-<thread_id>[_<rollout_id>].jsonl[.zst]`
+ * - Real human inputs come strictly from `event_msg` (`user_message` or
+ *   `item_completed` `UserMessage`), NEVER raw `response_item` `role: "user"`
+ *   (which includes `<environment_context>`, skills, hook prompts, delegations,
+ *   and automations).
+ * - Assistant final replies prefer `phase === "final_answer"` (`MessagePhase`),
+ *   falling back to `turn_complete.last_agent_message` or the last non-commentary
+ *   assistant text in the turn. Reasoning and tool outputs are strictly excluded.
+ */
+
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import type { VisibleTurn } from "../../core/index.ts";
+import { deriveProjectIdentity } from "../../core/index.ts";
+import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
+import { resolveCodexHome } from "./protocol.ts";
+
+export type ZstdDecompressFn = (filePath: string) => string;
+
+export interface CodexTranscriptParseOptions extends TranscriptParseOptions {
+  zstdDecompress?: ZstdDecompressFn;
+}
+
+export interface CodexDiscoverOptions {
+  codexHome?: string;
+  env?: NodeJS.ProcessEnv;
+  projectRoot?: string;
+  limit?: number;
+}
+
+const DEFAULT_ZSTD_MAX_BUFFER = 64 * 1024 * 1024;
+const ROLLOUT_FILE_RE = /^rollout-.*\.jsonl(?:\.zst)?$/;
+
+function defaultZstdDecompress(filePath: string): string {
+  return execFileSync("zstd", ["-dc", filePath], {
+    encoding: "utf8",
+    maxBuffer: DEFAULT_ZSTD_MAX_BUFFER,
+    timeout: 10_000,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function extractTextFromContent(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const item of content) {
+    if (typeof item === "string") {
+      parts.push(item);
+      continue;
+    }
+    if (!isRecord(item)) continue;
+    const type = item.type;
+    // Only visible text items; exclude reasoning, tool calls, images, etc.
+    if (
+      (type === "output_text" || type === "input_text" || type === "text") &&
+      typeof item.text === "string"
+    ) {
+      parts.push(item.text);
+    }
+  }
+  return parts.join("");
+}
+
+function extractSessionIdFromFilename(filePath: string): string {
+  const name = basename(filePath)
+    .replace(/\.zst$/, "")
+    .replace(/\.jsonl$/, "");
+  const match = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([^_]+)/.exec(name);
+  return match?.[1] ?? name;
+}
+
+interface PendingAssistantCandidate {
+  text: string;
+  phase: "final_answer" | "partial_answer" | "commentary" | "unknown";
+  messageIndex: number;
+  recordId?: string;
+  timestamp?: string;
+}
+
+interface RawTurnBucket {
+  user?: {
+    text: string;
+    messageIndex: number;
+    recordId?: string;
+    timestamp?: string;
+  };
+  assistants: PendingAssistantCandidate[];
+  turnCompleteLastMessage?: {
+    text: string;
+    messageIndex: number;
+    recordId?: string;
+    timestamp?: string;
+  };
+}
+
+function normalizePhase(raw: unknown): PendingAssistantCandidate["phase"] {
+  if (raw === "final_answer" || raw === "finalAnswer") return "final_answer";
+  if (raw === "partial_answer" || raw === "partialAnswer") return "partial_answer";
+  if (raw === "commentary") return "commentary";
+  return "unknown";
+}
+
+function selectBestAssistantCandidate(
+  bucket: RawTurnBucket,
+): { text: string; messageIndex: number; recordId?: string; timestamp?: string } | null {
+  // Priority 1: latest explicit `phase === "final_answer"`
+  for (let i = bucket.assistants.length - 1; i >= 0; i--) {
+    const candidate = bucket.assistants[i];
+    if (candidate && candidate.phase === "final_answer" && candidate.text.trim().length > 0) {
+      return candidate;
+    }
+  }
+  // Priority 2: TurnComplete.last_agent_message
+  if (
+    bucket.turnCompleteLastMessage &&
+    bucket.turnCompleteLastMessage.text.trim().length > 0
+  ) {
+    return bucket.turnCompleteLastMessage;
+  }
+  // Priority 3: latest non-commentary assistant text
+  for (let i = bucket.assistants.length - 1; i >= 0; i--) {
+    const candidate = bucket.assistants[i];
+    if (candidate && candidate.phase !== "commentary" && candidate.text.trim().length > 0) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Parse a Codex rollout `.jsonl` or `.jsonl.zst` file into deterministic
+ * visible turns (real human inputs and final assistant replies only).
+ */
+export async function parseCodexTranscript(
+  transcriptPath: string,
+  options: CodexTranscriptParseOptions = {},
+): Promise<TranscriptParseResult> {
+  const warnings: string[] = [];
+  const afterLastCompaction = options.afterLastCompaction ?? true;
+  let sessionId = extractSessionIdFromFilename(transcriptPath);
+  let cwd: string | undefined;
+  let model: string | undefined;
+  let lastRecordId: string | undefined;
+
+  let rawContent: string;
+  try {
+    if (transcriptPath.endsWith(".zst")) {
+      const decompress = options.zstdDecompress ?? defaultZstdDecompress;
+      try {
+        rawContent = decompress(transcriptPath);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(
+          `Failed to decompress .jsonl.zst rollout (ensure 'zstd' CLI is installed): ${msg}`,
+        );
+        return {
+          agent: "codex",
+          sessionId,
+          turns: [],
+          lastAssistantReply: null,
+          totalRecordsParsed: 0,
+          compacted: false,
+          warnings,
+        };
+      }
+    } else {
+      rawContent = readFileSync(transcriptPath, "utf8");
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    warnings.push(`Failed to read Codex rollout file: ${msg}`);
+    return {
+      agent: "codex",
+      sessionId,
+      turns: [],
+      lastAssistantReply: null,
+      totalRecordsParsed: 0,
+      compacted: false,
+      warnings,
+    };
+  }
+
+  const lines = rawContent.split(/\r?\n/);
+  const parsedLines: Array<{ lineIndex: number; obj: Record<string, unknown> }> = [];
+  let lastCompactionLineIdx = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]?.trim();
+    if (!rawLine) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawLine);
+    } catch {
+      warnings.push(`Skipped malformed JSONL line ${i + 1}`);
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    parsedLines.push({ lineIndex: i, obj: parsed });
+
+    const type = parsed.type;
+    const payload = isRecord(parsed.payload) ? parsed.payload : undefined;
+
+    if (type === "session_meta" && payload) {
+      if (typeof payload.id === "string" && payload.id) {
+        sessionId = payload.id;
+      } else if (typeof payload.session_id === "string" && payload.session_id) {
+        sessionId = payload.session_id;
+      }
+      if (typeof payload.cwd === "string" && payload.cwd) {
+        cwd = payload.cwd;
+      }
+    } else if (type === "turn_context" && payload) {
+      if (typeof payload.model === "string" && payload.model) {
+        model = payload.model;
+      }
+      if (typeof payload.cwd === "string" && payload.cwd) {
+        cwd = payload.cwd;
+      }
+      if (typeof payload.turn_id === "string" && payload.turn_id) {
+        lastRecordId = payload.turn_id;
+      }
+    } else if (type === "compacted") {
+      lastCompactionLineIdx = parsedLines.length - 1;
+    } else if (
+      type === "event_msg" &&
+      payload &&
+      payload.type === "context_compacted"
+    ) {
+      lastCompactionLineIdx = parsedLines.length - 1;
+    }
+
+    if (typeof parsed.ordinal === "number") {
+      lastRecordId = `ord:${parsed.ordinal}`;
+    } else if (
+      type === "event_msg" &&
+      payload &&
+      typeof payload.turn_id === "string" &&
+      payload.turn_id
+    ) {
+      lastRecordId = payload.turn_id;
+    }
+  }
+
+  const compacted = lastCompactionLineIdx >= 0;
+  const startOffset =
+    afterLastCompaction && compacted ? lastCompactionLineIdx + 1 : 0;
+
+  const buckets: RawTurnBucket[] = [];
+  const ensureCurrentBucket = (): RawTurnBucket => {
+    let current = buckets[buckets.length - 1];
+    if (!current) {
+      current = { assistants: [] };
+      buckets.push(current);
+    }
+    return current;
+  };
+
+  for (let idx = startOffset; idx < parsedLines.length; idx++) {
+    const entry = parsedLines[idx];
+    if (!entry) continue;
+    const { lineIndex, obj } = entry;
+    const type = obj.type;
+    const payload = isRecord(obj.payload) ? obj.payload : undefined;
+    if (!payload) continue;
+    const timestamp = typeof obj.timestamp === "string" ? obj.timestamp : undefined;
+    const ordinalId =
+      typeof obj.ordinal === "number" ? `ord:${obj.ordinal}` : undefined;
+
+    if (type === "event_msg") {
+      const eventType = payload.type;
+
+      // Real human user message (Legacy mode)
+      if (eventType === "user_message" && typeof payload.message === "string") {
+        const text = payload.message.trim();
+        if (text.length > 0) {
+          buckets.push({
+            user: {
+              text,
+              messageIndex: lineIndex,
+              recordId:
+                typeof payload.client_id === "string"
+                  ? payload.client_id
+                  : ordinalId,
+              timestamp,
+            },
+            assistants: [],
+          });
+        }
+        continue;
+      }
+
+      // Paginated mode item_completed events
+      if (eventType === "item_completed" && isRecord(payload.item)) {
+        const item = payload.item;
+        const itemType = item.type;
+        if (itemType === "user_message" || itemType === "userMessage") {
+          const text = (
+            typeof item.message === "string"
+              ? item.message
+              : extractTextFromContent(item.content)
+          ).trim();
+          if (text.length > 0) {
+            buckets.push({
+              user: {
+                text,
+                messageIndex: lineIndex,
+                recordId:
+                  typeof item.id === "string" ? item.id : ordinalId,
+                timestamp,
+              },
+              assistants: [],
+            });
+          }
+          continue;
+        }
+        if (itemType === "agent_message" || itemType === "agentMessage") {
+          const text = (
+            typeof item.message === "string"
+              ? item.message
+              : extractTextFromContent(item.content)
+          ).trim();
+          if (text.length > 0) {
+            ensureCurrentBucket().assistants.push({
+              text,
+              phase: normalizePhase(item.phase),
+              messageIndex: lineIndex,
+              recordId: typeof item.id === "string" ? item.id : ordinalId,
+              timestamp,
+            });
+          }
+          continue;
+        }
+        continue;
+      }
+
+      // Legacy assistant message event
+      if (eventType === "agent_message" && typeof payload.message === "string") {
+        const text = payload.message.trim();
+        if (text.length > 0) {
+          ensureCurrentBucket().assistants.push({
+            text,
+            phase: normalizePhase(payload.phase),
+            messageIndex: lineIndex,
+            recordId: ordinalId,
+            timestamp,
+          });
+        }
+        continue;
+      }
+
+      // Turn completion fallback (`last_agent_message`)
+      if (
+        (eventType === "turn_complete" || eventType === "task_complete") &&
+        typeof payload.last_agent_message === "string"
+      ) {
+        const text = payload.last_agent_message.trim();
+        if (text.length > 0) {
+          ensureCurrentBucket().turnCompleteLastMessage = {
+            text,
+            messageIndex: lineIndex,
+            recordId:
+              typeof payload.turn_id === "string" ? payload.turn_id : ordinalId,
+            timestamp,
+          };
+        }
+        continue;
+      }
+      continue;
+    }
+
+    // Raw response_item: ONLY extract assistant visible text messages (with phase),
+    // NEVER treat response_item role:"user"/"developer" as human input, and
+    // NEVER include reasoning or tool calls.
+    if (type === "response_item") {
+      if (payload.type === "message" && payload.role === "assistant") {
+        const text = extractTextFromContent(payload.content).trim();
+        if (text.length > 0) {
+          ensureCurrentBucket().assistants.push({
+            text,
+            phase: normalizePhase(payload.phase),
+            messageIndex: lineIndex,
+            recordId: typeof payload.id === "string" ? payload.id : ordinalId,
+            timestamp,
+          });
+        }
+      }
+    }
+  }
+
+  const turns: VisibleTurn[] = [];
+  let lastAssistantReply: string | null = null;
+
+  for (const bucket of buckets) {
+    if (bucket.user) {
+      turns.push({
+        turnIndex: turns.length,
+        messageIndex: bucket.user.messageIndex,
+        recordId: bucket.user.recordId,
+        role: "user",
+        text: bucket.user.text,
+        provenance: "human_direct",
+        timestamp: bucket.user.timestamp,
+      });
+    }
+
+    const bestAssistant = selectBestAssistantCandidate(bucket);
+    if (bestAssistant) {
+      turns.push({
+        turnIndex: turns.length,
+        messageIndex: bestAssistant.messageIndex,
+        recordId: bestAssistant.recordId,
+        role: "assistant",
+        text: bestAssistant.text,
+        provenance: "system_synthetic",
+        timestamp: bestAssistant.timestamp,
+      });
+      lastAssistantReply = bestAssistant.text;
+    }
+  }
+
+  let slicedTurns = turns;
+  if (
+    options.maxTurns !== undefined &&
+    options.maxTurns >= 0 &&
+    turns.length > options.maxTurns
+  ) {
+    slicedTurns = turns
+      .slice(turns.length - options.maxTurns)
+      .map((turn, idx) => ({ ...turn, turnIndex: idx }));
+  }
+
+  return {
+    agent: "codex",
+    sessionId,
+    cwd,
+    model,
+    turns: slicedTurns,
+    lastAssistantReply,
+    lastRecordId,
+    totalRecordsParsed: parsedLines.length,
+    compacted,
+    warnings,
+  };
+}
+
+function peekRolloutSessionCwd(filePath: string): string | null {
+  if (filePath.endsWith(".zst")) return null;
+  try {
+    const content = readFileSync(filePath, "utf8");
+    const firstNewline = content.indexOf("\n");
+    const firstLine = (firstNewline === -1 ? content : content.slice(0, firstNewline)).trim();
+    if (!firstLine) return null;
+    const parsed: unknown = JSON.parse(firstLine);
+    if (!isRecord(parsed) || parsed.type !== "session_meta" || !isRecord(parsed.payload)) {
+      return null;
+    }
+    return typeof parsed.payload.cwd === "string" ? parsed.payload.cwd : null;
+  } catch {
+    return null;
+  }
+}
+
+function walkRolloutFiles(dir: string, acc: Array<{ path: string; mtimeMs: number }>): void {
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry);
+    let stat;
+    try {
+      stat = statSync(full);
+    } catch {
+      continue;
+    }
+    if (stat.isDirectory()) {
+      walkRolloutFiles(full, acc);
+    } else if (stat.isFile() && ROLLOUT_FILE_RE.test(entry)) {
+      acc.push({ path: full, mtimeMs: stat.mtimeMs });
+    }
+  }
+}
+
+/**
+ * Discover Codex local rollout files under `$CODEX_HOME/sessions/`, sorted
+ * newest-first, optionally filtered to a canonical `projectRoot`.
+ */
+export async function discoverCodexTranscripts(
+  options: CodexDiscoverOptions = {},
+): Promise<string[]> {
+  const codexHome = options.codexHome
+    ? resolve(options.codexHome)
+    : resolveCodexHome(options.env);
+  const sessionsDir = join(codexHome, "sessions");
+  if (!existsSync(sessionsDir)) return [];
+
+  const found: Array<{ path: string; mtimeMs: number }> = [];
+  walkRolloutFiles(sessionsDir, found);
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const targetProjectKey = options.projectRoot
+    ? deriveProjectIdentity(options.projectRoot).projectKey
+    : null;
+
+  const results: string[] = [];
+  const limit = options.limit ?? 100;
+
+  for (const item of found) {
+    if (targetProjectKey) {
+      const fileCwd = peekRolloutSessionCwd(item.path);
+      if (fileCwd) {
+        const key = deriveProjectIdentity(fileCwd).projectKey;
+        if (key !== targetProjectKey) continue;
+      }
+    }
+    results.push(item.path);
+    if (results.length >= limit) break;
+  }
+
+  return results;
+}

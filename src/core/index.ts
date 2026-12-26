@@ -1,0 +1,9 @@
+/**
+ * Barrel exports for `tab-intent` core contracts and pure utilities.
+ */
+
+export * from "./types.ts";
+export * from "./config.ts";
+export * from "./project.ts";
+export * from "./security.ts";
+export * from "./tokens.ts";

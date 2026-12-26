@@ -1,0 +1,1290 @@
+/**
+ * Loadable native Pi Extension (`tab-intent/pi-extension`) following upstream
+ * `earendil-works/pi` (`@earendil-works/pi-coding-agent` v1.12.x) Extension API.
+ *
+ * Zero runtime dependencies: structurally typed against Pi's host interfaces so
+ * Pi loads this file directly via `jiti` (`settings.json` `extensions` or
+ * `pi -e dist/adapters/pi/extension.js`) and tests can drive it with a mock Pi host.
+ *
+ * Key verified invariants (see `docs/research/codex-and-pi.md` & `oh-my-pi#22767`):
+ * 1. NEVER triggers on `agent_end` (fires before auto-retry, auto-compaction,
+ *    and queued steering/follow-up drain). V1 hooks `agent_settled` ONLY when
+ *    `!event.aborted && ctx.isIdle()`.
+ * 2. V2 opt-in continuation hooks `agent_before_settle` (`{ entries, continue: true }`)
+ *    strictly when an explicit `v2Gate` approves.
+ * 3. Solves `can1357/oh-my-pi#22767`: captures the exact post-transform
+ *    `AgentMessage[]` non-destructively in `context_with_system` (preserving
+ *    in-band `SystemMessage` sections, `toolsAdded`/`toolsRemoved`, runtime
+ *    control messages, and post-compaction checkpoints), appends the finalized
+ *    `AssistantMessage` from `message_end`, runs `convertToLlm`, appends the
+ *    Form A prediction `UserMessage`, and calls `ctx.modelRegistry.streamSimple`
+ *    directly — bypassing `Agent` for 100% zero tool execution & zero recursion.
+ * 4. Cache-preserving options: `sessionId`, `disableContinuation: true`,
+ *    `transport: "sse"` for `openai-codex-responses` (protects WS continuation),
+ *    matching `reasoning: ctx.thinkingLevel`, omitted `toolChoice`, and NO
+ *    `maxTokens` cap on non-adaptive Anthropic budget-thinking models.
+ */
+
+import { performance } from "node:perf_hooks";
+import type { CacheMetrics } from "../../core/index.ts";
+import { deriveProjectIdentity } from "../../core/index.ts";
+import type { BranchPredictionResponse, StopEventContext } from "../types.ts";
+
+// ---------------------------------------------------------------------------
+// Structural Pi Host Interfaces (compatible with @earendil-works/pi-coding-agent)
+// ---------------------------------------------------------------------------
+
+export interface PiTextContent {
+  type: "text";
+  text: string;
+  textSignature?: string;
+}
+
+export interface PiImageContent {
+  type: "image";
+  data: string;
+  mimeType: string;
+}
+
+export interface PiThinkingContent {
+  type: "thinking";
+  thinking: string;
+  thinkingSignature?: string;
+  redacted?: boolean;
+}
+
+export interface PiToolCallContent {
+  type: "toolCall";
+  id: string;
+  name: string;
+  arguments: Record<string, unknown>;
+  thoughtSignature?: string;
+  namespace?: string;
+}
+
+export type PiContentBlock =
+  | PiTextContent
+  | PiImageContent
+  | PiThinkingContent
+  | PiToolCallContent;
+
+export interface PiUsageCost {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  total: number;
+}
+
+export interface PiUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cacheWrite1h?: number;
+  reasoning?: number;
+  totalTokens: number;
+  cost?: PiUsageCost;
+}
+
+export interface PiSystemMessage {
+  role: "system";
+  content: string | PiTextContent[];
+  sections?: Record<string, string | null>;
+  toolsAdded?: unknown[];
+  toolsRemoved?: unknown[];
+  timestamp: number;
+}
+
+export interface PiUserMessage {
+  role: "user";
+  content: string | Array<PiTextContent | PiImageContent>;
+  timestamp: number;
+}
+
+export type PiStopReason =
+  | "pending"
+  | "stop"
+  | "length"
+  | "toolUse"
+  | "error"
+  | "aborted"
+  | "deferred";
+
+export interface PiAssistantMessage {
+  role: "assistant";
+  content: Array<PiTextContent | PiThinkingContent | PiToolCallContent>;
+  api?: string;
+  provider?: string;
+  model?: string;
+  responseModel?: string;
+  responseId?: string;
+  thinkingLevel?: string;
+  usage?: PiUsage;
+  stopReason: PiStopReason;
+  errorMessage?: string;
+  timestamp: number;
+}
+
+export interface PiToolResultMessage {
+  role: "toolResult";
+  toolCallId: string;
+  toolName: string;
+  content: Array<PiTextContent | PiImageContent>;
+  isError: boolean;
+  timestamp: number;
+}
+
+export interface PiBashExecutionMessage {
+  role: "bashExecution";
+  command: string;
+  output: string;
+  exitCode: number | undefined;
+  cancelled: boolean;
+  truncated: boolean;
+  fullOutputPath?: string;
+  fullOutputError?: string;
+  excludeFromContext?: boolean;
+  timestamp: number;
+}
+
+export interface PiCustomMessage {
+  role: "custom";
+  customType: string;
+  content: string | Array<PiTextContent | PiImageContent>;
+  display: boolean;
+  details?: unknown;
+  timestamp: number;
+}
+
+export interface PiBranchSummaryMessage {
+  role: "branchSummary";
+  summary: string;
+  fromId: string | null;
+  timestamp: number;
+}
+
+export interface PiCompactionSummaryMessage {
+  role: "compactionSummary";
+  summary: string;
+  tokensBefore: number;
+  timestamp: number;
+}
+
+export type PiAgentMessage =
+  | PiSystemMessage
+  | PiUserMessage
+  | PiAssistantMessage
+  | PiToolResultMessage
+  | PiBashExecutionMessage
+  | PiCustomMessage
+  | PiBranchSummaryMessage
+  | PiCompactionSummaryMessage;
+
+export type PiLlmMessage =
+  | PiSystemMessage
+  | PiUserMessage
+  | PiAssistantMessage
+  | PiToolResultMessage;
+
+export interface PiModel {
+  id: string;
+  provider: string;
+  api: string;
+  reasoning?: boolean;
+  compat?: {
+    forceAdaptiveThinking?: boolean;
+    [key: string]: unknown;
+  };
+}
+
+export interface PiStreamContext {
+  systemPrompt?: string;
+  messages: PiLlmMessage[];
+  tools?: unknown[];
+}
+
+export interface PiSimpleStreamOptions {
+  sessionId?: string;
+  disableContinuation?: boolean;
+  transport?: "auto" | "sse" | "websocket";
+  reasoning?: string;
+  cacheRetention?: "none" | "short" | "long";
+  maxTokens?: number;
+  maxRetries?: number;
+  signal?: AbortSignal;
+  toolChoice?: unknown;
+}
+
+export interface PiAssistantMessageEventStream {
+  result(): Promise<PiAssistantMessage>;
+}
+
+export interface PiModelRegistry {
+  streamSimple(
+    model: PiModel,
+    context: PiStreamContext,
+    options?: PiSimpleStreamOptions,
+  ): PiAssistantMessageEventStream;
+}
+
+export interface PiSessionProjection {
+  entries: unknown[];
+  messages: PiAgentMessage[];
+}
+
+export interface PiSessionManager {
+  getCwd(): string;
+  getSessionId(): string;
+  getSessionFile(): string | undefined;
+  getLeafId(): string | null;
+  getBranch(): unknown[];
+  buildSessionProjection(): PiSessionProjection;
+}
+
+export interface PiExtensionUIContext {
+  notify?(message: string, level?: "info" | "warning" | "error"): void;
+  setStatus?(id: string, text: string | undefined): void;
+  setWidget?(id: string, lines: string[] | undefined): void;
+  setEditorText?(text: string): void;
+}
+
+export interface PiExtensionContext {
+  cwd: string;
+  mode?: "tui" | "rpc" | "json" | "print";
+  hasUI?: boolean;
+  model: PiModel | undefined;
+  thinkingLevel?: string;
+  sessionManager: PiSessionManager;
+  modelRegistry: PiModelRegistry;
+  isIdle(): boolean;
+  ui?: PiExtensionUIContext;
+}
+
+export interface PiBoundaryDraftEntry {
+  type: "custom" | "custom_message" | "context_edit" | "compaction";
+  customType?: string;
+  content?: string | Array<PiTextContent | PiImageContent>;
+  display?: boolean;
+  details?: unknown;
+  [key: string]: unknown;
+}
+
+export interface PiAgentBeforeSettleEvent {
+  type: "agent_before_settle";
+  outcome: "completed" | "aborted" | "error";
+  entries: PiBoundaryDraftEntry[];
+  continue: boolean;
+}
+
+export interface PiAgentSettledEvent {
+  type: "agent_settled";
+  aborted: boolean;
+}
+
+export interface PiContextWithSystemEvent {
+  type: "context_with_system";
+  messages: PiAgentMessage[];
+}
+
+export interface PiMessageEndEvent {
+  type: "message_end";
+  message: PiAgentMessage;
+}
+
+export type PiEventHandler = (
+  event: Record<string, unknown>,
+  ctx: PiExtensionContext,
+) => unknown;
+
+export interface PiUsageRecordInput {
+  kind: string;
+  provider: string;
+  model: string;
+  usage: PiUsage;
+  note?: string;
+}
+
+export interface PiExtensionAPI {
+  on(event: string, handler: PiEventHandler): void;
+  appendUsage?(record: PiUsageRecordInput): void;
+  registerShortcut?(
+    key: string,
+    options: { description?: string; handler: (ctx: PiExtensionContext) => void | Promise<void> },
+  ): void;
+}
+
+// ---------------------------------------------------------------------------
+// Live Handle & Runtime Bridge Contracts
+// ---------------------------------------------------------------------------
+
+export const PI_LIVE_HANDLE_BRAND = "tab-intent:pi-live-handle" as const;
+
+export interface PiLivePredictionHandle {
+  readonly brand: typeof PI_LIVE_HANDLE_BRAND;
+  readonly ctx: PiExtensionContext;
+  readonly pi: PiExtensionAPI;
+  readonly baseLeafId: string | null;
+  readonly baseModelId: string;
+  readonly baseProvider: string;
+  /** Exact post-transform messages captured from `context_with_system` (solves `oh-my-pi#22767`). */
+  readonly capturedContextMessages: PiAgentMessage[] | null;
+  readonly lastAssistantMessage: PiAssistantMessage | null;
+  readonly convertToLlm?: (messages: PiAgentMessage[]) => PiLlmMessage[];
+  readonly recordUsageInPi?: boolean;
+  /** AbortController cancelled immediately on `input`, `agent_start`, `session_before_*`, etc. */
+  readonly mutationController: AbortController;
+}
+
+export interface PiV2GateDecision {
+  approved: boolean;
+  prompt?: string;
+  reason?: string;
+}
+
+export interface TabPiExtensionDeps {
+  /** Build the Form A appended prediction prompt when `agent_settled` fires. */
+  buildPredictionPrompt?: (
+    stopEvent: StopEventContext,
+    handle: PiLivePredictionHandle,
+  ) => Promise<string | null> | string | null;
+  /** Callback invoked with the completed Form A branch prediction response. */
+  onPredictionReady?: (
+    response: BranchPredictionResponse,
+    stopEvent: StopEventContext,
+    handle: PiLivePredictionHandle,
+  ) => Promise<void> | void;
+  /** Optional raw hook called on `agent_settled` (allows `tab` CLI/engine orchestration). */
+  onSettled?: (
+    stopEvent: StopEventContext,
+    handle: PiLivePredictionHandle,
+  ) => Promise<void> | void;
+  /** Optional V2 opt-in continuation gate invoked on `agent_before_settle` (disabled when omitted). */
+  v2Gate?: (
+    event: PiAgentBeforeSettleEvent,
+    ctx: PiExtensionContext,
+    handle: PiLivePredictionHandle,
+  ) => Promise<PiV2GateDecision> | PiV2GateDecision;
+  /** Optional override for converting `AgentMessage[]` -> `LlmMessage[]`. */
+  convertToLlm?: (messages: PiAgentMessage[]) => PiLlmMessage[];
+  /** Timeout for speculative prediction streamSimple call (default 30_000 ms). */
+  timeoutMs?: number;
+  /** Optional maxTokens cap for models where capping does not break prompt cache. */
+  maxTokens?: number;
+  /** Whether to record prediction token usage into Pi via `pi.appendUsage()` (default false). */
+  recordUsageInPi?: boolean;
+  /** Optional environment override for default TabOrchestrator bootstrap (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv;
+  /** Disable lazy default `TabOrchestrator` bootstrap when `onSettled`/`buildPredictionPrompt` are omitted. */
+  disableDefaultBootstrap?: boolean;
+}
+
+export interface TabPiExtensionController {
+  /** Abort any currently active speculative prediction. */
+  abortActivePrediction(): void;
+  /** Inspect whether an in-process prediction is currently running. */
+  isPredicting(): boolean;
+  /** Wait for the most recently started background `agent_settled` task (helpful in tests). */
+  waitForPendingPrediction(): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// Pure Helpers: `convertToLlm`, Cache Options, Usage Metrics
+// ---------------------------------------------------------------------------
+
+const COMPACTION_SUMMARY_PREFIX =
+  "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+const COMPACTION_SUMMARY_SUFFIX = "\n</summary>";
+const BRANCH_SUMMARY_PREFIX =
+  "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
+const BRANCH_SUMMARY_SUFFIX = "</summary>";
+
+function bashExecutionToText(msg: PiBashExecutionMessage): string {
+  let text = `Ran \`${msg.command}\`\n`;
+  if (msg.output) {
+    text += `\`\`\`\n${msg.output}\n\`\`\``;
+  } else {
+    text += "(no output)";
+  }
+  if (msg.cancelled) {
+    text += "\n\n(command cancelled)";
+  } else if (msg.exitCode !== null && msg.exitCode !== undefined && msg.exitCode !== 0) {
+    text += `\n\nCommand exited with code ${msg.exitCode}`;
+  }
+  if (msg.truncated) {
+    const note = msg.fullOutputPath
+      ? `Output truncated. Full output: ${msg.fullOutputPath}`
+      : msg.fullOutputError
+        ? `Output truncated. Could not save the full output: ${msg.fullOutputError}`
+        : "Output truncated";
+    text += `\n\n[${note}]`;
+  }
+  return text;
+}
+
+/**
+ * Pure zero-dependency implementation of Pi's `convertToLlm`
+ * (`packages/coding-agent/src/core/messages.ts`), preserving in-band
+ * `SystemMessage`s (with `sections`, `toolsAdded`, `toolsRemoved`) verbatim.
+ */
+export function convertPiAgentMessagesToLlm(
+  messages: readonly PiAgentMessage[],
+): PiLlmMessage[] {
+  const result: PiLlmMessage[] = [];
+  for (const m of messages) {
+    switch (m.role) {
+      case "bashExecution": {
+        if (m.excludeFromContext) break;
+        result.push({
+          role: "user",
+          content: [{ type: "text", text: bashExecutionToText(m) }],
+          timestamp: m.timestamp,
+        });
+        break;
+      }
+      case "custom": {
+        const content =
+          typeof m.content === "string"
+            ? [{ type: "text" as const, text: m.content }]
+            : m.content;
+        result.push({
+          role: "user",
+          content,
+          timestamp: m.timestamp,
+        });
+        break;
+      }
+      case "branchSummary": {
+        result.push({
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `${BRANCH_SUMMARY_PREFIX}${m.summary}${BRANCH_SUMMARY_SUFFIX}`,
+            },
+          ],
+          timestamp: m.timestamp,
+        });
+        break;
+      }
+      case "compactionSummary": {
+        result.push({
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: `${COMPACTION_SUMMARY_PREFIX}${m.summary}${COMPACTION_SUMMARY_SUFFIX}`,
+            },
+          ],
+          timestamp: m.timestamp,
+        });
+        break;
+      }
+      case "system":
+      case "user":
+      case "assistant":
+      case "toolResult": {
+        result.push(m);
+        break;
+      }
+      default: {
+        // Tolerate unknown extension-augmented message roles cleanly.
+        break;
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Per `packages/ai/src/cache-warming.ts:62-70`: Anthropic's budget-based thinking
+ * (Claude models without `compat.forceAdaptiveThinking === true`) derives
+ * `budget_tokens` from `max_tokens`, and Anthropic keys the prompt cache on
+ * `budget_tokens`. Capping `maxTokens` on such models busts the KV-Cache!
+ */
+export function isNonAdaptiveAnthropicBudgetThinking(
+  model: PiModel,
+  reasoning: string | undefined,
+): boolean {
+  if (model.api !== "anthropic-messages") return false;
+  if (!reasoning || reasoning === "off") return false;
+  return model.compat?.forceAdaptiveThinking !== true;
+}
+
+/**
+ * Build cache-preserving `PiSimpleStreamOptions` for an in-process side prediction.
+ *
+ * - Passes `sessionId` for prompt-cache affinity (`prompt_cache_key` / Anthropic).
+ * - Passes `disableContinuation: true` so Anthropic message threads (`prepareThreadRequest`)
+ *   do not mutate the main session's server-side cursor.
+ * - Forces `transport: "sse"` for `openai-codex-responses` because Pi's
+ *   `openai-codex-responses.ts` does not check `disableContinuation` and would
+ *   otherwise collide on the main session's WebSocket `previous_response_id`.
+ * - Preserves `reasoning: thinkingLevel` and omits `toolChoice`.
+ * - Omits `maxTokens` on non-adaptive Anthropic budget-thinking models.
+ */
+export function buildPiSideStreamOptions(params: {
+  model: PiModel;
+  sessionId: string;
+  thinkingLevel?: string;
+  signal: AbortSignal;
+  maxTokens?: number;
+}): PiSimpleStreamOptions {
+  const options: PiSimpleStreamOptions = {
+    sessionId: params.sessionId,
+    disableContinuation: true,
+    maxRetries: 0,
+    signal: params.signal,
+  };
+
+  if (params.model.api === "openai-codex-responses") {
+    options.transport = "sse";
+  }
+
+  if (params.thinkingLevel !== undefined) {
+    options.reasoning = params.thinkingLevel;
+  }
+
+  if (
+    params.maxTokens !== undefined &&
+    params.maxTokens > 0 &&
+    !isNonAdaptiveAnthropicBudgetThinking(params.model, params.thinkingLevel)
+  ) {
+    options.maxTokens = params.maxTokens;
+  }
+
+  // Deliberately omit `toolChoice` so tool declarations and tool_choice match
+  // the main turn's KV-Cache prefix; zero tool execution is guaranteed because
+  // `streamSimple` runs outside Pi's `Agent` tool loop.
+  return options;
+}
+
+/** Extract visible text from a Pi `AssistantMessage`, ignoring thinking and toolCall blocks. */
+export function extractPiAssistantText(message: PiAssistantMessage): string {
+  const parts: string[] = [];
+  for (const block of message.content) {
+    if (block.type === "text" && typeof block.text === "string") {
+      parts.push(block.text);
+    }
+  }
+  return parts.join("");
+}
+
+/** Check whether a Pi `AssistantMessage` attempted any tool call. */
+export function didPiAssistantAttemptToolCall(message: PiAssistantMessage): boolean {
+  if (message.stopReason === "toolUse") return true;
+  return message.content.some((block) => block.type === "toolCall");
+}
+
+/**
+ * Compute honest `CacheMetrics` directly from Pi's `AssistantMessage.usage`.
+ * In Pi (`cache-warmer.ts:28`), `totalInput = usage.input + usage.cacheRead + usage.cacheWrite`.
+ */
+export function buildPiCacheMetrics(
+  usage: PiUsage | undefined,
+  latencyMs: number,
+  prefixConsistent: boolean,
+  reason?: string,
+): CacheMetrics {
+  if (!usage) {
+    return {
+      status: "unverified",
+      prefixConsistent,
+      inputTokens: null,
+      cachedInputTokens: null,
+      cacheCreationInputTokens: null,
+      outputTokens: null,
+      hitRate: null,
+      latencyMs,
+      extraCostUsd: null,
+      reason: reason ?? "Provider returned no usage metrics",
+    };
+  }
+
+  const freshInput = Math.max(0, usage.input);
+  const cacheRead = Math.max(0, usage.cacheRead);
+  const cacheWrite = Math.max(0, usage.cacheWrite);
+  const totalInput = freshInput + cacheRead + cacheWrite;
+
+  if (totalInput <= 0) {
+    return {
+      status: "unverified",
+      prefixConsistent,
+      inputTokens: freshInput,
+      cachedInputTokens: cacheRead,
+      cacheCreationInputTokens: cacheWrite,
+      outputTokens: usage.output,
+      hitRate: null,
+      latencyMs,
+      extraCostUsd: usage.cost?.total ?? null,
+      reason: reason ?? "Total input tokens reported as 0",
+    };
+  }
+
+  const hitRate = cacheRead / totalInput;
+  const status = cacheRead > 0 && hitRate >= 0.2 ? "verified_hit" : "verified_miss";
+
+  return {
+    status,
+    prefixConsistent,
+    inputTokens: freshInput,
+    cachedInputTokens: cacheRead,
+    cacheCreationInputTokens: cacheWrite,
+    outputTokens: usage.output,
+    hitRate,
+    latencyMs,
+    extraCostUsd: usage.cost?.total ?? null,
+    ...(reason ? { reason } : {}),
+  };
+}
+
+export function isPiLivePredictionHandle(value: unknown): value is PiLivePredictionHandle {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { brand?: unknown }).brand === PI_LIVE_HANDLE_BRAND
+  );
+}
+
+function appendAssistantIfMissing(
+  base: PiAgentMessage[],
+  assistant: PiAssistantMessage | null,
+): PiAgentMessage[] {
+  if (!assistant) return base;
+  const tail = base[base.length - 1];
+  if (
+    tail &&
+    tail.role === "assistant" &&
+    tail.timestamp === assistant.timestamp &&
+    extractPiAssistantText(tail) === extractPiAssistantText(assistant)
+  ) {
+    return base;
+  }
+  return [...base, structuredClone(assistant)];
+}
+
+/**
+ * Execute a Form A KV-Cache-preserving, zero-tool-execution branch prediction
+ * directly inside the live Pi host process using `ctx.modelRegistry.streamSimple`.
+ */
+export async function runPiInProcessBranchPrediction(
+  handle: PiLivePredictionHandle,
+  prompt: string,
+  options: { timeoutMs?: number; signal?: AbortSignal; maxTokens?: number } = {},
+): Promise<BranchPredictionResponse> {
+  const started = performance.now();
+  const { ctx, baseLeafId, baseModelId, baseProvider } = handle;
+  const model = ctx.model;
+
+  if (!model) {
+    return {
+      rawText: null,
+      toolCallBlocked: false,
+      stale: false,
+      cacheMetrics: buildPiCacheMetrics(
+        undefined,
+        Math.round(performance.now() - started),
+        false,
+        "pi_no_active_model",
+      ),
+      error: "Pi session has no active model; refusing silent fallback.",
+    };
+  }
+
+  if (
+    handle.mutationController.signal.aborted ||
+    options.signal?.aborted ||
+    !ctx.isIdle() ||
+    ctx.sessionManager.getLeafId() !== baseLeafId
+  ) {
+    return {
+      rawText: null,
+      toolCallBlocked: false,
+      stale: true,
+      model: model.id,
+      provider: model.provider,
+      cacheMetrics: buildPiCacheMetrics(
+        undefined,
+        Math.round(performance.now() - started),
+        true,
+        "pi_session_mutated_before_start",
+      ),
+    };
+  }
+
+  // Combine mutation abort, external signal, and timeout into one AbortController.
+  const combinedController = new AbortController();
+  const abortCombined = (): void => {
+    if (!combinedController.signal.aborted) {
+      combinedController.abort();
+    }
+  };
+  handle.mutationController.signal.addEventListener("abort", abortCombined, { once: true });
+  options.signal?.addEventListener("abort", abortCombined, { once: true });
+
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const timer = setTimeout(abortCombined, timeoutMs);
+  timer.unref?.();
+
+  try {
+    // Prefer the exact `context_with_system` snapshot (solves `oh-my-pi#22767`
+    // by preserving unpersisted runtime control messages & extension transforms).
+    const usedLiveSnapshot = handle.capturedContextMessages !== null;
+    const rawMessages: PiAgentMessage[] = usedLiveSnapshot
+      ? appendAssistantIfMissing(
+          structuredClone(handle.capturedContextMessages),
+          handle.lastAssistantMessage,
+        )
+      : structuredClone(ctx.sessionManager.buildSessionProjection().messages);
+
+    const converter = handle.convertToLlm ?? convertPiAgentMessagesToLlm;
+    const llmMessages = converter(rawMessages);
+
+    // Append Form A prediction suffix as one trailing user message; do NOT set
+    // top-level `systemPrompt` or `tools` (already in-band in `SystemMessage`s).
+    llmMessages.push({
+      role: "user",
+      content: [{ type: "text", text: prompt }],
+      timestamp: Date.now(),
+    });
+
+    const streamOptions = buildPiSideStreamOptions({
+      model,
+      sessionId: ctx.sessionManager.getSessionId(),
+      thinkingLevel: ctx.thinkingLevel,
+      signal: combinedController.signal,
+      maxTokens: options.maxTokens,
+    });
+
+    const stream = ctx.modelRegistry.streamSimple(
+      model,
+      { messages: llmMessages },
+      streamOptions,
+    );
+    const assistantMsg = await stream.result();
+    const latencyMs = Math.round(performance.now() - started);
+
+    const prefixNote = usedLiveSnapshot
+      ? undefined
+      : "Rebuilt from buildSessionProjection() (no live context_with_system snapshot observed yet)";
+
+    // Post-completion mutation check: discard stale result if main session changed.
+    if (
+      handle.mutationController.signal.aborted ||
+      options.signal?.aborted ||
+      !ctx.isIdle() ||
+      ctx.sessionManager.getLeafId() !== baseLeafId ||
+      ctx.model?.id !== baseModelId ||
+      ctx.model?.provider !== baseProvider
+    ) {
+      return {
+        rawText: null,
+        toolCallBlocked: false,
+        stale: true,
+        model: assistantMsg.responseModel ?? assistantMsg.model ?? model.id,
+        provider: assistantMsg.provider ?? model.provider,
+        responseId: assistantMsg.responseId,
+        cacheMetrics: buildPiCacheMetrics(
+          assistantMsg.usage,
+          latencyMs,
+          usedLiveSnapshot,
+          "pi_session_mutated_during_prediction",
+        ),
+      };
+    }
+
+    if (handle.recordUsageInPi && assistantMsg.usage && handle.pi.appendUsage) {
+      handle.pi.appendUsage({
+        kind: "tab_prediction",
+        provider: assistantMsg.provider ?? model.provider,
+        model: assistantMsg.responseModel ?? assistantMsg.model ?? model.id,
+        usage: assistantMsg.usage,
+      });
+    }
+
+    // Hard zero-tool-execution guard: never execute tool calls; discard/abstain.
+    if (didPiAssistantAttemptToolCall(assistantMsg)) {
+      return {
+        rawText: null,
+        toolCallBlocked: true,
+        stale: false,
+        model: assistantMsg.responseModel ?? assistantMsg.model ?? model.id,
+        provider: assistantMsg.provider ?? model.provider,
+        responseId: assistantMsg.responseId,
+        cacheMetrics: buildPiCacheMetrics(
+          assistantMsg.usage,
+          latencyMs,
+          usedLiveSnapshot,
+          "Model attempted a tool call on prediction branch; abstained without executing tools",
+        ),
+      };
+    }
+
+    if (assistantMsg.stopReason === "aborted") {
+      return {
+        rawText: null,
+        toolCallBlocked: false,
+        stale: true,
+        model: assistantMsg.responseModel ?? assistantMsg.model ?? model.id,
+        provider: assistantMsg.provider ?? model.provider,
+        responseId: assistantMsg.responseId,
+        cacheMetrics: buildPiCacheMetrics(
+          assistantMsg.usage,
+          latencyMs,
+          usedLiveSnapshot,
+          "pi_prediction_aborted",
+        ),
+      };
+    }
+
+    if (assistantMsg.stopReason === "error") {
+      return {
+        rawText: null,
+        toolCallBlocked: false,
+        stale: false,
+        model: assistantMsg.responseModel ?? assistantMsg.model ?? model.id,
+        provider: assistantMsg.provider ?? model.provider,
+        responseId: assistantMsg.responseId,
+        cacheMetrics: buildPiCacheMetrics(
+          assistantMsg.usage,
+          latencyMs,
+          usedLiveSnapshot,
+          assistantMsg.errorMessage ?? "pi_prediction_provider_error",
+        ),
+        error: assistantMsg.errorMessage ?? "Pi prediction model call returned error",
+      };
+    }
+
+    const text = extractPiAssistantText(assistantMsg).trim();
+    return {
+      rawText: text.length > 0 ? text : null,
+      toolCallBlocked: false,
+      stale: false,
+      model: assistantMsg.responseModel ?? assistantMsg.model ?? model.id,
+      provider: assistantMsg.provider ?? model.provider,
+      responseId: assistantMsg.responseId,
+      cacheMetrics: buildPiCacheMetrics(
+        assistantMsg.usage,
+        latencyMs,
+        usedLiveSnapshot,
+        prefixNote,
+      ),
+    };
+  } catch (err) {
+    const latencyMs = Math.round(performance.now() - started);
+    const isAborted =
+      handle.mutationController.signal.aborted ||
+      options.signal?.aborted ||
+      combinedController.signal.aborted;
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      rawText: null,
+      toolCallBlocked: false,
+      stale: isAborted,
+      model: model.id,
+      provider: model.provider,
+      cacheMetrics: buildPiCacheMetrics(
+        undefined,
+        latencyMs,
+        false,
+        isAborted ? "pi_prediction_aborted" : `pi_prediction_error: ${message}`,
+      ),
+      ...(isAborted ? {} : { error: message }),
+    };
+  } finally {
+    clearTimeout(timer);
+    handle.mutationController.signal.removeEventListener("abort", abortCombined);
+    options.signal?.removeEventListener("abort", abortCombined);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Loadable Pi Extension Factory (default export for `tab-intent/pi-extension`)
+// ---------------------------------------------------------------------------
+
+function extractLatestRealUserText(messages: readonly PiAgentMessage[] | null): string | null {
+  if (!messages) return null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (!msg || msg.role !== "user") continue;
+    if (typeof msg.content === "string") {
+      const trimmed = msg.content.trim();
+      if (trimmed.length > 0) return trimmed;
+      continue;
+    }
+    if (Array.isArray(msg.content)) {
+      const text = msg.content
+        .filter((b): b is PiTextContent => b.type === "text" && typeof b.text === "string")
+        .map((b) => b.text)
+        .join("")
+        .trim();
+      if (text.length > 0) return text;
+    }
+  }
+  return null;
+}
+
+interface DefaultPiTabRuntime {
+  close(): void;
+  reloadConfig(): { v2Enabled: boolean };
+  deps: TabPiExtensionDeps;
+}
+
+/**
+ * Upstream Pi extension entrypoint (`export default function tabPiExtension`).
+ *
+ * Registers non-destructive prefix capture (`context_with_system` + `message_end`),
+ * immediate mutation cancellation (`input`, `agent_start`, `session_before_*`,
+ * `model_select`, `session_shutdown`), V1 passive trigger on `agent_settled`
+ * (NEVER `agent_end`), and optional V2 opt-in trigger on `agent_before_settle`.
+ *
+ * When invoked by a real Pi host without injected `onSettled`/`buildPredictionPrompt`,
+ * lazily bootstraps a default `TabOrchestrator` + `createPiRuntimeDeps()` (opening
+ * SQLite `TabDatabase`, loading `config.json`/`SOUL.md`, wiring clipboard & opt-in
+ * `v2Gate`) and closes the database cleanly on `session_shutdown`.
+ */
+export default function tabPiExtension(
+  pi: PiExtensionAPI,
+  runtimeDeps: TabPiExtensionDeps = {},
+): TabPiExtensionController {
+  let capturedContextMessages: PiAgentMessage[] | null = null;
+  let lastAssistantMessage: PiAssistantMessage | null = null;
+  let activeMutationController: AbortController | null = null;
+  let pendingTask: Promise<void> = Promise.resolve();
+
+  const hasCustomHandlers = Boolean(
+    runtimeDeps.onSettled || runtimeDeps.buildPredictionPrompt,
+  );
+  const shouldAutoBootstrap =
+    !runtimeDeps.disableDefaultBootstrap && !hasCustomHandlers;
+
+  let defaultRuntime: DefaultPiTabRuntime | null = null;
+  let defaultRuntimePromise: Promise<DefaultPiTabRuntime | null> | null = null;
+  let shutdownEpoch = 0;
+
+  const ensureDefaultRuntime = async (): Promise<DefaultPiTabRuntime | null> => {
+    if (!shouldAutoBootstrap) return null;
+    if (defaultRuntime) return defaultRuntime;
+    if (defaultRuntimePromise) return defaultRuntimePromise;
+
+    const epochAtStart = shutdownEpoch;
+    defaultRuntimePromise = (async () => {
+      const env = runtimeDeps.env ?? process.env;
+      const [
+        { ensureTabHome, loadConfig, resolveTabPaths },
+        { openTabDatabase },
+        { TabOrchestrator, createPiRuntimeDeps },
+        { AdapterRegistry },
+        { PiAdapter },
+      ] = await Promise.all([
+        import("../../core/config.ts"),
+        import("../../storage/db.ts"),
+        import("../../predictor/orchestrator.ts"),
+        import("../registry.ts"),
+        import("./index.ts"),
+      ]);
+
+      const paths = resolveTabPaths(undefined, env);
+      ensureTabHome(paths);
+      const config = loadConfig(paths);
+      const db = openTabDatabase(paths.dbPath);
+
+      // If `session_shutdown` fired while we were asynchronously importing/opening DB,
+      // close immediately so no SQLite handle leaks.
+      if (shutdownEpoch !== epochAtStart) {
+        db.close();
+        return null;
+      }
+
+      const registry = new AdapterRegistry([new PiAdapter({ env })]);
+      const orchestrator = new TabOrchestrator({
+        registry,
+        db,
+        config,
+        paths,
+        env,
+      });
+      const deps = createPiRuntimeDeps(orchestrator, {
+        recordUsageInPi: runtimeDeps.recordUsageInPi,
+      });
+
+      const rt: DefaultPiTabRuntime = {
+        deps,
+        reloadConfig: () => {
+          const fresh = loadConfig(paths);
+          orchestrator.setConfig(fresh);
+          return { v2Enabled: fresh.v2.enabled };
+        },
+        close: () => {
+          try {
+            db.close();
+          } catch {
+            // Best-effort DB close on session shutdown
+          }
+        },
+      };
+      defaultRuntime = rt;
+      return rt;
+    })().catch(() => {
+      defaultRuntimePromise = null;
+      return null;
+    });
+
+    return defaultRuntimePromise;
+  };
+
+  const closeDefaultRuntime = (): void => {
+    shutdownEpoch += 1;
+    if (defaultRuntime) {
+      defaultRuntime.close();
+      defaultRuntime = null;
+    }
+    defaultRuntimePromise = null;
+  };
+
+  const abortActivePrediction = (): void => {
+    if (activeMutationController && !activeMutationController.signal.aborted) {
+      activeMutationController.abort();
+    }
+  };
+
+  const resetSessionSnapshot = (): void => {
+    abortActivePrediction();
+    capturedContextMessages = null;
+    lastAssistantMessage = null;
+  };
+
+  // 1. Capture exact post-transform prefix including runtime control messages (`oh-my-pi#22767`).
+  pi.on("context_with_system", (event, _ctx) => {
+    const rawEvent = event as unknown as PiContextWithSystemEvent;
+    if (Array.isArray(rawEvent.messages)) {
+      capturedContextMessages = structuredClone(rawEvent.messages);
+    }
+    return undefined;
+  });
+
+  // 2. Capture completed assistant message for pairing with captured prefix.
+  pi.on("message_end", (event, _ctx) => {
+    const rawEvent = event as unknown as PiMessageEndEvent;
+    if (rawEvent.message && rawEvent.message.role === "assistant") {
+      lastAssistantMessage = structuredClone(rawEvent.message);
+    }
+    return undefined;
+  });
+
+  // 3. Cancel active prediction immediately on any user input, new run, or session mutation.
+  pi.on("input", () => {
+    abortActivePrediction();
+    return undefined;
+  });
+
+  pi.on("agent_start", () => {
+    abortActivePrediction();
+    return undefined;
+  });
+
+  for (const resetEvent of [
+    "session_before_switch",
+    "session_before_fork",
+    "session_before_tree",
+    "session_before_compact",
+    "model_select",
+  ]) {
+    pi.on(resetEvent, () => {
+      resetSessionSnapshot();
+      return undefined;
+    });
+  }
+
+  pi.on("session_shutdown", () => {
+    resetSessionSnapshot();
+    closeDefaultRuntime();
+    return undefined;
+  });
+
+  // Note: we deliberately DO NOT subscribe to `agent_end`, because `agent_end`
+  // fires before automatic retries, overflow/threshold auto-compaction, and
+  // queued steering/follow-up continuations!
+
+  // 4. Optional V2 opt-in continuation boundary (`agent_before_settle`).
+  pi.on("agent_before_settle", async (event, ctx) => {
+    const rawEvent = event as unknown as PiAgentBeforeSettleEvent;
+    if (rawEvent.outcome !== "completed") return undefined;
+    if (!ctx.model) return undefined;
+
+    let activeV2Gate = runtimeDeps.v2Gate;
+    if (!activeV2Gate && shouldAutoBootstrap) {
+      // Fast check: avoid opening SQLite on `agent_before_settle` when V2 is disabled (default).
+      try {
+        const env = runtimeDeps.env ?? process.env;
+        const { loadConfig, resolveTabPaths } = await import("../../core/config.ts");
+        const cfg = loadConfig(resolveTabPaths(undefined, env));
+        if (!cfg.enabled || !cfg.v2.enabled) {
+          return undefined;
+        }
+      } catch {
+        return undefined;
+      }
+      const rt = await ensureDefaultRuntime();
+      if (!rt) return undefined;
+      if (!rt.reloadConfig().v2Enabled) return undefined;
+      activeV2Gate = rt.deps.v2Gate;
+    }
+    if (!activeV2Gate) return undefined;
+
+    const mutationController = new AbortController();
+    const handle: PiLivePredictionHandle = {
+      brand: PI_LIVE_HANDLE_BRAND,
+      ctx,
+      pi,
+      baseLeafId: ctx.sessionManager.getLeafId(),
+      baseModelId: ctx.model.id,
+      baseProvider: ctx.model.provider,
+      capturedContextMessages: capturedContextMessages
+        ? structuredClone(capturedContextMessages)
+        : null,
+      lastAssistantMessage: lastAssistantMessage ? structuredClone(lastAssistantMessage) : null,
+      convertToLlm: runtimeDeps.convertToLlm,
+      recordUsageInPi: runtimeDeps.recordUsageInPi,
+      mutationController,
+    };
+
+    try {
+      const decision = await activeV2Gate(rawEvent, ctx, handle);
+      if (!decision.approved || !decision.prompt || !decision.prompt.trim()) {
+        return undefined;
+      }
+      const existingEntries = Array.isArray(rawEvent.entries) ? rawEvent.entries : [];
+      return {
+        entries: [
+          ...existingEntries,
+          {
+            type: "custom_message",
+            customType: "tab-intent-v2",
+            content: decision.prompt,
+            display: true,
+          },
+        ],
+        continue: true,
+      };
+    } catch {
+      // Fail open on V2 gate error so Pi settles normally.
+      return undefined;
+    }
+  });
+
+  // 5. V1 passive prediction trigger on `agent_settled` ONLY.
+  pi.on("agent_settled", (event, ctx) => {
+    const settled = event as unknown as PiAgentSettledEvent;
+    if (settled.aborted === true) return undefined;
+    if (!ctx.isIdle()) return undefined;
+    if (!ctx.model) return undefined;
+
+    // Skip if last assistant reply terminated in error/abort/toolUse.
+    if (
+      lastAssistantMessage &&
+      (lastAssistantMessage.stopReason === "error" ||
+        lastAssistantMessage.stopReason === "aborted" ||
+        lastAssistantMessage.stopReason === "toolUse")
+    ) {
+      return undefined;
+    }
+
+    abortActivePrediction();
+    const mutationController = new AbortController();
+    activeMutationController = mutationController;
+
+    const baseLeafId = ctx.sessionManager.getLeafId();
+    const cwd = ctx.cwd || ctx.sessionManager.getCwd();
+    const identity = deriveProjectIdentity(cwd);
+    const snapshotMessages = capturedContextMessages
+      ? structuredClone(capturedContextMessages)
+      : null;
+    const lastUserInput = extractLatestRealUserText(snapshotMessages);
+
+    const stopEvent: StopEventContext = {
+      agent: "pi",
+      sessionId: ctx.sessionManager.getSessionId(),
+      cwd: identity.cwd,
+      turnId: baseLeafId ?? undefined,
+      transcriptPath: ctx.sessionManager.getSessionFile(),
+      model: ctx.model.id,
+      provider: ctx.model.provider,
+      effort: ctx.thinkingLevel,
+      lastAssistantMessage: lastAssistantMessage
+        ? extractPiAssistantText(lastAssistantMessage) || null
+        : null,
+      lastUserInput,
+      stopHookActive: false,
+      isSubagent: false,
+      hasBackgroundWork: false,
+      terminationReason: "settled",
+      sessionFingerprint: baseLeafId ?? undefined,
+      receivedAt: new Date().toISOString(),
+    };
+
+    const handle: PiLivePredictionHandle = {
+      brand: PI_LIVE_HANDLE_BRAND,
+      ctx,
+      pi,
+      baseLeafId,
+      baseModelId: ctx.model.id,
+      baseProvider: ctx.model.provider,
+      capturedContextMessages: snapshotMessages,
+      lastAssistantMessage: lastAssistantMessage ? structuredClone(lastAssistantMessage) : null,
+      convertToLlm: runtimeDeps.convertToLlm,
+      recordUsageInPi: runtimeDeps.recordUsageInPi,
+      mutationController,
+    };
+
+    // Run prediction asynchronously without blocking Pi's `agent_settled` dispatch.
+    const runTask = (async () => {
+      try {
+        if (runtimeDeps.onSettled) {
+          await runtimeDeps.onSettled(stopEvent, handle);
+          return;
+        }
+        if (runtimeDeps.buildPredictionPrompt) {
+          const prompt = await runtimeDeps.buildPredictionPrompt(stopEvent, handle);
+          if (!prompt || !prompt.trim() || mutationController.signal.aborted) {
+            return;
+          }
+          const response = await runPiInProcessBranchPrediction(handle, prompt, {
+            timeoutMs: runtimeDeps.timeoutMs,
+            maxTokens: runtimeDeps.maxTokens,
+          });
+          if (runtimeDeps.onPredictionReady) {
+            await runtimeDeps.onPredictionReady(response, stopEvent, handle);
+          }
+          return;
+        }
+
+        // Default zero-config Pi host mode (P0-1): lazily bootstrap TabOrchestrator
+        // + createPiRuntimeDeps so `tab-intent/pi-extension` works out of the box.
+        if (shouldAutoBootstrap) {
+          const rt = await ensureDefaultRuntime();
+          if (!rt || mutationController.signal.aborted) return;
+          rt.reloadConfig();
+          if (rt.deps.onSettled) {
+            await rt.deps.onSettled(stopEvent, handle);
+          }
+        }
+      } catch {
+        // Speculative prediction must never throw unhandled errors into Pi host.
+      } finally {
+        if (activeMutationController === mutationController) {
+          activeMutationController = null;
+        }
+      }
+    })();
+
+    pendingTask = runTask;
+    return undefined;
+  });
+
+  return {
+    abortActivePrediction,
+    isPredicting: () => activeMutationController !== null,
+    waitForPendingPrediction: () => pendingTask,
+  };
+}

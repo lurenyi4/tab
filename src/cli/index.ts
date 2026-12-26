@@ -1,0 +1,1226 @@
+#!/usr/bin/env node
+/**
+ * `tab` (`tab-intent`) CLI Entrypoint.
+ *
+ * Zero external CLI dependencies (built strictly on `node:util` `parseArgs`).
+ * Supports `init`, `doctor`, `install`, `uninstall`, `ingest`, `soul`, `clip`,
+ * `history`, `metrics`, `eval`, `v2`, and `hook`.
+ */
+
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import {
+  AGENT_IDS,
+  createDefaultConfig,
+  deriveProjectIdentity,
+  ensureTabHome,
+  loadConfig,
+  resolveTabPaths,
+  saveConfig,
+  writeFileAtomic,
+  type AgentId,
+  type DisarmedScope,
+  type TabPaths,
+} from "../core/index.ts";
+import {
+  createDefaultAdapterRegistry,
+  type AdapterRegistry,
+} from "../adapters/registry.ts";
+import {
+  ClipboardManager,
+  createDefaultClipboardDeps,
+  detectClipboardBackend,
+} from "../clipboard/index.ts";
+import {
+  handleHookWorkerCommand,
+  handlePreToolGuardCommand,
+  handleStopHookCommand,
+  type SpawnHookWorkerFn,
+} from "./hook-handler.ts";
+
+export const TAB_CLI_VERSION = "0.1.0";
+
+export interface CliIo {
+  stdout?: (chunk: string) => void;
+  stderr?: (chunk: string) => void;
+  stdinText?: string;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  tabBinPath?: string;
+  cliEntryPath?: string;
+  registry?: AdapterRegistry;
+  clipboard?: ClipboardManager;
+  spawnWorker?: SpawnHookWorkerFn;
+}
+
+const VALID_AGENTS = new Set<string>(AGENT_IDS);
+
+function isAgentId(value: string): value is AgentId {
+  return VALID_AGENTS.has(value);
+}
+
+let sqliteWarningSuppressed = false;
+
+function suppressSqliteExperimentalWarning(): void {
+  if (sqliteWarningSuppressed) return;
+  sqliteWarningSuppressed = true;
+  const originalEmitWarning = process.emitWarning.bind(process);
+  process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
+    const msg = typeof warning === "string" ? warning : warning.message;
+    if (msg.includes("SQLite is an experimental feature")) {
+      return;
+    }
+    return (originalEmitWarning as (...a: unknown[]) => void)(warning, ...args);
+  }) as typeof process.emitWarning;
+}
+
+// Install warning filter before any lazy dynamic import of `node:sqlite`-backed modules.
+suppressSqliteExperimentalWarning();
+
+async function loadStorageModule() {
+  suppressSqliteExperimentalWarning();
+  return import("../storage/index.ts");
+}
+
+async function loadSoulModule() {
+  suppressSqliteExperimentalWarning();
+  return import("../soul/index.ts");
+}
+
+async function loadEvalModule() {
+  suppressSqliteExperimentalWarning();
+  return import("../eval/index.ts");
+}
+
+function formatHelp(): string {
+  return `tab-intent v${TAB_CLI_VERSION} — Local-first, KV-Cache-friendly cross-Coding-Agent intent predictor
+
+Usage:
+  tab <command> [subcommand] [options]
+
+Commands:
+  init [--json]                                         Initialize ~/.tab/ config, SQLite+FTS5 DB, and SOUL.md
+  doctor [--cwd <dir>] [--json]                         Inspect all 4 adapters, KV-Cache caveats, SQLite & clipboard
+  install <codex|pi|claude|antigravity|all> [opts]      Install host hooks/extension (--scope user|project, --cwd, --dry-run, --json)
+  uninstall <codex|pi|claude|antigravity|all> [opts]    Remove only tab-owned hooks/extension (--scope user|project, --cwd, --json)
+  ingest [--agent <id>] [--file <path>] [--cwd <dir>]   Parse & index transcripts and run deterministic calibration
+  soul [show|rules|calibrate|revert <id>|undo|history]  Inspect, calibrate, or revert global SOUL.md preferences
+  clip [latest|list|copy [id]|osc52 [id]]               Recover queued suggestions or copy on demand
+  history [search <query> --cwd <dir>|stats]            Project-isolated FTS5 history search & stats
+  metrics [--agent <id>] [--cwd <dir>] [--json]         Show all 7 calibration metrics & honest KV-Cache telemetry
+  eval [--agent <id>] [--cwd <dir>] [--json]            Run leak-free offline masked historical replay (4 baselines)
+  v2 <status|enable|disable|disarm|arm> [opts]          Manage opt-in V2 auto-continuation governance (OFF by default)
+  hook <stop|pre-tool-guard|worker> <agent> [opts]      Internal host lifecycle hook dispatcher
+
+Options:
+  -h, --help                                            Show help
+  -v, --version                                         Show version
+`;
+}
+
+function writeOut(io: CliIo, text: string): void {
+  const out = io.stdout ?? ((s: string) => process.stdout.write(s));
+  out(text);
+}
+
+function writeErr(io: CliIo, text: string): void {
+  const err = io.stderr ?? ((s: string) => process.stderr.write(s));
+  err(text);
+}
+
+function printJson(io: CliIo, value: unknown): void {
+  writeOut(io, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function resolveDefaultTabBinPath(io: CliIo): string {
+  if (io.tabBinPath) return io.tabBinPath;
+  return fileURLToPath(import.meta.url);
+}
+
+function syncDisarmFile(paths: TabPaths, scopes: readonly DisarmedScope[]): void {
+  ensureTabHome(paths);
+  writeFileAtomic(
+    paths.disarmPath,
+    `${JSON.stringify({ version: 1, disarmedScopes: scopes }, null, 2)}\n`,
+    0o600,
+  );
+}
+
+async function cmdInit(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: { json: { type: "boolean", default: false } },
+    allowPositionals: true,
+  });
+
+  const paths = resolveTabPaths(undefined, env);
+  ensureTabHome(paths);
+
+  const configExisted = existsSync(paths.configPath);
+  const config = configExisted ? loadConfig(paths) : saveConfig(createDefaultConfig(), paths);
+
+  const [{ openTabDatabase }, { SoulStore }] = await Promise.all([
+    loadStorageModule(),
+    loadSoulModule(),
+  ]);
+  const db = openTabDatabase(paths.dbPath);
+  try {
+    const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
+    soulStore.ensureInitialized();
+    const schemaVersion = db.getSchemaVersion();
+
+    const summary = {
+      initialized: true,
+      tabHome: paths.home,
+      configPath: paths.configPath,
+      configCreated: !configExisted,
+      dbPath: paths.dbPath,
+      schemaVersion,
+      soulPath: paths.soulPath,
+      v2Enabled: config.v2.enabled,
+    };
+
+    if (values.json) {
+      printJson(io, summary);
+    } else {
+      writeOut(
+        io,
+        [
+          `Initialized tab home: ${paths.home}`,
+          `  Config: ${paths.configPath} (V2 auto-continuation: ${config.v2.enabled ? "ENABLED" : "disabled"})`,
+          `  SQLite: ${paths.dbPath} (schema v${schemaVersion}, WAL + FTS5)`,
+          `  SOUL:   ${paths.soulPath}`,
+          "",
+        ].join("\n"),
+      );
+    }
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdDoctor(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      cwd: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const cwd = resolve(values.cwd ?? io.cwd ?? process.cwd());
+  const paths = resolveTabPaths(undefined, env);
+  const config = loadConfig(paths);
+  const registry = io.registry ?? createDefaultAdapterRegistry({ env });
+
+  const adapters = await registry.doctorAll(cwd);
+
+  let sqliteOk = false;
+  let schemaVersion: number | null = null;
+  let sqliteError: string | undefined;
+  try {
+    ensureTabHome(paths);
+    const { openTabDatabase } = await loadStorageModule();
+    const db = openTabDatabase(paths.dbPath);
+    try {
+      schemaVersion = db.getSchemaVersion();
+      sqliteOk = true;
+    } finally {
+      db.close();
+    }
+  } catch (err) {
+    sqliteError = err instanceof Error ? err.message : String(err);
+  }
+
+  const clipDeps = createDefaultClipboardDeps(env);
+  const clipboard = detectClipboardBackend(clipDeps, config.clipboard);
+
+  const report = {
+    version: TAB_CLI_VERSION,
+    cwd,
+    tabHome: paths.home,
+    v2Enabled: config.v2.enabled,
+    sqlite: { ok: sqliteOk, dbPath: paths.dbPath, schemaVersion, ...(sqliteError ? { error: sqliteError } : {}) },
+    clipboard,
+    adapters,
+  };
+
+  if (values.json) {
+    printJson(io, report);
+    return 0;
+  }
+
+  const lines: string[] = [
+    `tab-intent doctor (v${TAB_CLI_VERSION})`,
+    `Home: ${paths.home} | SQLite+FTS5: ${sqliteOk ? `OK (v${schemaVersion})` : `FAIL (${sqliteError})`}`,
+    `Clipboard: ${clipboard.backend}${clipboard.isRemoteSsh ? " (SSH fallback queue)" : clipboard.isHeadless ? " (headless fallback queue)" : ""}`,
+    `V2 Auto-Continuation: ${config.v2.enabled ? "ENABLED" : "disabled (V1 clipboard-only default)"}`,
+    "",
+    "Host Coding-Agent Capability & Honest KV-Cache Matrix:",
+  ];
+
+  for (const rep of adapters) {
+    const caps = rep.capabilities;
+    lines.push(
+      `- ${caps.displayName} (${rep.agent}): ${rep.overall.toUpperCase()} | binary=${rep.installStatus.binaryFound ? "found" : "missing"} | hooks=${rep.installStatus.installed ? "installed" : "not-installed"} | fork=${caps.supportsNativeFork} | cacheMetrics=${caps.exposesCacheTokenMetrics}`,
+    );
+    for (const check of rep.checks) {
+      lines.push(`    [${check.status}] ${check.name}: ${check.message}`);
+    }
+    if (caps.knownCaveats.length > 0) {
+      lines.push(`    Caveat: ${caps.knownCaveats[0]}`);
+    }
+  }
+  lines.push("");
+  writeOut(io, lines.join("\n"));
+  return 0;
+}
+
+async function cmdInstallOrUninstall(
+  mode: "install" | "uninstall",
+  args: string[],
+  io: CliIo,
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    options: {
+      agent: { type: "string" },
+      scope: { type: "string", default: "user" },
+      cwd: { type: "string" },
+      "dry-run": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const target = (positionals[0] ?? values.agent)?.trim().toLowerCase();
+  if (!target) {
+    writeErr(io, `Usage: tab ${mode} <codex|pi|claude|antigravity|all> [--agent <id>] [--scope user|project] [--cwd <dir>] [--dry-run] [--json]\n`);
+    return 1;
+  }
+
+  const scope = values.scope === "project" ? "project" : values.scope === "user" ? "user" : null;
+  if (!scope) {
+    writeErr(io, `Invalid --scope "${values.scope}". Expected "user" or "project".\n`);
+    return 1;
+  }
+
+  const registry = io.registry ?? createDefaultAdapterRegistry({ env });
+  const targets =
+    target === "all"
+      ? registry.list()
+      : (() => {
+          const adapter = registry.get(target);
+          return adapter ? [adapter] : null;
+        })();
+
+  if (!targets) {
+    writeErr(io, `Unknown target "${target}". Expected one of: ${registry.ids().join(", ")}, all.\n`);
+    return 1;
+  }
+
+  const projectCwd = resolve(values.cwd ?? io.cwd ?? process.cwd());
+  const tabBinPath = resolveDefaultTabBinPath(io);
+  const dryRun = Boolean(values["dry-run"]);
+
+  const plans = [];
+  for (const adapter of targets) {
+    if (mode === "install") {
+      const plan = dryRun
+        ? await adapter.planInstall({ tabBinPath, scope, projectCwd })
+        : await adapter.install({ tabBinPath, scope, projectCwd });
+      plans.push(plan);
+    } else {
+      const plan = await adapter.uninstall({ scope, projectCwd });
+      plans.push(plan);
+    }
+  }
+
+  if (values.json) {
+    printJson(io, { mode, scope, dryRun, plans });
+    return 0;
+  }
+
+  const lines: string[] = [];
+  for (const plan of plans) {
+    lines.push(`[${plan.agent}] ${mode}${dryRun ? " (dry-run)" : ""}:`);
+    for (const change of plan.changes) {
+      lines.push(`  - ${change.action}: ${change.filePath} (${change.description})`);
+    }
+    for (const warning of plan.warnings ?? []) {
+      lines.push(`  ! warning: ${warning}`);
+    }
+  }
+  lines.push("");
+  writeOut(io, lines.join("\n"));
+  return 0;
+}
+
+async function cmdIngest(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      agent: { type: "string" },
+      file: { type: "string" },
+      cwd: { type: "string" },
+      limit: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const paths = resolveTabPaths(undefined, env);
+  ensureTabHome(paths);
+  const cwd = resolve(values.cwd ?? io.cwd ?? process.cwd());
+  const identity = deriveProjectIdentity(cwd);
+  const limit = values.limit ? Math.max(1, Number.parseInt(values.limit, 10) || 20) : 20;
+
+  const registry = io.registry ?? createDefaultAdapterRegistry({ env });
+  if (values.agent && !registry.has(values.agent)) {
+    writeErr(io, `Unknown agent "${values.agent}".\n`);
+    return 1;
+  }
+
+  const adapters = values.agent ? [registry.require(values.agent)] : registry.list();
+  const [{ openTabDatabase, HistoryStore, PredictionStore }, { SoulStore, SoulCalibrator }] =
+    await Promise.all([loadStorageModule(), loadSoulModule()]);
+  const db = openTabDatabase(paths.dbPath);
+
+  try {
+    const historyStore = new HistoryStore(db);
+    const predictionStore = new PredictionStore(db);
+    const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
+    soulStore.ensureInitialized();
+    const calibrator = new SoulCalibrator({ soulStore, historyStore, predictionStore });
+
+    let filesProcessed = 0;
+    let turnsInserted = 0;
+    let turnsSkipped = 0;
+    const warnings: string[] = [];
+
+    for (const adapter of adapters) {
+      const files: string[] = [];
+      if (values.file) {
+        files.push(resolve(values.file));
+      } else if (adapter.discoverTranscripts) {
+        const discovered = await adapter.discoverTranscripts({
+          projectRoot: identity.projectRoot,
+          limit,
+        });
+        files.push(...discovered);
+      }
+
+      for (const filePath of files) {
+        try {
+          const parsed = await adapter.parseTranscript(filePath);
+          const sessionIdentity = parsed.cwd ? deriveProjectIdentity(parsed.cwd) : identity;
+          const res = historyStore.ingestVisibleTurns(
+            {
+              agent: adapter.id,
+              sessionId: parsed.sessionId,
+              cwd: sessionIdentity.cwd,
+              projectKey: sessionIdentity.projectKey,
+              projectRoot: sessionIdentity.projectRoot,
+              transcriptPath: filePath,
+              model: parsed.model,
+              provider: parsed.provider,
+            },
+            parsed.turns,
+          );
+          filesProcessed++;
+          turnsInserted += res.inserted;
+          turnsSkipped += res.skipped;
+          warnings.push(...parsed.warnings);
+        } catch (err) {
+          warnings.push(
+            `${adapter.id}:${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
+
+    const calibration = calibrator.calibrateFromHistory();
+    const payload = {
+      filesProcessed,
+      turnsInserted,
+      turnsSkipped,
+      calibration,
+      warnings,
+    };
+
+    if (values.json) {
+      printJson(io, payload);
+    } else {
+      writeOut(
+        io,
+        `Ingested ${filesProcessed} transcript(s): +${turnsInserted} inserted, ${turnsSkipped} skipped. Calibration promoted ${calibration.promotedRules.filter((r) => r.applied).length} SOUL rule(s).\n`,
+      );
+    }
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    options: {
+      "dry-run": { type: "boolean", default: false },
+      reason: { type: "string" },
+      limit: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const action = positionals[0] ?? "show";
+  const paths = resolveTabPaths(undefined, env);
+  ensureTabHome(paths);
+  const [{ openTabDatabase, HistoryStore, PredictionStore }, { SoulStore, SoulCalibrator }] =
+    await Promise.all([loadStorageModule(), loadSoulModule()]);
+  const db = openTabDatabase(paths.dbPath);
+
+  try {
+    const historyStore = new HistoryStore(db);
+    const predictionStore = new PredictionStore(db);
+    const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
+    soulStore.ensureInitialized();
+
+    if (action === "show") {
+      const markdown = existsSync(paths.soulPath) ? readFileSync(paths.soulPath, "utf8") : "";
+      const pack = soulStore.renderRuntimePack();
+      if (values.json) {
+        printJson(io, { soulPath: paths.soulPath, markdown, runtimePack: pack });
+      } else {
+        writeOut(io, markdown.endsWith("\n") ? markdown : `${markdown}\n`);
+      }
+      return 0;
+    }
+
+    if (action === "rules") {
+      const rules = soulStore.listRules();
+      if (values.json) {
+        printJson(io, { count: rules.length, rules });
+      } else if (rules.length === 0) {
+        writeOut(io, "No managed SOUL.md rules yet.\n");
+      } else {
+        for (const r of rules) {
+          writeOut(io, `- [${r.id}] (${r.section}, ${r.status}, evidence=${r.evidenceCount}) ${r.appliesWhen} -> ${r.action}\n`);
+        }
+      }
+      return 0;
+    }
+
+    if (action === "calibrate") {
+      const calibrator = new SoulCalibrator({ soulStore, historyStore, predictionStore });
+      const res = calibrator.calibrateFromHistory({ dryRun: Boolean(values["dry-run"]) });
+      if (values.json) {
+        printJson(io, res);
+      } else {
+        writeOut(
+          io,
+          `Scanned ${res.candidatesScanned} learning candidate(s); matched ${res.patternsMatched} pattern(s); promoted ${res.promotedRules.filter((r) => r.applied).length} rule(s).\n`,
+        );
+      }
+      return 0;
+    }
+
+    if (action === "revert") {
+      const ruleId = positionals[1]?.trim();
+      if (!ruleId) {
+        writeErr(io, "Usage: tab soul revert <ruleId> [--reason <text>] [--json]\n");
+        return 1;
+      }
+      const res = soulStore.revertRule(ruleId, values.reason ?? "user reverted via CLI");
+      if (values.json) {
+        printJson(io, res);
+      } else {
+        writeOut(io, res.applied ? `Reverted SOUL rule "${ruleId}".\n` : `Failed to revert "${ruleId}": ${res.rejectionReasons?.join(", ")}\n`);
+      }
+      return res.applied ? 0 : 1;
+    }
+
+    if (action === "undo") {
+      const res = soulStore.undoLastChange();
+      if (values.json) {
+        printJson(io, res);
+      } else {
+        writeOut(io, res.undone ? `Undone: ${res.summary}\n` : "No SOUL.md revision available to undo.\n");
+      }
+      return res.undone ? 0 : 1;
+    }
+
+    if (action === "history") {
+      const limit = values.limit ? Math.max(1, Number.parseInt(values.limit, 10) || 20) : 20;
+      const revisions = soulStore.listRevisions(limit);
+      if (values.json) {
+        printJson(io, { count: revisions.length, revisions });
+      } else if (revisions.length === 0) {
+        writeOut(io, "No SOUL.md revision history yet.\n");
+      } else {
+        for (const rev of revisions) {
+          writeOut(io, `#${rev.revision} [${rev.action}] ${rev.createdAt} — ${rev.summary}\n`);
+        }
+      }
+      return 0;
+    }
+
+    writeErr(io, `Unknown soul subcommand "${action}". Expected: show, rules, calibrate, revert, undo, history.\n`);
+    return 1;
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    options: {
+      agent: { type: "string" },
+      cwd: { type: "string" },
+      limit: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const action = positionals[0] ?? "latest";
+  const paths = resolveTabPaths(undefined, env);
+  ensureTabHome(paths);
+  const config = loadConfig(paths);
+  const projectKey = values.cwd ? deriveProjectIdentity(values.cwd).projectKey : undefined;
+  const agent = values.agent && isAgentId(values.agent) ? values.agent : undefined;
+  if (values.agent && !agent) {
+    writeErr(io, `Invalid --agent "${values.agent}".\n`);
+    return 1;
+  }
+
+  const { openTabDatabase, PredictionStore } = await loadStorageModule();
+  const db = openTabDatabase(paths.dbPath);
+  try {
+    const predictionStore = new PredictionStore(db);
+
+    if (action === "latest") {
+      const item = predictionStore.getLatestSuggestion({
+        projectKey,
+        agent,
+        includeConsumed: true,
+      });
+      if (values.json) {
+        printJson(io, { item });
+      } else if (!item) {
+        writeOut(io, "No queued suggestions found.\n");
+      } else {
+        writeOut(io, `${item.text}\n`);
+      }
+      return 0;
+    }
+
+    if (action === "list") {
+      const limit = values.limit ? Math.max(1, Number.parseInt(values.limit, 10) || 20) : 20;
+      const items = predictionStore.listSuggestions({
+        projectKey,
+        agent,
+        includeConsumed: true,
+        limit,
+      });
+      if (values.json) {
+        printJson(io, { count: items.length, items });
+      } else if (items.length === 0) {
+        writeOut(io, "Suggestion queue is empty.\n");
+      } else {
+        for (const item of items) {
+          writeOut(
+            io,
+            `[${item.id.slice(0, 8)}] (${item.agent}/${item.kind}, conf=${item.confidence.toFixed(2)}, clip=${item.clipboardStatus}) ${item.text}\n`,
+          );
+        }
+      }
+      return 0;
+    }
+
+    if (action === "copy" || action === "osc52") {
+      const id = positionals[1]?.trim();
+      const item = id
+        ? predictionStore.getSuggestionById(id)
+        : predictionStore.getLatestSuggestion({ projectKey, agent, includeConsumed: true });
+
+      if (!item) {
+        if (values.json) {
+          printJson(io, { copied: false, reason: "no_suggestion_found" });
+        } else {
+          writeErr(io, id ? `Suggestion "${id}" not found.\n` : "No queued suggestion available to copy.\n");
+        }
+        return 1;
+      }
+
+      const clipboard =
+        io.clipboard ??
+        new ClipboardManager({
+          config: config.clipboard,
+          deps: createDefaultClipboardDeps(env),
+          ownerStatePath: paths.clipboardOwnerPath,
+        });
+      const result = await clipboard.writeManual(item.text, {
+        osc52: action === "osc52",
+        predictionId: item.predictionId,
+      });
+      if (result.status === "written") {
+        predictionStore.markSuggestionConsumed(item.id);
+      }
+
+      if (values.json) {
+        printJson(io, { copied: result.status === "written", item, result });
+      } else if (result.status === "written") {
+        writeOut(io, `Copied suggestion [${item.id.slice(0, 8)}] via ${result.backend}.\n`);
+      } else {
+        writeErr(io, `Clipboard copy skipped/failed (${result.status}): ${result.reason ?? "unavailable"}\n${item.text}\n`);
+      }
+      return result.status === "written" ? 0 : 1;
+    }
+
+    writeErr(io, `Unknown clip subcommand "${action}". Expected: latest, list, copy [id], osc52 [id].\n`);
+    return 1;
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdHistory(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    options: {
+      cwd: { type: "string" },
+      limit: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const action = positionals[0] ?? "stats";
+  const paths = resolveTabPaths(undefined, env);
+  ensureTabHome(paths);
+  const cwd = resolve(values.cwd ?? io.cwd ?? process.cwd());
+  const identity = deriveProjectIdentity(cwd);
+
+  const { openTabDatabase, HistoryStore } = await loadStorageModule();
+  const db = openTabDatabase(paths.dbPath);
+  try {
+    const historyStore = new HistoryStore(db);
+
+    if (action === "stats") {
+      const projectCount = historyStore.countMessages(identity.projectKey);
+      const totalCount = historyStore.countMessages();
+      const learningCandidates = historyStore.listLearningCandidates({ limit: 1000 }).length;
+      const summary = {
+        projectKey: identity.projectKey,
+        projectRoot: identity.projectRoot,
+        projectMessages: projectCount,
+        totalMessages: totalCount,
+        learningEligibleCount: learningCandidates,
+      };
+      if (values.json) {
+        printJson(io, summary);
+      } else {
+        writeOut(
+          io,
+          `History (${identity.projectDisplay}, key=${identity.projectKey}): ${projectCount} project message(s), ${totalCount} total, ${learningCandidates} learning-eligible.\n`,
+        );
+      }
+      return 0;
+    }
+
+    if (action === "search") {
+      const query = positionals.slice(1).join(" ").trim();
+      if (!query) {
+        writeErr(io, "Usage: tab history search <query> [--cwd <dir>] [--limit <n>] [--json]\n");
+        return 1;
+      }
+      const limit = values.limit ? Math.max(1, Number.parseInt(values.limit, 10) || 10) : 10;
+      const matches = historyStore.searchProjectHistory(identity.projectKey, query, { limit });
+      if (values.json) {
+        printJson(io, { projectKey: identity.projectKey, query, count: matches.length, matches });
+      } else if (matches.length === 0) {
+        writeOut(io, `No project-scoped matches for "${query}" in ${identity.projectDisplay}.\n`);
+      } else {
+        for (const m of matches) {
+          writeOut(io, `- [${m.agent}/${m.role}] (${m.timestamp}) ${m.snippet || m.text}\n`);
+        }
+      }
+      return 0;
+    }
+
+    writeErr(io, `Unknown history subcommand "${action}". Expected: search <query>, stats.\n`);
+    return 1;
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      agent: { type: "string" },
+      cwd: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const paths = resolveTabPaths(undefined, env);
+  ensureTabHome(paths);
+  const projectKey = values.cwd ? deriveProjectIdentity(values.cwd).projectKey : undefined;
+  const agent = values.agent && isAgentId(values.agent) ? values.agent : undefined;
+  if (values.agent && !agent) {
+    writeErr(io, `Invalid --agent "${values.agent}".\n`);
+    return 1;
+  }
+
+  const { openTabDatabase, PredictionStore } = await loadStorageModule();
+  const db = openTabDatabase(paths.dbPath);
+  try {
+    const predictionStore = new PredictionStore(db);
+    const metrics = predictionStore.computeEvaluationMetrics({ agent, projectKey });
+    const recentTelemetry = predictionStore.getRecentCacheTelemetry({ agent, projectKey, limit: 100 });
+
+    const cacheBreakdown = {
+      verified_hit: 0,
+      verified_miss: 0,
+      expired_or_compacted: 0,
+      unverified: 0,
+    };
+    for (const row of recentTelemetry) {
+      cacheBreakdown[row.status] += 1;
+    }
+
+    const payload = {
+      filter: { agent: agent ?? "all", projectKey: projectKey ?? "all" },
+      metrics,
+      cacheBreakdown,
+    };
+
+    if (values.json) {
+      printJson(io, payload);
+      return 0;
+    }
+
+    const hitRateStr =
+      metrics.verifiedCacheHitRate === null
+        ? "unverified (no verified cache telemetry)"
+        : `${(metrics.verifiedCacheHitRate * 100).toFixed(1)}% (n=${metrics.verifiedCacheSampleCount})`;
+
+    writeOut(
+      io,
+      [
+        `tab-intent metrics (agent=${agent ?? "all"}, project=${projectKey ?? "all"})`,
+        `  Predictions: ${metrics.totalPredictions} (SUGGEST=${metrics.totalSuggested}, ABSTAIN=${metrics.totalAbstained}, HUMAN_REQUIRED=${metrics.totalHumanRequired}, observed=${metrics.totalObserved})`,
+        `  1. Verbatim adoption rate:       ${(metrics.verbatimAdoptionRate * 100).toFixed(1)}%`,
+        `  2. Avg normalized edit distance: ${metrics.avgEditDistance.toFixed(3)}`,
+        `  3. Substantive agreement rate:   ${(metrics.substantiveAgreementRate * 100).toFixed(1)}%`,
+        `  4. Unnecessary continuation:     ${(metrics.unnecessaryContinuationRate * 100).toFixed(1)}%`,
+        `  5. Overreach suggestion rate:    ${(metrics.overreachSuggestionRate * 100).toFixed(1)}%`,
+        `  6. Verified KV-Cache hit rate:   ${hitRateStr}`,
+        `     Telemetry breakdown: hit=${cacheBreakdown.verified_hit}, miss=${cacheBreakdown.verified_miss}, expired=${cacheBreakdown.expired_or_compacted}, unverified=${cacheBreakdown.unverified}`,
+        `  7. Edit insights count:          ${metrics.editInsights.length}`,
+        "",
+      ].join("\n"),
+    );
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      agent: { type: "string" },
+      cwd: { type: "string" },
+      "max-samples": { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const paths = resolveTabPaths(undefined, env);
+  ensureTabHome(paths);
+  const projectKey = values.cwd ? deriveProjectIdentity(values.cwd).projectKey : undefined;
+  const agent = values.agent && isAgentId(values.agent) ? values.agent : undefined;
+  if (values.agent && !agent) {
+    writeErr(io, `Invalid --agent "${values.agent}".\n`);
+    return 1;
+  }
+  const maxSamples = values["max-samples"]
+    ? Math.max(1, Number.parseInt(values["max-samples"], 10) || 50)
+    : undefined;
+
+  const [{ openTabDatabase, HistoryStore }, { SoulStore }, { runOfflineReplay, formatReplayReportMarkdown }] =
+    await Promise.all([loadStorageModule(), loadSoulModule(), loadEvalModule()]);
+  const db = openTabDatabase(paths.dbPath);
+  try {
+    const historyStore = new HistoryStore(db);
+    const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
+    soulStore.ensureInitialized();
+
+    const report = await runOfflineReplay({
+      historyStore,
+      soulStore,
+      projectKey,
+      agent,
+      maxSamples,
+    });
+
+    if (values.json) {
+      printJson(io, report);
+    } else {
+      const md = formatReplayReportMarkdown(report);
+      writeOut(io, md.endsWith("\n") ? md : `${md}\n`);
+    }
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    options: {
+      confirm: { type: "boolean", default: false },
+      force: { type: "boolean", default: false },
+      scope: { type: "string" },
+      reason: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const action = positionals[0] ?? "status";
+  const paths = resolveTabPaths(undefined, env);
+  ensureTabHome(paths);
+  const config = loadConfig(paths);
+  const { openTabDatabase, PredictionStore } = await loadStorageModule();
+  const db = openTabDatabase(paths.dbPath);
+
+  try {
+    const predictionStore = new PredictionStore(db);
+    const metrics = predictionStore.computeEvaluationMetrics();
+    const observedAdoptionRate = Math.max(
+      metrics.verbatimAdoptionRate,
+      metrics.substantiveAgreementRate,
+    );
+    const persistedScopes = predictionStore.listDisarmedScopes();
+
+    if (action === "status") {
+      const status = {
+        enabled: config.v2.enabled,
+        maxConsecutiveAutoTurns: config.v2.maxConsecutiveAutoTurns,
+        minContextRemainingRatio: config.v2.minContextRemainingRatio,
+        v1Readiness: {
+          observedSamples: metrics.totalObserved,
+          requiredSamples: config.v2.minV1CalibrationSamples,
+          observedAdoptionRate,
+          requiredAdoptionRate: config.v2.minV1AdoptionRate,
+          ready:
+            metrics.totalObserved >= config.v2.minV1CalibrationSamples &&
+            observedAdoptionRate >= config.v2.minV1AdoptionRate,
+        },
+        disarmedScopes: [...config.v2.disarmedScopes, ...persistedScopes],
+      };
+
+      if (values.json) {
+        printJson(io, status);
+      } else {
+        writeOut(
+          io,
+          [
+            `V2 Auto-Continuation: ${status.enabled ? "ENABLED" : "DISABLED (default)"}`,
+            `  V1 Readiness: ${status.v1Readiness.ready ? "READY" : "NOT READY"} (samples=${status.v1Readiness.observedSamples}/${status.v1Readiness.requiredSamples}, adoption=${(observedAdoptionRate * 100).toFixed(1)}%/${(config.v2.minV1AdoptionRate * 100).toFixed(1)}%)`,
+            `  Caps: maxConsecutiveAutoTurns=${status.maxConsecutiveAutoTurns}, minContextRemainingRatio=${status.minContextRemainingRatio}`,
+            `  Active disarm scopes: ${status.disarmedScopes.length}`,
+            "",
+          ].join("\n"),
+        );
+      }
+      return 0;
+    }
+
+    if (action === "enable") {
+      if (!values.confirm) {
+        const msg =
+          "Refusing to enable V2 auto-continuation without explicit --confirm flag (V2 is opt-in only).";
+        if (values.json) {
+          printJson(io, { enabled: false, error: "confirmation_required", message: msg });
+        } else {
+          writeErr(io, `${msg}\n`);
+        }
+        return 1;
+      }
+
+      const samplesReady = metrics.totalObserved >= config.v2.minV1CalibrationSamples;
+      const adoptionReady = observedAdoptionRate >= config.v2.minV1AdoptionRate;
+
+      if ((!samplesReady || !adoptionReady) && !values.force) {
+        const msg = `Refusing to enable V2: V1 reliability gate not met (samples=${metrics.totalObserved}/${config.v2.minV1CalibrationSamples}, adoption=${observedAdoptionRate.toFixed(3)}/${config.v2.minV1AdoptionRate}). Pass --force --reason "..." to override explicitly.`;
+        if (values.json) {
+          printJson(io, { enabled: false, error: "v1_reliability_gate_unmet", message: msg });
+        } else {
+          writeErr(io, `${msg}\n`);
+        }
+        return 1;
+      }
+
+      if ((!samplesReady || !adoptionReady) && values.force && !values.reason?.trim()) {
+        const msg = "Refusing --force V2 enable without a non-empty --reason explanation.";
+        if (values.json) {
+          printJson(io, { enabled: false, error: "override_reason_required", message: msg });
+        } else {
+          writeErr(io, `${msg}\n`);
+        }
+        return 1;
+      }
+
+      config.v2.enabled = true;
+      saveConfig(config, paths);
+
+      const res = {
+        enabled: true,
+        forced: Boolean(values.force && (!samplesReady || !adoptionReady)),
+        reason: values.reason ?? undefined,
+      };
+      if (values.json) {
+        printJson(io, res);
+      } else {
+        writeOut(io, "V2 auto-continuation ENABLED (circuit breakers & disarm scopes remain active).\n");
+      }
+      return 0;
+    }
+
+    if (action === "disable") {
+      config.v2.enabled = false;
+      saveConfig(config, paths);
+      if (values.json) {
+        printJson(io, { enabled: false });
+      } else {
+        writeOut(io, "V2 auto-continuation DISABLED (back to V1 clipboard-only mode).\n");
+      }
+      return 0;
+    }
+
+    if (action === "disarm") {
+      const scope = (values.scope ?? "*").trim() || "*";
+      const entry: DisarmedScope = {
+        scope,
+        forbidden: true,
+        reason: values.reason?.trim() || "Disarmed via tab v2 disarm",
+        createdAt: new Date().toISOString(),
+      };
+      predictionStore.upsertDisarmedScope(entry);
+      const nextConfigScopes = config.v2.disarmedScopes.filter((s) => s.scope !== scope);
+      nextConfigScopes.push(entry);
+      config.v2.disarmedScopes = nextConfigScopes;
+      saveConfig(config, paths);
+      syncDisarmFile(paths, predictionStore.listDisarmedScopes());
+
+      if (values.json) {
+        printJson(io, { disarmed: true, entry });
+      } else {
+        writeOut(io, `Disarmed V2 automation for scope "${scope}" (${entry.reason}).\n`);
+      }
+      return 0;
+    }
+
+    if (action === "arm") {
+      const scope = (values.scope ?? "*").trim() || "*";
+      predictionStore.removeDisarmedScope(scope);
+      config.v2.disarmedScopes = config.v2.disarmedScopes.filter((s) => s.scope !== scope);
+      saveConfig(config, paths);
+      syncDisarmFile(paths, predictionStore.listDisarmedScopes());
+
+      if (values.json) {
+        printJson(io, { armed: true, scope });
+      } else {
+        writeOut(io, `Removed disarm entry for scope "${scope}".\n`);
+      }
+      return 0;
+    }
+
+    writeErr(io, `Unknown v2 subcommand "${action}". Expected: status, enable, disable, disarm, arm.\n`);
+    return 1;
+  } finally {
+    db.close();
+  }
+}
+
+async function cmdHook(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    options: {
+      sync: { type: "boolean", default: false },
+      "payload-file": { type: "string" },
+    },
+    allowPositionals: true,
+  });
+
+  // Normalize all supported hook calling conventions:
+  // 1. `tab hook stop <agent>` | `tab hook pre-tool-guard <agent>` | `tab hook worker <agent> --payload-file <f>`
+  // 2. `tab hook <agent> stop` | `tab hook <agent> pretool-guard` | `tab hook <agent> pre-tool-guard` | `tab hook <agent> worker`
+  // 3. `tab hook codex-stop` (emitted by Codex installer)
+  let action = "";
+  let agentStr = "";
+
+  const p0 = positionals[0]?.toLowerCase() ?? "";
+  const p1 = positionals[1]?.toLowerCase() ?? "";
+
+  if (p0 === "codex-stop") {
+    action = "stop";
+    agentStr = "codex";
+  } else if (isAgentId(p0)) {
+    agentStr = p0;
+    action = p1 === "pretool-guard" ? "pre-tool-guard" : p1;
+  } else {
+    action = p0 === "pretool-guard" ? "pre-tool-guard" : p0;
+    agentStr = p1;
+  }
+
+  if (!isAgentId(agentStr)) {
+    // Fail-safe for host hook callers: always exit 0 with `{}`
+    writeOut(io, "{}\n");
+    return 0;
+  }
+
+  const paths = resolveTabPaths(undefined, env);
+
+  if (action === "pre-tool-guard") {
+    const out = await handlePreToolGuardCommand({
+      agent: agentStr,
+      stdinText: io.stdinText,
+      env,
+    });
+    if (out.stdout) {
+      writeOut(io, out.stdout.endsWith("\n") ? out.stdout : `${out.stdout}\n`);
+    }
+    return out.exitCode;
+  }
+
+  if (action === "stop") {
+    const out = await handleStopHookCommand({
+      agent: agentStr,
+      sync: Boolean(values.sync),
+      stdinText: io.stdinText,
+      env,
+      paths,
+      registry: io.registry,
+      clipboard: io.clipboard,
+      cliEntryPath: io.cliEntryPath ?? resolveDefaultTabBinPath(io),
+      spawnWorker: io.spawnWorker,
+    });
+    if (out.stdout) {
+      writeOut(io, out.stdout.endsWith("\n") ? out.stdout : `${out.stdout}\n`);
+    }
+    return out.exitCode;
+  }
+
+  if (action === "worker") {
+    const payloadFile = values["payload-file"]?.trim();
+    if (!payloadFile) {
+      return 0;
+    }
+    const res = await handleHookWorkerCommand({
+      agent: agentStr,
+      payloadFile,
+      env,
+      paths,
+      registry: io.registry,
+      clipboard: io.clipboard,
+    });
+    return res.exitCode;
+  }
+
+  writeOut(io, "{}\n");
+  return 0;
+}
+
+/**
+ * Programmatic CLI entrypoint for in-process testing and direct execution.
+ * Returns numeric process exit code without calling `process.exit()`.
+ */
+export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
+  const env = io.env ?? process.env;
+  const cmd = argv[0];
+
+  if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
+    writeOut(io, formatHelp());
+    return 0;
+  }
+  if (cmd === "-v" || cmd === "--version" || cmd === "version") {
+    writeOut(io, `${TAB_CLI_VERSION}\n`);
+    return 0;
+  }
+
+  const rest = argv.slice(1);
+  try {
+    switch (cmd) {
+      case "init":
+        return await cmdInit(rest, io, env);
+      case "doctor":
+        return await cmdDoctor(rest, io, env);
+      case "install":
+        return await cmdInstallOrUninstall("install", rest, io, env);
+      case "uninstall":
+        return await cmdInstallOrUninstall("uninstall", rest, io, env);
+      case "ingest":
+        return await cmdIngest(rest, io, env);
+      case "soul":
+        return await cmdSoul(rest, io, env);
+      case "clip":
+        return await cmdClip(rest, io, env);
+      case "history":
+        return await cmdHistory(rest, io, env);
+      case "metrics":
+        return await cmdMetrics(rest, io, env);
+      case "eval":
+        return await cmdEval(rest, io, env);
+      case "v2":
+        return await cmdV2(rest, io, env);
+      case "hook":
+        return await cmdHook(rest, io, env);
+      default:
+        writeErr(io, `Unknown command "${cmd}". Run "tab --help" for usage.\n`);
+        return 1;
+    }
+  } catch (err) {
+    writeErr(io, `Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
+
+function isDirectExecution(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(entry) === resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isDirectExecution()) {
+  suppressSqliteExperimentalWarning();
+  runCli(process.argv.slice(2))
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((err) => {
+      process.stderr.write(`Fatal error: ${err instanceof Error ? err.message : String(err)}\n`);
+      process.exitCode = 1;
+    });
+}

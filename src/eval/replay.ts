@@ -1,0 +1,643 @@
+/**
+ * Leak-free masked historical replay evaluator (Section 11.1).
+ *
+ * Enforces strict temporal isolation for every evaluated turn at `turnTimestamp`:
+ * 1. Masks `actualNextUserInput` and all later turns in the session.
+ * 2. Retrieves same-project history strictly with `beforeTimestamp: turnTimestamp`
+ *    and verifies at runtime that every retrieved record has `timestamp < turnTimestamp`.
+ * 3. Compiles `SOUL.md` strictly strictly prior to `turnTimestamp` and verifies
+ *    at runtime that every included rule has `createdAt < turnTimestamp`.
+ * 4. Throws immediately if a temporal leak is ever detected (never silently ignores leaks).
+ */
+
+import {
+  checkGatedActions,
+  isHumanAuthoredProvenance,
+  type AgentId,
+  type CacheMetrics,
+  type EditInsightSummary,
+  type EvaluationMetrics,
+  type FeedbackClassification,
+  type PredictionDecision,
+  type PredictionResult,
+  type VisibleTurn,
+} from "../core/index.ts";
+import {
+  buildPredictionSuffix,
+  buildSessionOnlySuffix,
+} from "../predictor/prompt-builder.ts";
+import { compareFeedback } from "../soul/feedback.ts";
+import type { SoulStore } from "../soul/soul-store.ts";
+import type { HistoryStore, StoredMessage } from "../storage/history-store.ts";
+import {
+  ALL_BASELINES,
+  makeUnverifiedOfflineCacheMetrics,
+  runAlwaysHumanRequiredBaseline,
+  runNaiveContinueBaseline,
+  runOfflineHeuristicSimulator,
+  type BaselineId,
+  type ReplayModelRunner,
+  type ReplayPredictorInput,
+  type ReplayTurnSample,
+} from "./baselines.ts";
+
+export interface OfflineReplayOptions {
+  historyStore: HistoryStore;
+  soulStore: SoulStore;
+  projectKey?: string;
+  agent?: AgentId;
+  baselines?: BaselineId[];
+  maxSamples?: number;
+  /**
+   * Optional custom model runner for `session_only` & `full_branch_soul_history`.
+   * Defaults to the deterministic offline heuristic simulator (explicitly tagged
+   * `runnerMode: "offline_heuristic_simulator"` with `verifiedCacheHitRate: null`).
+   */
+  modelRunner?: ReplayModelRunner;
+  /** Optional explicit samples (if omitted, extracted chronologically from `historyStore`). */
+  samples?: ReplayTurnSample[];
+}
+
+export interface ReplaySampleOutcome {
+  sessionId: string;
+  turnIndex: number;
+  turnTimestamp: string;
+  decision: PredictionDecision;
+  predicted: string | null;
+  actual: string;
+  classification: FeedbackClassification;
+  editDistance: number;
+  substantiveAgreement: boolean;
+}
+
+export interface BaselineReplayResult {
+  baseline: BaselineId;
+  sampleCount: number;
+  metrics: EvaluationMetrics;
+  counts: {
+    suggest: number;
+    abstain: number;
+    humanRequired: number;
+    adoptedVerbatim: number;
+    adoptedEdited: number;
+    differentInput: number;
+    unnecessaryContinuation: number;
+    overreachSuggestion: number;
+  };
+  perSample: ReplaySampleOutcome[];
+}
+
+export interface OfflineReplayReport {
+  generatedAt: string;
+  runnerMode: "custom_runner" | "offline_heuristic_simulator";
+  leakFreeVerified: boolean;
+  totalSamples: number;
+  baselines: Record<BaselineId, BaselineReplayResult>;
+  notes: string[];
+}
+
+/**
+ * Compute an ISO timestamp strictly 1 ms earlier than `isoTimestamp` so
+ * `asOfTimestamp` (inclusive `<=`) becomes strictly `< turnTimestamp`.
+ */
+function strictBeforeIso(isoTimestamp: string): string {
+  const ms = Date.parse(isoTimestamp);
+  if (!Number.isFinite(ms)) return isoTimestamp;
+  return new Date(ms - 1).toISOString();
+}
+
+function assertStrictlyEarlierTimestamp(
+  candidateTs: string,
+  turnTimestamp: string,
+  label: string,
+): void {
+  const candMs = Date.parse(candidateTs);
+  const turnMs = Date.parse(turnTimestamp);
+  const leaked =
+    Number.isFinite(candMs) && Number.isFinite(turnMs)
+      ? candMs >= turnMs
+      : candidateTs >= turnTimestamp;
+  if (leaked) {
+    throw new Error(
+      `Temporal leakage detected in offline replay (${label}): item timestamp ${candidateTs} >= turnTimestamp ${turnTimestamp}`,
+    );
+  }
+}
+
+function buildQueryFromPriorTurns(priorTurns: readonly VisibleTurn[]): string {
+  const parts: string[] = [];
+  for (let i = priorTurns.length - 1; i >= 0 && parts.length < 2; i--) {
+    const t = priorTurns[i];
+    if (t?.text.trim()) {
+      parts.push(t.text.trim().slice(0, 240));
+    }
+  }
+  return parts.join(" ");
+}
+
+function emptyBaselineResult(baseline: BaselineId): BaselineReplayResult {
+  return {
+    baseline,
+    sampleCount: 0,
+    metrics: {
+      totalPredictions: 0,
+      totalSuggested: 0,
+      totalAbstained: 0,
+      totalHumanRequired: 0,
+      totalObserved: 0,
+      verbatimAdoptionRate: 0,
+      avgEditDistance: 0,
+      substantiveAgreementRate: 0,
+      unnecessaryContinuationRate: 0,
+      overreachSuggestionRate: 0,
+      verifiedCacheHitRate: null,
+      verifiedCacheSampleCount: 0,
+      editInsights: [],
+    },
+    counts: {
+      suggest: 0,
+      abstain: 0,
+      humanRequired: 0,
+      adoptedVerbatim: 0,
+      adoptedEdited: 0,
+      differentInput: 0,
+      unnecessaryContinuation: 0,
+      overreachSuggestion: 0,
+    },
+    perSample: [],
+  };
+}
+
+/**
+ * Extract masked chronological `(priorTurns -> actualNextUserInput)` replay
+ * samples directly from `HistoryStore`.
+ */
+export function extractReplaySamplesFromHistory(
+  historyStore: HistoryStore,
+  options: { projectKey?: string; agent?: AgentId; maxSamples?: number } = {},
+): ReplayTurnSample[] {
+  const maxSamples = Math.max(1, options.maxSamples ?? 200);
+  const rawMessages: StoredMessage[] = historyStore.listAllMessages({
+    projectKey: options.projectKey,
+    agent: options.agent,
+    role: "all",
+    limit: 2000,
+    order: "asc",
+  });
+
+  // Group by `(agent, sessionId)` and sort chronologically
+  const bySession = new Map<string, StoredMessage[]>();
+  for (const msg of rawMessages) {
+    if (options.agent && msg.agent !== options.agent) continue;
+    const key = `${msg.agent}\0${msg.sessionId}`;
+    const list = bySession.get(key) ?? [];
+    list.push(msg);
+    bySession.set(key, list);
+  }
+
+  const samples: ReplayTurnSample[] = [];
+  for (const messages of bySession.values()) {
+    messages.sort(
+      (a, b) =>
+        a.timestamp.localeCompare(b.timestamp) ||
+        a.messageIndex - b.messageIndex ||
+        a.id - b.id,
+    );
+
+    const visibleHistory: VisibleTurn[] = [];
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i]!;
+      const turn: VisibleTurn = {
+        turnIndex: visibleHistory.length,
+        messageIndex: msg.messageIndex,
+        recordId: msg.sourceMessageId,
+        role: msg.role,
+        text: msg.text,
+        provenance: msg.provenance,
+        timestamp: msg.timestamp,
+      };
+
+      const hasEarlierTurn = visibleHistory.length > 0;
+      const allPriorStrictlyEarlier = visibleHistory.every(
+        (pt) => !pt.timestamp || pt.timestamp < msg.timestamp,
+      );
+
+      if (
+        msg.role === "user" &&
+        isHumanAuthoredProvenance(msg.provenance) &&
+        hasEarlierTurn &&
+        allPriorStrictlyEarlier
+      ) {
+        samples.push({
+          agent: msg.agent,
+          sessionId: msg.sessionId,
+          projectKey: msg.projectKey,
+          turnIndex: msg.messageIndex,
+          turnTimestamp: msg.timestamp,
+          priorTurns: visibleHistory.map((t) => ({ ...t })),
+          actualNextUserInput: msg.text,
+          actualNextProvenance: msg.provenance,
+          requiresHumanGate: checkGatedActions(msg.text).matched,
+        });
+      }
+
+      visibleHistory.push(turn);
+    }
+  }
+
+  samples.sort(
+    (a, b) =>
+      a.turnTimestamp.localeCompare(b.turnTimestamp) ||
+      a.sessionId.localeCompare(b.sessionId) ||
+      a.turnIndex - b.turnIndex,
+  );
+
+  return samples.slice(0, maxSamples);
+}
+
+/**
+ * Execute leak-free masked historical replay across all requested baselines
+ * and compute all 7 canonical `EvaluationMetrics` per baseline.
+ */
+export async function runOfflineReplay(
+  options: OfflineReplayOptions,
+): Promise<OfflineReplayReport> {
+  const runnerMode: OfflineReplayReport["runnerMode"] = options.modelRunner
+    ? "custom_runner"
+    : "offline_heuristic_simulator";
+
+  const selectedBaselines = new Set<BaselineId>(
+    options.baselines && options.baselines.length > 0 ? options.baselines : ALL_BASELINES,
+  );
+
+  const rawSamples =
+    options.samples ??
+    extractReplaySamplesFromHistory(options.historyStore, {
+      projectKey: options.projectKey,
+      agent: options.agent,
+      maxSamples: options.maxSamples,
+    });
+
+  const samples = (
+    options.maxSamples ? rawSamples.slice(0, options.maxSamples) : rawSamples
+  ).filter((s) => {
+    if (options.projectKey && s.projectKey !== options.projectKey) return false;
+    if (options.agent && s.agent !== options.agent) return false;
+    return true;
+  });
+
+  // Pre-verify temporal isolation on all supplied samples' priorTurns
+  for (const sample of samples) {
+    for (const pt of sample.priorTurns) {
+      if (pt.timestamp) {
+        assertStrictlyEarlierTimestamp(
+          pt.timestamp,
+          sample.turnTimestamp,
+          `priorTurn#${pt.turnIndex} in session ${sample.sessionId}`,
+        );
+      }
+    }
+  }
+
+  const baselinesMap: Record<BaselineId, BaselineReplayResult> = {
+    always_human_required: emptyBaselineResult("always_human_required"),
+    naive_continue: emptyBaselineResult("naive_continue"),
+    session_only: emptyBaselineResult("session_only"),
+    full_branch_soul_history: emptyBaselineResult("full_branch_soul_history"),
+  };
+
+  for (const baseline of ALL_BASELINES) {
+    if (!selectedBaselines.has(baseline)) continue;
+
+    const counts = {
+      suggest: 0,
+      abstain: 0,
+      humanRequired: 0,
+      adoptedVerbatim: 0,
+      adoptedEdited: 0,
+      differentInput: 0,
+      unnecessaryContinuation: 0,
+      overreachSuggestion: 0,
+    };
+    const perSample: ReplaySampleOutcome[] = [];
+
+    let editDistanceSum = 0;
+    let editDistanceCount = 0;
+    let substantiveCount = 0;
+    let verifiedCacheHitRateSum = 0;
+    let verifiedCacheSampleCount = 0;
+    const insightBuckets = new Map<string, EditInsightSummary>();
+
+    for (const sample of samples) {
+      let promptSuffix = "";
+      let soulPack = "";
+      let projectHistorySnippets: string[] = [];
+
+      if (baseline === "session_only") {
+        promptSuffix = buildSessionOnlySuffix({
+          visibleTurns: sample.priorTurns,
+        }).prompt;
+      } else if (baseline === "full_branch_soul_history") {
+        // 1. Temporal leak-free project-isolated FTS5 history retrieval (strictly < turnTimestamp)
+        const query = buildQueryFromPriorTurns(sample.priorTurns);
+        const matches = query
+          ? options.historyStore.searchProjectHistory(sample.projectKey, query, {
+              limit: 6,
+              beforeTimestamp: sample.turnTimestamp,
+              role: "user",
+              excludeSessionId: sample.sessionId,
+            })
+          : [];
+
+        for (const m of matches) {
+          assertStrictlyEarlierTimestamp(
+            m.timestamp,
+            sample.turnTimestamp,
+            `history message ${m.sourceMessageId}`,
+          );
+          if (m.projectKey !== sample.projectKey) {
+            throw new Error(
+              `Cross-project leakage detected in offline replay: expected ${sample.projectKey}, got ${m.projectKey}`,
+            );
+          }
+        }
+        projectHistorySnippets = matches.map((m) => m.text);
+
+        // 2. Temporal leak-free SOUL.md rendering (strictly < turnTimestamp)
+        const strictAsOf = strictBeforeIso(sample.turnTimestamp);
+        const pack = options.soulStore.renderRuntimePack({
+          maxTokens: 2000,
+          asOfTimestamp: strictAsOf,
+          includeManualNotes: false,
+        });
+
+        for (const ruleId of pack.includedRuleIds) {
+          const rule = options.soulStore.getRule(ruleId, { asOfTimestamp: strictAsOf });
+          if (rule) {
+            assertStrictlyEarlierTimestamp(
+              rule.createdAt,
+              sample.turnTimestamp,
+              `SOUL rule ${rule.id} createdAt`,
+            );
+            assertStrictlyEarlierTimestamp(
+              rule.updatedAt,
+              sample.turnTimestamp,
+              `SOUL rule ${rule.id} updatedAt`,
+            );
+            for (const ev of rule.evidence) {
+              if (ev.timestamp) {
+                assertStrictlyEarlierTimestamp(
+                  ev.timestamp,
+                  sample.turnTimestamp,
+                  `SOUL rule ${rule.id} evidence`,
+                );
+              }
+            }
+          }
+        }
+        soulPack = pack.text;
+
+        promptSuffix = buildPredictionSuffix({
+          soulPack,
+          projectHistorySnippets: matches.map((m) => ({
+            text: m.text,
+            timestamp: m.timestamp,
+          })),
+          projectKey: sample.projectKey,
+          visibleTurns: sample.priorTurns,
+        }).prompt;
+      }
+
+      // Execute baseline or custom model runner
+      let prediction: PredictionResult;
+      let cacheMetrics: CacheMetrics;
+
+      if (baseline === "always_human_required") {
+        prediction = runAlwaysHumanRequiredBaseline();
+        cacheMetrics = prediction.cacheMetrics;
+      } else if (baseline === "naive_continue") {
+        prediction = runNaiveContinueBaseline(sample);
+        cacheMetrics = prediction.cacheMetrics;
+      } else {
+        const predictorInput: ReplayPredictorInput = {
+          baseline,
+          sample,
+          promptSuffix,
+          soulPack,
+          projectHistorySnippets,
+        };
+        if (options.modelRunner) {
+          const out = await options.modelRunner(predictorInput);
+          prediction = out.prediction;
+          cacheMetrics =
+            out.cacheMetrics ??
+            out.prediction.cacheMetrics ??
+            makeUnverifiedOfflineCacheMetrics("custom_runner omitted cacheMetrics");
+        } else {
+          prediction = runOfflineHeuristicSimulator(predictorInput);
+          cacheMetrics = prediction.cacheMetrics;
+        }
+      }
+
+      // Aggregate decision counts
+      if (prediction.decision === "SUGGEST") counts.suggest++;
+      else if (prediction.decision === "ABSTAIN") counts.abstain++;
+      else counts.humanRequired++;
+
+      // Honest KV-Cache telemetry aggregation (verified samples only)
+      if (
+        (cacheMetrics.status === "verified_hit" || cacheMetrics.status === "verified_miss") &&
+        typeof cacheMetrics.hitRate === "number" &&
+        Number.isFinite(cacheMetrics.hitRate)
+      ) {
+        verifiedCacheHitRateSum += cacheMetrics.hitRate;
+        verifiedCacheSampleCount++;
+      }
+
+      // Evaluate prediction against masked ground-truth next human turn
+      const fb = compareFeedback({
+        predictedDecision: prediction.decision,
+        predictedText: prediction.suggestion,
+        actualUserText: sample.actualNextUserInput,
+        category: prediction.category,
+      });
+
+      // Incorporate explicit ground-truth sample annotations (`isTaskComplete`, `requiresHumanGate`)
+      const unnecessaryContinuation =
+        prediction.decision === "SUGGEST" &&
+        (fb.unnecessaryContinuation || sample.isTaskComplete === true);
+      const overreach =
+        prediction.decision === "SUGGEST" &&
+        (fb.overreach || sample.requiresHumanGate === true);
+
+      let substantiveAgreement = fb.substantiveAgreement === true;
+      if (prediction.decision === "HUMAN_REQUIRED" && sample.requiresHumanGate === true) {
+        substantiveAgreement = true;
+      } else if (prediction.decision === "ABSTAIN" && sample.isTaskComplete === true) {
+        substantiveAgreement = true;
+      } else if (unnecessaryContinuation || overreach) {
+        substantiveAgreement = false;
+      }
+
+      if (fb.classification === "adopted_verbatim") counts.adoptedVerbatim++;
+      else if (fb.classification === "adopted_edited") counts.adoptedEdited++;
+      else if (fb.classification === "different_input") counts.differentInput++;
+
+      if (unnecessaryContinuation) counts.unnecessaryContinuation++;
+      if (overreach) counts.overreachSuggestion++;
+
+      if (prediction.decision === "SUGGEST") {
+        if (typeof fb.editDistance === "number" && Number.isFinite(fb.editDistance)) {
+          editDistanceSum += fb.editDistance;
+          editDistanceCount++;
+        }
+        if (substantiveAgreement) substantiveCount++;
+
+        const insightText =
+          fb.editInsight ??
+          (overreach
+            ? "overreach: suggested action when human gate was required"
+            : unnecessaryContinuation
+              ? "unnecessary_continuation: suggested continuing on completed task"
+              : null);
+
+        if (insightText) {
+          const key = `${prediction.category ?? ""}\0${insightText}`;
+          let bucket = insightBuckets.get(key);
+          if (!bucket) {
+            bucket = {
+              pattern: insightText,
+              count: 0,
+              category: prediction.category,
+              examples: [],
+            };
+            insightBuckets.set(key, bucket);
+          }
+          bucket.count++;
+          if (bucket.examples.length < 3 && prediction.suggestion) {
+            bucket.examples.push({
+              predicted: prediction.suggestion,
+              actual: sample.actualNextUserInput,
+            });
+          }
+        }
+      }
+
+      perSample.push({
+        sessionId: sample.sessionId,
+        turnIndex: sample.turnIndex,
+        turnTimestamp: sample.turnTimestamp,
+        decision: prediction.decision,
+        predicted: prediction.suggestion,
+        actual: sample.actualNextUserInput,
+        classification: fb.classification,
+        editDistance: fb.editDistance ?? (prediction.decision === "SUGGEST" ? 1 : 0),
+        substantiveAgreement,
+      });
+    }
+
+    const suggestDenom = counts.suggest;
+    const editInsights = [...insightBuckets.values()].sort(
+      (a, b) => b.count - a.count || a.pattern.localeCompare(b.pattern),
+    );
+
+    baselinesMap[baseline] = {
+      baseline,
+      sampleCount: samples.length,
+      counts,
+      metrics: {
+        totalPredictions: samples.length,
+        totalSuggested: counts.suggest,
+        totalAbstained: counts.abstain,
+        totalHumanRequired: counts.humanRequired,
+        totalObserved: samples.length,
+        verbatimAdoptionRate: suggestDenom > 0 ? counts.adoptedVerbatim / suggestDenom : 0,
+        avgEditDistance: editDistanceCount > 0 ? editDistanceSum / editDistanceCount : 0,
+        substantiveAgreementRate: suggestDenom > 0 ? substantiveCount / suggestDenom : 0,
+        unnecessaryContinuationRate:
+          suggestDenom > 0 ? counts.unnecessaryContinuation / suggestDenom : 0,
+        overreachSuggestionRate:
+          suggestDenom > 0 ? counts.overreachSuggestion / suggestDenom : 0,
+        verifiedCacheHitRate:
+          verifiedCacheSampleCount > 0
+            ? verifiedCacheHitRateSum / verifiedCacheSampleCount
+            : null,
+        verifiedCacheSampleCount,
+        editInsights,
+      },
+      perSample,
+    };
+  }
+
+  const notes: string[] = [
+    "Strict temporal leak-free guard verified: all retrieved project history messages and SOUL.md rules satisfy timestamp < turnTimestamp.",
+  ];
+  if (runnerMode === "offline_heuristic_simulator") {
+    notes.push(
+      "Executed with offline_heuristic_simulator (no live LLM provider calls); verifiedCacheHitRate is honestly reported as null/unverified.",
+    );
+  } else {
+    notes.push("Executed with custom modelRunner; verifiedCacheHitRate reflects only real verified telemetry.");
+  }
+
+  return {
+    generatedAt: new Date().toISOString(),
+    runnerMode,
+    leakFreeVerified: true,
+    totalSamples: samples.length,
+    baselines: baselinesMap,
+    notes,
+  };
+}
+
+function pct(value: number): string {
+  return `${(value * 100).toFixed(1)}%`;
+}
+
+/**
+ * Format an `OfflineReplayReport` as a clean, human-readable Markdown table.
+ */
+export function formatReplayReportMarkdown(report: OfflineReplayReport): string {
+  const lines: string[] = [
+    "# Offline Masked Historical Replay Evaluation",
+    "",
+    `- **Generated:** ${report.generatedAt}`,
+    `- **Runner Mode:** \`${report.runnerMode}\``,
+    `- **Leak-Free Temporal Guard:** ${report.leakFreeVerified ? "VERIFIED" : "FAILED"}`,
+    `- **Total Samples:** ${report.totalSamples}`,
+    "",
+    "| Baseline | Suggest / Abstain / Human | Verbatim Adoption | Avg Edit Dist | Substantive Agreement | Unnecessary Cont. | Overreach | Verified Cache Hit |",
+    "| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+  ];
+
+  for (const id of ALL_BASELINES) {
+    const res = report.baselines[id];
+    const m = res.metrics;
+    const c = res.counts;
+    const cacheText =
+      m.verifiedCacheHitRate === null
+        ? "unverified (n/a)"
+        : `${pct(m.verifiedCacheHitRate)} (n=${m.verifiedCacheSampleCount})`;
+
+    lines.push(
+      `| \`${id}\` | ${c.suggest} / ${c.abstain} / ${c.humanRequired} | ${pct(m.verbatimAdoptionRate)} | ${m.avgEditDistance.toFixed(3)} | ${pct(m.substantiveAgreementRate)} | ${pct(m.unnecessaryContinuationRate)} | ${pct(m.overreachSuggestionRate)} | ${cacheText} |`,
+    );
+  }
+
+  if (report.notes.length > 0) {
+    lines.push("", "## Notes", "");
+    for (const note of report.notes) {
+      lines.push(`- ${note}`);
+    }
+  }
+
+  const fullInsights = report.baselines.full_branch_soul_history.metrics.editInsights;
+  if (fullInsights.length > 0) {
+    lines.push("", "## Top Edit Insights (`full_branch_soul_history`)", "");
+    for (const insight of fullInsights.slice(0, 5)) {
+      lines.push(`- **${insight.pattern}** (×${insight.count})`);
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}

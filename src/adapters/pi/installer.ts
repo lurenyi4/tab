@@ -1,0 +1,256 @@
+/**
+ * Idempotent Pi extension installer/uninstaller (`settings.json`).
+ *
+ * Verified against `earendil-works/pi` (`packages/coding-agent/docs/extensions.md`,
+ * `settings.md`):
+ * - Global config: `~/.pi/agent/settings.json` (respecting `PI_AGENT_DIR`)
+ * - Project config: `<projectCwd>/.pi/settings.json`
+ * - Registers the extension entry in `settings.json`'s `"extensions": string[]`
+ *   pointing to the resolved `dist/adapters/pi/extension.js` (or `tab-intent/pi-extension`)
+ *   while preserving all sibling extensions and unrelated settings.
+ */
+
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { writeFileAtomic } from "../../core/index.ts";
+import type { HookFileChange, HookInstallOptions, HookInstallPlan } from "../types.ts";
+
+export const PI_EXTENSION_SPECIFIER = "tab-intent/pi-extension" as const;
+
+export interface PiInstallerEnv {
+  piAgentDir?: string;
+  env?: NodeJS.ProcessEnv;
+  /** Override the extension entry string written to `settings.json` (useful in tests/dev). */
+  extensionEntry?: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function resolveHomeDir(env: NodeJS.ProcessEnv): string {
+  return env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+}
+
+/** Resolve Pi's global agent directory (`PI_AGENT_DIR` or `~/.pi/agent`, respecting injected `env.HOME`/`env.USERPROFILE`). */
+export function resolvePiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.PI_AGENT_DIR?.trim();
+  if (override) {
+    return resolve(override);
+  }
+  return join(resolveHomeDir(env), ".pi", "agent");
+}
+
+export function resolvePiSettingsPath(
+  options: Pick<HookInstallOptions, "scope" | "projectCwd">,
+  installerEnv: PiInstallerEnv = {},
+): string {
+  if (options.scope === "project") {
+    const cwd = options.projectCwd ? resolve(options.projectCwd) : process.cwd();
+    return join(cwd, ".pi", "settings.json");
+  }
+  const agentDir = installerEnv.piAgentDir
+    ? resolve(installerEnv.piAgentDir)
+    : resolvePiAgentDir(installerEnv.env);
+  return join(agentDir, "settings.json");
+}
+
+/**
+ * Resolve the extension path to register in Pi's `settings.json`.
+ * Uses the built `dist/adapters/pi/extension.js` when present next to the
+ * installed package, falling back to `tab-intent/pi-extension`.
+ */
+export function resolveDefaultPiExtensionEntry(installerEnv: PiInstallerEnv = {}): string {
+  if (installerEnv.extensionEntry?.trim()) {
+    return installerEnv.extensionEntry.trim();
+  }
+  try {
+    const currentFile = fileURLToPath(import.meta.url);
+    const currentDir = dirname(currentFile);
+    // When running from built `dist/adapters/pi/installer.js`:
+    const builtSibling = join(currentDir, "extension.js");
+    if (existsSync(builtSibling)) {
+      return builtSibling;
+    }
+    // When running from source `src/adapters/pi/installer.ts`, check built `dist/`:
+    const repoDistExtension = resolve(currentDir, "../../../dist/adapters/pi/extension.js");
+    if (existsSync(repoDistExtension)) {
+      return repoDistExtension;
+    }
+  } catch {
+    // Fallback to package export specifier
+  }
+  return PI_EXTENSION_SPECIFIER;
+}
+
+/** Identify whether a Pi `extensions` or `packages` entry belongs to `tab-intent`. */
+export function isTabOwnedPiExtensionEntry(entry: unknown): boolean {
+  if (typeof entry !== "string") return false;
+  const normalized = entry.replace(/\\/g, "/");
+  return (
+    normalized === PI_EXTENSION_SPECIFIER ||
+    normalized === "npm:tab-intent" ||
+    normalized.startsWith("npm:tab-intent@") ||
+    normalized.endsWith("/adapters/pi/extension.js") ||
+    normalized.endsWith("/adapters/pi/extension.ts")
+  );
+}
+
+function readExistingSettings(filePath: string): {
+  existed: boolean;
+  data: Record<string, unknown>;
+  rawText: string;
+} {
+  if (!existsSync(filePath)) {
+    return { existed: false, data: {}, rawText: "" };
+  }
+  const rawText = readFileSync(filePath, "utf8");
+  const parsed: unknown = JSON.parse(rawText);
+  if (!isRecord(parsed)) {
+    throw new Error(`Invalid Pi settings.json at ${filePath}: root must be a JSON object`);
+  }
+  return { existed: true, data: { ...parsed }, rawText };
+}
+
+export function hasPiTabExtension(filePath: string): boolean {
+  if (!existsSync(filePath)) return false;
+  try {
+    const { data } = readExistingSettings(filePath);
+    const extensions = Array.isArray(data.extensions) ? data.extensions : [];
+    const packages = Array.isArray(data.packages) ? data.packages : [];
+    return (
+      extensions.some((entry) => isTabOwnedPiExtensionEntry(entry)) ||
+      packages.some((entry) => isTabOwnedPiExtensionEntry(entry))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function planPiInstall(
+  options: HookInstallOptions,
+  installerEnv: PiInstallerEnv = {},
+): Promise<{ plan: HookInstallPlan; nextContent: string; filePath: string }> {
+  const filePath = resolvePiSettingsPath(options, installerEnv);
+  const { existed, data, rawText } = readExistingSettings(filePath);
+  const targetEntry = resolveDefaultPiExtensionEntry(installerEnv);
+
+  const existingExtensions = Array.isArray(data.extensions)
+    ? data.extensions.filter((e): e is string => typeof e === "string")
+    : [];
+  const preservedExtensions = existingExtensions.filter(
+    (entry) => !isTabOwnedPiExtensionEntry(entry),
+  );
+  preservedExtensions.push(targetEntry);
+
+  const nextData: Record<string, unknown> = {
+    ...data,
+    extensions: preservedExtensions,
+  };
+  const nextContent = `${JSON.stringify(nextData, null, 2)}\n`;
+
+  const action: HookFileChange["action"] = !existed
+    ? "create"
+    : rawText === nextContent
+      ? "unchanged"
+      : "update";
+
+  const change: HookFileChange = {
+    filePath,
+    action,
+    description:
+      action === "unchanged"
+        ? "Pi extension entry for tab-intent is already up to date"
+        : `Register tab-intent Pi extension (${targetEntry}) in Pi settings.json`,
+    preview: nextContent,
+  };
+
+  return {
+    filePath,
+    nextContent,
+    plan: {
+      agent: "pi",
+      changes: [change],
+      manualSteps:
+        options.scope === "project"
+          ? [
+              "Ensure this project is trusted in Pi so `.pi/settings.json` project-local extensions load.",
+            ]
+          : undefined,
+    },
+  };
+}
+
+export async function installPiExtension(
+  options: HookInstallOptions,
+  installerEnv: PiInstallerEnv = {},
+): Promise<HookInstallPlan> {
+  const { plan, nextContent, filePath } = await planPiInstall(options, installerEnv);
+  const change = plan.changes[0];
+  if (change && (change.action === "create" || change.action === "update")) {
+    writeFileAtomic(filePath, nextContent, 0o600);
+  }
+  return plan;
+}
+
+export async function uninstallPiExtension(
+  options: Omit<HookInstallOptions, "tabBinPath">,
+  installerEnv: PiInstallerEnv = {},
+): Promise<HookInstallPlan> {
+  const filePath = resolvePiSettingsPath(options, installerEnv);
+  if (!existsSync(filePath)) {
+    return {
+      agent: "pi",
+      changes: [
+        {
+          filePath,
+          action: "unchanged",
+          description: "Pi settings.json does not exist; nothing to remove",
+        },
+      ],
+    };
+  }
+
+  const { data } = readExistingSettings(filePath);
+  const existingExtensions = Array.isArray(data.extensions)
+    ? data.extensions.filter((e): e is string => typeof e === "string")
+    : [];
+  const kept = existingExtensions.filter((entry) => !isTabOwnedPiExtensionEntry(entry));
+  const removedCount = existingExtensions.length - kept.length;
+
+  if (removedCount === 0) {
+    return {
+      agent: "pi",
+      changes: [
+        {
+          filePath,
+          action: "unchanged",
+          description: "No tab-intent extension entries found in Pi settings.json",
+        },
+      ],
+    };
+  }
+
+  const nextData: Record<string, unknown> = { ...data };
+  if (kept.length > 0) {
+    nextData.extensions = kept;
+  } else {
+    delete nextData.extensions;
+  }
+  const nextContent = `${JSON.stringify(nextData, null, 2)}\n`;
+  writeFileAtomic(filePath, nextContent, 0o600);
+
+  return {
+    agent: "pi",
+    changes: [
+      {
+        filePath,
+        action: "update",
+        description: `Removed ${removedCount} tab-intent extension entry(s) from Pi settings.json while preserving sibling extensions`,
+        preview: nextContent,
+      },
+    ],
+  };
+}

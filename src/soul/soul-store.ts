@@ -1,0 +1,950 @@
+/**
+ * Human-readable, editable `SOUL.md` preference store with marker-delimited
+ * managed sections, strict project-isolation validation, CJK-aware runtime
+ * pack budgeting, `asOfTimestamp` leak-free replay filtering, and full
+ * audit/undo revision history.
+ */
+
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import {
+  estimateTokens,
+  redactSecrets,
+  resolveTabPaths,
+  sha256,
+  writeFileAtomic,
+  type EvidenceRef,
+  type SoulCategory,
+  type SoulRule,
+  type SoulRuleStatus,
+} from "../core/index.ts";
+import type { TabDatabase } from "../storage/db.ts";
+
+export const SOUL_MARKER_START = "<!-- tab:soul:start -->" as const;
+export const SOUL_MARKER_END = "<!-- tab:soul:end -->" as const;
+
+export const SOUL_SECTIONS = [
+  "code_quality",
+  "testing_verification",
+  "autonomy_preferred",
+  "human_decision_required",
+  "correction_style",
+  "continuation_style",
+] as const;
+
+export type SoulSectionId = (typeof SOUL_SECTIONS)[number];
+
+export const SOUL_SECTION_META: Readonly<
+  Record<SoulSectionId, { title: string; category: SoulCategory; description: string }>
+> = {
+  code_quality: {
+    title: "Code Quality",
+    category: "architecture",
+    description: "General engineering standards, modularity, and change hygiene.",
+  },
+  testing_verification: {
+    title: "Testing & Verification",
+    category: "verification",
+    description: "Verification habits, test expectations, and negative-path checks.",
+  },
+  autonomy_preferred: {
+    title: "Autonomy Preferred",
+    category: "tooling",
+    description: "Safe local actions the user prefers agents to take proactively.",
+  },
+  human_decision_required: {
+    title: "Human Decision Required",
+    category: "safety",
+    description: "Boundaries where predictions must stop and defer to the human.",
+  },
+  correction_style: {
+    title: "Correction Style",
+    category: "communication",
+    description: "How the user phrases corrections, constraints, and feedback.",
+  },
+  continuation_style: {
+    title: "Continuation Style",
+    category: "workflow",
+    description: "How the user paces next steps, scope boundaries, and follow-ups.",
+  },
+};
+
+const CATEGORY_TO_SECTION: Readonly<Record<SoulCategory, SoulSectionId>> = {
+  architecture: "code_quality",
+  verification: "testing_verification",
+  tooling: "autonomy_preferred",
+  safety: "human_decision_required",
+  communication: "correction_style",
+  workflow: "continuation_style",
+};
+
+export function sectionForCategory(category: SoulCategory): SoulSectionId {
+  return CATEGORY_TO_SECTION[category];
+}
+
+export function categoryForSection(section: SoulSectionId): SoulCategory {
+  return SOUL_SECTION_META[section].category;
+}
+
+export interface StoredSoulRule extends SoulRule {
+  section: SoulSectionId;
+}
+
+export interface ProposeSoulRuleInput {
+  /** Optional stable ID; derived deterministically from `(section, appliesWhen, action)` when omitted. */
+  id?: string;
+  section?: SoulSectionId;
+  category?: SoulCategory;
+  appliesWhen: string;
+  judgment: string;
+  action: string;
+  exceptions?: string;
+  confidence?: number;
+  status?: SoulRuleStatus;
+  evidence: EvidenceRef[];
+  timestamp?: string;
+}
+
+export interface SoulIsolationValidation {
+  ok: boolean;
+  reasons: string[];
+}
+
+export interface SoulRevisionEntry {
+  revision: number;
+  action: "add" | "update" | "revert" | "undo";
+  ruleId: string | null;
+  summary: string;
+  before: StoredSoulRule[] | null;
+  after: StoredSoulRule[];
+  createdAt: string;
+}
+
+export interface SoulMutationResult {
+  applied: boolean;
+  action: "add" | "update" | "revert" | "rejected" | "dry_run";
+  rule?: StoredSoulRule;
+  revision?: number;
+  rejectionReasons?: string[];
+}
+
+export interface SoulUndoResult {
+  undone: boolean;
+  restoredRevision?: number;
+  summary?: string;
+}
+
+export interface RuntimePackOptions {
+  /** Maximum CJK-aware estimated tokens to emit (default 2000). */
+  maxTokens?: number;
+  /** Exclude managed rules created strictly after this ISO timestamp (leak-free offline replay). */
+  asOfTimestamp?: string;
+  /** Include manual user notes placed outside managed markers (default true). */
+  includeManualNotes?: boolean;
+}
+
+export interface RuntimePackResult {
+  text: string;
+  estimatedTokens: number;
+  includedRuleIds: string[];
+  droppedRuleIds: string[];
+  includedManualNotes: boolean;
+}
+
+interface PersistedSoulState {
+  version: 1;
+  revision: number;
+  rules: StoredSoulRule[];
+  updatedAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Strict Project-Isolation Guard
+// ---------------------------------------------------------------------------
+
+const ISOLATION_VIOLATION_PATTERNS: ReadonlyArray<{ name: string; pattern: RegExp }> = [
+  {
+    name: "absolute_unix_path",
+    pattern:
+      /(?:^|[\s`'"(])(?:\/(?:Users|home|var|opt|etc|tmp|srv|mnt|Volumes|private)\/[^\s`'")]+)/,
+  },
+  {
+    name: "absolute_windows_path",
+    pattern: /(?:^|[\s`'"(])[A-Za-z]:\\[^\s`'")]+/,
+  },
+  {
+    name: "home_relative_path",
+    pattern: /(?:^|[\s`'"(])~\/[A-Za-z0-9._/-]+/,
+  },
+  {
+    name: "repo_url_or_slug",
+    pattern: /\b(?:github\.com|gitlab\.com|bitbucket\.org)\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/i,
+  },
+  {
+    name: "git_branch_name",
+    pattern:
+      /\b(?:refs\/heads\/[^\s]+|origin\/[A-Za-z0-9._/-]+|(?:feature|feat|fix|hotfix|bugfix|release|chore)\/[A-Za-z0-9._-]{2,})/i,
+  },
+  {
+    name: "issue_or_pr_number",
+    pattern: /\b(?:PR|pull\s+request|issue|ticket)\s*#?\d+\b|(?:^|\s)#\d{2,}\b|\b[A-Z]{2,6}-\d{2,}\b/i,
+  },
+  {
+    name: "one_off_task_status",
+    pattern:
+      /\b(?:currently\s+working\s+on|right\s+now\s+(?:we|i)\s+are|in\s+this\s+(?:pr|sprint|ticket|branch)|today'?s\s+task|currently\s+fixing|current\s+branch\s+is)\b|正在(?:修复|开发|处理)(?:这个|当前)/i,
+  },
+];
+
+/**
+ * Validate that a candidate `SOUL.md` rule is strictly global/portable and
+ * contains zero project paths, repo identifiers, secrets, branch names,
+ * issue numbers, or one-off task status.
+ */
+export function validateSoulRuleIsolation(
+  input: Pick<ProposeSoulRuleInput, "appliesWhen" | "judgment" | "action" | "exceptions">,
+  options: { forbiddenTerms?: readonly string[] } = {},
+): SoulIsolationValidation {
+  const reasons: string[] = [];
+  const fields: Array<[string, string | undefined]> = [
+    ["appliesWhen", input.appliesWhen],
+    ["judgment", input.judgment],
+    ["action", input.action],
+    ["exceptions", input.exceptions],
+  ];
+
+  const combined = fields
+    .map(([, v]) => v?.trim() ?? "")
+    .filter(Boolean)
+    .join("\n");
+
+  if (!input.appliesWhen.trim() || !input.judgment.trim() || !input.action.trim()) {
+    reasons.push("missing_required_fields");
+  }
+
+  if (redactSecrets(combined) !== combined) {
+    reasons.push("contains_secret_or_credential");
+  }
+
+  for (const { name, pattern } of ISOLATION_VIOLATION_PATTERNS) {
+    if (pattern.test(combined)) {
+      reasons.push(name);
+    }
+  }
+
+  if (options.forbiddenTerms) {
+    const lower = combined.toLowerCase();
+    for (const term of options.forbiddenTerms) {
+      const needle = term.trim().toLowerCase();
+      if (needle.length >= 3 && lower.includes(needle)) {
+        reasons.push(`contains_project_specific_term:${term.trim()}`);
+      }
+    }
+  }
+
+  return { ok: reasons.length === 0, reasons };
+}
+
+// ---------------------------------------------------------------------------
+// Markdown Rendering & Manual-Edit Preservation
+// ---------------------------------------------------------------------------
+
+const DEFAULT_SOUL_HEADER = `# SOUL.md — Cross-Project Developer Preferences
+
+> Managed by \`tab-intent\`. Manual edits outside \`${SOUL_MARKER_START}\` / \`${SOUL_MARKER_END}\`
+> (and manual bullets without a \`[rule_...]\` prefix) are preserved automatically.
+> Global rules must remain project-agnostic (no paths, repo names, secrets, or task status).
+`;
+
+const STATUS_RANK: Readonly<Record<SoulRuleStatus, number>> = {
+  confirmed: 3,
+  emerging: 2,
+  hypothesis: 1,
+  deprecated: 0,
+};
+
+function compareRulesDeterministic(a: StoredSoulRule, b: StoredSoulRule): number {
+  const statusDiff = STATUS_RANK[b.status] - STATUS_RANK[a.status];
+  if (statusDiff !== 0) return statusDiff;
+  if (b.confidence !== a.confidence) return b.confidence - a.confidence;
+  if (b.evidenceCount !== a.evidenceCount) return b.evidenceCount - a.evidenceCount;
+  return a.id.localeCompare(b.id);
+}
+
+function formatEvidenceCitations(evidence: readonly EvidenceRef[]): string {
+  if (evidence.length === 0) return "";
+  const cites = evidence
+    .slice(0, 6)
+    .map((e) => `${e.agent}:${e.sessionId}#${e.messageIndex}`);
+  const suffix = evidence.length > 6 ? `, +${evidence.length - 6} more` : "";
+  return ` *(sources: ${cites.join(", ")}${suffix})*`;
+}
+
+function formatManagedRuleLine(rule: StoredSoulRule): string {
+  const conf = rule.confidence.toFixed(2);
+  const exc = rule.exceptions?.trim() ? ` | **Unless:** ${rule.exceptions.trim()}` : "";
+  const sources = formatEvidenceCitations(rule.evidence);
+  return `- **[${rule.id}]** _(${rule.status}, conf=${conf}, evidence=${rule.evidenceCount})_ **When:** ${rule.appliesWhen.trim()} | **Judgment:** ${rule.judgment.trim()} | **Action:** ${rule.action.trim()}${exc}${sources}`;
+}
+
+interface ParsedSoulFile {
+  prefix: string;
+  suffix: string;
+  manualSectionBullets: Record<SoulSectionId, string[]>;
+}
+
+function createEmptyManualBullets(): Record<SoulSectionId, string[]> {
+  return {
+    code_quality: [],
+    testing_verification: [],
+    autonomy_preferred: [],
+    human_decision_required: [],
+    correction_style: [],
+    continuation_style: [],
+  };
+}
+
+function parseExistingSoulFile(content: string): ParsedSoulFile {
+  const manualSectionBullets = createEmptyManualBullets();
+  const startIdx = content.indexOf(SOUL_MARKER_START);
+  const endIdx = content.indexOf(SOUL_MARKER_END);
+
+  if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) {
+    return {
+      prefix: content.trimEnd(),
+      suffix: "",
+      manualSectionBullets,
+    };
+  }
+
+  const prefix = content.slice(0, startIdx).trimEnd();
+  const managedBody = content.slice(startIdx + SOUL_MARKER_START.length, endIdx);
+  const suffix = content.slice(endIdx + SOUL_MARKER_END.length).trim();
+
+  // Preserve any handwritten user bullets added inside managed section headings
+  let currentSection: SoulSectionId | null = null;
+  for (const rawLine of managedBody.split(/\r?\n/)) {
+    const headingMatch = /^##\s+.*?\(`([a-z_]+)`\)\s*$/.exec(rawLine.trim());
+    if (headingMatch?.[1] && (SOUL_SECTIONS as readonly string[]).includes(headingMatch[1])) {
+      currentSection = headingMatch[1] as SoulSectionId;
+      continue;
+    }
+    if (currentSection && /^\s*-\s+/.test(rawLine) && !/^\s*-\s+\*\*\[rule_/.test(rawLine)) {
+      manualSectionBullets[currentSection].push(rawLine.trimEnd());
+    }
+  }
+
+  return { prefix, suffix, manualSectionBullets };
+}
+
+function renderManagedBlock(
+  rules: readonly StoredSoulRule[],
+  revision: number,
+  manualSectionBullets: Record<SoulSectionId, string[]>,
+): string {
+  const active = rules.filter((r) => r.status !== "deprecated");
+  const lines: string[] = [
+    SOUL_MARKER_START,
+    `<!-- tab:soul:revision=${revision} -->`,
+  ];
+
+  for (const section of SOUL_SECTIONS) {
+    const meta = SOUL_SECTION_META[section];
+    const sectionRules = active
+      .filter((r) => r.section === section)
+      .sort(compareRulesDeterministic);
+    const manualLines = manualSectionBullets[section];
+
+    lines.push("", `## ${meta.title} (\`${section}\`)`, "");
+    if (sectionRules.length === 0 && manualLines.length === 0) {
+      lines.push("_No rules yet._");
+      continue;
+    }
+    for (const rule of sectionRules) {
+      lines.push(formatManagedRuleLine(rule));
+    }
+    for (const manual of manualLines) {
+      lines.push(manual);
+    }
+  }
+
+  lines.push("", SOUL_MARKER_END);
+  return lines.join("\n");
+}
+
+function renderFullSoulMarkdown(
+  existingContent: string | null,
+  rules: readonly StoredSoulRule[],
+  revision: number,
+): string {
+  const parsed = existingContent
+    ? parseExistingSoulFile(existingContent)
+    : {
+        prefix: DEFAULT_SOUL_HEADER.trimEnd(),
+        suffix: "",
+        manualSectionBullets: createEmptyManualBullets(),
+      };
+
+  const prefix = parsed.prefix.trim() ? parsed.prefix.trimEnd() : DEFAULT_SOUL_HEADER.trimEnd();
+  const managed = renderManagedBlock(rules, revision, parsed.manualSectionBullets);
+  const parts = [prefix, managed];
+  if (parsed.suffix.trim()) {
+    parts.push(parsed.suffix.trim());
+  }
+  return `${parts.join("\n\n")}\n`;
+}
+
+function mergeEvidence(
+  existing: readonly EvidenceRef[],
+  incoming: readonly EvidenceRef[],
+): EvidenceRef[] {
+  const byKey = new Map<string, EvidenceRef>();
+  for (const item of [...existing, ...incoming]) {
+    const key = `${item.agent}:${item.sessionId}#${item.messageIndex}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, {
+        ...item,
+        excerpt: item.excerpt ? redactSecrets(item.excerpt).slice(0, 160) : undefined,
+      });
+    }
+  }
+  return [...byKey.values()];
+}
+
+function deriveRuleStatus(
+  evidence: readonly EvidenceRef[],
+  projectKeys: readonly string[],
+  explicit?: SoulRuleStatus,
+): SoulRuleStatus {
+  if (explicit === "deprecated") return "deprecated";
+  const distinctSessions = new Set(evidence.map((e) => `${e.agent}:${e.sessionId}`)).size;
+  if (projectKeys.length >= 2 && evidence.length >= 3) return "confirmed";
+  if (distinctSessions >= 2 || evidence.length >= 2) return "emerging";
+  return explicit ?? "hypothesis";
+}
+
+function computeRuleId(section: SoulSectionId, appliesWhen: string, action: string): string {
+  const normalized = `${section}:${appliesWhen.trim().toLowerCase()}:${action.trim().toLowerCase()}`;
+  return `rule_${sha256(normalized).slice(0, 10)}`;
+}
+
+// ---------------------------------------------------------------------------
+// SoulStore
+// ---------------------------------------------------------------------------
+
+export interface SoulStoreOptions {
+  soulPath?: string;
+  /** Optional SQLite database for durable `soul_revisions` audit log. */
+  db?: TabDatabase;
+}
+
+export class SoulStore {
+  readonly soulPath: string;
+  readonly statePath: string;
+  private readonly db?: TabDatabase;
+  private readonly fileRevisionsPath: string;
+
+  constructor(options: SoulStoreOptions = {}) {
+    const defaultPaths = resolveTabPaths();
+    this.soulPath = options.soulPath ?? defaultPaths.soulPath;
+    const baseDir = dirname(this.soulPath);
+    this.statePath = join(baseDir, "state", "soul-state.json");
+    this.fileRevisionsPath = join(baseDir, "state", "soul-revisions.json");
+    this.db = options.db;
+  }
+
+  private readState(): PersistedSoulState {
+    if (!existsSync(this.statePath)) {
+      return {
+        version: 1,
+        revision: 0,
+        rules: [],
+        updatedAt: new Date(0).toISOString(),
+      };
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(this.statePath, "utf8")) as PersistedSoulState;
+      if (parsed && parsed.version === 1 && Array.isArray(parsed.rules)) {
+        return parsed;
+      }
+    } catch {
+      // Corrupt state falls back cleanly rather than crashing host hooks
+    }
+    return {
+      version: 1,
+      revision: 0,
+      rules: [],
+      updatedAt: new Date(0).toISOString(),
+    };
+  }
+
+  private writeStateAndMarkdown(state: PersistedSoulState): void {
+    writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`, 0o600);
+    const existingMd = existsSync(this.soulPath)
+      ? readFileSync(this.soulPath, "utf8")
+      : null;
+    const rendered = renderFullSoulMarkdown(existingMd, state.rules, state.revision);
+    writeFileAtomic(this.soulPath, rendered, 0o600);
+  }
+
+  private appendRevision(entry: Omit<SoulRevisionEntry, "revision">): number {
+    if (this.db) {
+      const res = this.db.run(
+        `INSERT INTO soul_revisions (action, rule_id, summary, before_json, after_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          entry.action,
+          entry.ruleId,
+          entry.summary,
+          entry.before ? JSON.stringify(entry.before) : null,
+          JSON.stringify(entry.after),
+          entry.createdAt,
+        ],
+      );
+      return Number(res.lastInsertRowid);
+    }
+
+    const existing = this.readFileRevisions();
+    const nextRev = (existing[existing.length - 1]?.revision ?? 0) + 1;
+    const full: SoulRevisionEntry = { revision: nextRev, ...entry };
+    existing.push(full);
+    writeFileAtomic(this.fileRevisionsPath, `${JSON.stringify(existing.slice(-200), null, 2)}\n`, 0o600);
+    return nextRev;
+  }
+
+  private readFileRevisions(): SoulRevisionEntry[] {
+    if (!existsSync(this.fileRevisionsPath)) return [];
+    try {
+      const parsed = JSON.parse(readFileSync(this.fileRevisionsPath, "utf8"));
+      return Array.isArray(parsed) ? (parsed as SoulRevisionEntry[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Ensure `SOUL.md` exists on disk with all 6 sections initialized. */
+  ensureInitialized(): void {
+    if (!existsSync(this.soulPath)) {
+      const state = this.readState();
+      this.writeStateAndMarkdown(state);
+    }
+  }
+
+  private readAllRevisionsAscending(): SoulRevisionEntry[] {
+    if (this.db) {
+      const rows = this.db.all<{
+        revision: number;
+        action: string;
+        rule_id: string | null;
+        summary: string;
+        before_json: string | null;
+        after_json: string | null;
+        created_at: string;
+      }>("SELECT * FROM soul_revisions ORDER BY created_at ASC, revision ASC");
+
+      return rows.map((r) => ({
+        revision: r.revision,
+        action: r.action as SoulRevisionEntry["action"],
+        ruleId: r.rule_id,
+        summary: r.summary,
+        before: r.before_json ? (JSON.parse(r.before_json) as StoredSoulRule[]) : null,
+        after: r.after_json ? (JSON.parse(r.after_json) as StoredSoulRule[]) : [],
+        createdAt: r.created_at,
+      }));
+    }
+
+    return [...this.readFileRevisions()].sort(
+      (a, b) => a.createdAt.localeCompare(b.createdAt) || a.revision - b.revision,
+    );
+  }
+
+  /**
+   * Reconstruct the exact rule snapshot as of `asOfTimestamp` using recorded
+   * `soul_revisions` snapshots (falling back to filtering `updatedAt <= asOfTimestamp`
+   * and evidence timestamps so future updates to pre-existing rules never leak).
+   */
+  private reconstructRulesAsOf(asOfTimestamp: string): StoredSoulRule[] {
+    const revisions = this.readAllRevisionsAscending();
+    let snapshot: StoredSoulRule[];
+
+    if (revisions.length > 0) {
+      let latestAtOrBefore: SoulRevisionEntry | null = null;
+      for (const rev of revisions) {
+        if (rev.createdAt <= asOfTimestamp) {
+          latestAtOrBefore = rev;
+        } else {
+          break;
+        }
+      }
+      if (latestAtOrBefore) {
+        snapshot = structuredClone(latestAtOrBefore.after);
+      } else if (revisions[0]?.before) {
+        snapshot = structuredClone(revisions[0].before);
+      } else {
+        snapshot = [];
+      }
+    } else {
+      snapshot = structuredClone(this.readState().rules);
+    }
+
+    const filtered: StoredSoulRule[] = [];
+    for (const rule of snapshot) {
+      if (rule.createdAt > asOfTimestamp || rule.updatedAt > asOfTimestamp) {
+        continue;
+      }
+      const filteredEvidence = rule.evidence.filter(
+        (e) => !e.timestamp || e.timestamp <= asOfTimestamp,
+      );
+      const filteredProjects =
+        filteredEvidence.length > 0
+          ? Array.from(new Set(filteredEvidence.map((e) => e.projectKey)))
+          : rule.projectKeys;
+      filtered.push({
+        ...rule,
+        evidence: filteredEvidence,
+        evidenceCount:
+          rule.evidence.length > 0 ? filteredEvidence.length : rule.evidenceCount,
+        projectKeys: filteredProjects,
+      });
+    }
+    return filtered;
+  }
+
+  /** List stored `SOUL.md` rules with optional section, deprecation, and replay-timestamp filters. */
+  listRules(
+    options: {
+      section?: SoulSectionId;
+      includeDeprecated?: boolean;
+      asOfTimestamp?: string;
+    } = {},
+  ): StoredSoulRule[] {
+    const rules = options.asOfTimestamp
+      ? this.reconstructRulesAsOf(options.asOfTimestamp)
+      : this.readState().rules;
+    return rules
+      .filter((r) => {
+        if (!options.includeDeprecated && r.status === "deprecated") return false;
+        if (options.section && r.section !== options.section) return false;
+        return true;
+      })
+      .sort(compareRulesDeterministic);
+  }
+
+  getRule(ruleId: string, options: { asOfTimestamp?: string } = {}): StoredSoulRule | null {
+    const rules = options.asOfTimestamp
+      ? this.reconstructRulesAsOf(options.asOfTimestamp)
+      : this.readState().rules;
+    return rules.find((r) => r.id === ruleId) ?? null;
+  }
+
+  /**
+   * Propose (dryRun) or apply (insert/merge) a global preference rule to `SOUL.md`.
+   * Enforces strict project isolation before writing and logs a revision for undo.
+   */
+  proposeOrApplyRule(
+    input: ProposeSoulRuleInput,
+    options: { dryRun?: boolean; forbiddenTerms?: readonly string[] } = {},
+  ): SoulMutationResult {
+    const validation = validateSoulRuleIsolation(input, {
+      forbiddenTerms: options.forbiddenTerms,
+    });
+    if (!validation.ok) {
+      return {
+        applied: false,
+        action: "rejected",
+        rejectionReasons: validation.reasons,
+      };
+    }
+
+    const section: SoulSectionId =
+      input.section ?? (input.category ? sectionForCategory(input.category) : "continuation_style");
+    const category: SoulCategory = input.category ?? categoryForSection(section);
+    const ruleId = input.id?.trim() || computeRuleId(section, input.appliesWhen, input.action);
+    const now = input.timestamp ?? new Date().toISOString();
+
+    const state = this.readState();
+    const beforeRules = structuredClone(state.rules);
+    const existingIdx = state.rules.findIndex((r) => r.id === ruleId);
+
+    let nextRule: StoredSoulRule;
+    let action: "add" | "update";
+
+    if (existingIdx >= 0) {
+      const existing = state.rules[existingIdx]!;
+      const mergedEvidence = mergeEvidence(existing.evidence, input.evidence);
+      const mergedProjects = Array.from(
+        new Set([...existing.projectKeys, ...mergedEvidence.map((e) => e.projectKey)]),
+      );
+      const nextConfidence = Math.min(
+        0.99,
+        Math.max(existing.confidence, input.confidence ?? Math.min(0.95, 0.55 + mergedEvidence.length * 0.1)),
+      );
+      const nextStatus = deriveRuleStatus(mergedEvidence, mergedProjects, input.status);
+
+      nextRule = {
+        ...existing,
+        section,
+        category,
+        appliesWhen: input.appliesWhen.trim(),
+        judgment: input.judgment.trim(),
+        action: input.action.trim(),
+        exceptions: input.exceptions?.trim() || existing.exceptions,
+        confidence: Number(nextConfidence.toFixed(3)),
+        status: nextStatus,
+        evidence: mergedEvidence,
+        evidenceCount: mergedEvidence.length,
+        projectKeys: mergedProjects,
+        updatedAt: now,
+      };
+      action = "update";
+    } else {
+      const mergedEvidence = mergeEvidence([], input.evidence);
+      const mergedProjects = Array.from(new Set(mergedEvidence.map((e) => e.projectKey)));
+      const confidence = Math.min(
+        0.99,
+        Math.max(0.1, input.confidence ?? Math.min(0.9, 0.5 + mergedEvidence.length * 0.1)),
+      );
+      const status = deriveRuleStatus(mergedEvidence, mergedProjects, input.status);
+
+      nextRule = {
+        id: ruleId,
+        section,
+        category,
+        appliesWhen: input.appliesWhen.trim(),
+        judgment: input.judgment.trim(),
+        action: input.action.trim(),
+        exceptions: input.exceptions?.trim() || undefined,
+        confidence: Number(confidence.toFixed(3)),
+        status,
+        evidence: mergedEvidence,
+        evidenceCount: mergedEvidence.length,
+        projectKeys: mergedProjects,
+        createdAt: now,
+        updatedAt: now,
+      };
+      action = "add";
+    }
+
+    if (options.dryRun) {
+      return { applied: false, action: "dry_run", rule: nextRule };
+    }
+
+    const nextRules = structuredClone(state.rules);
+    if (existingIdx >= 0) {
+      nextRules[existingIdx] = nextRule;
+    } else {
+      nextRules.push(nextRule);
+    }
+
+    const revision = this.appendRevision({
+      action,
+      ruleId: nextRule.id,
+      summary: `${action} rule ${nextRule.id} (${section}): ${nextRule.judgment}`,
+      before: beforeRules,
+      after: nextRules,
+      createdAt: now,
+    });
+
+    this.writeStateAndMarkdown({
+      version: 1,
+      revision,
+      rules: nextRules,
+      updatedAt: now,
+    });
+
+    return {
+      applied: true,
+      action,
+      rule: nextRule,
+      revision,
+    };
+  }
+
+  /**
+   * Revert (remove) a specific managed rule by ID and record a revision entry.
+   */
+  revertRule(ruleId: string, reason = "user reverted rule"): SoulMutationResult {
+    const state = this.readState();
+    const idx = state.rules.findIndex((r) => r.id === ruleId);
+    if (idx === -1) {
+      return { applied: false, action: "rejected", rejectionReasons: ["rule_not_found"] };
+    }
+
+    const beforeRules = structuredClone(state.rules);
+    const removed = state.rules[idx]!;
+    const nextRules = state.rules.filter((r) => r.id !== ruleId);
+    const now = new Date().toISOString();
+
+    const revision = this.appendRevision({
+      action: "revert",
+      ruleId,
+      summary: `revert rule ${ruleId}: ${reason}`,
+      before: beforeRules,
+      after: nextRules,
+      createdAt: now,
+    });
+
+    this.writeStateAndMarkdown({
+      version: 1,
+      revision,
+      rules: nextRules,
+      updatedAt: now,
+    });
+
+    return { applied: true, action: "revert", rule: removed, revision };
+  }
+
+  /**
+   * Undo the most recent `SOUL.md` mutation by restoring its recorded `before` snapshot.
+   */
+  undoLastChange(): SoulUndoResult {
+    const revisions = this.listRevisions(20);
+    const target = revisions.find((r) => r.action !== "undo" && r.before !== null);
+    if (!target || !target.before) {
+      return { undone: false };
+    }
+
+    const state = this.readState();
+    const beforeUndo = structuredClone(state.rules);
+    const restoredRules = structuredClone(target.before);
+    const now = new Date().toISOString();
+
+    const rev = this.appendRevision({
+      action: "undo",
+      ruleId: target.ruleId,
+      summary: `undo revision #${target.revision} (${target.summary})`,
+      before: beforeUndo,
+      after: restoredRules,
+      createdAt: now,
+    });
+
+    this.writeStateAndMarkdown({
+      version: 1,
+      revision: rev,
+      rules: restoredRules,
+      updatedAt: now,
+    });
+
+    return {
+      undone: true,
+      restoredRevision: rev,
+      summary: `Reverted revision #${target.revision}: ${target.summary}`,
+    };
+  }
+
+  /** Return recent `SOUL.md` audit revisions (newest first). */
+  listRevisions(limit = 20): SoulRevisionEntry[] {
+    if (this.db) {
+      const rows = this.db.all<{
+        revision: number;
+        action: string;
+        rule_id: string | null;
+        summary: string;
+        before_json: string | null;
+        after_json: string | null;
+        created_at: string;
+      }>("SELECT * FROM soul_revisions ORDER BY revision DESC LIMIT ?", [limit]);
+
+      return rows.map((r) => ({
+        revision: r.revision,
+        action: r.action as SoulRevisionEntry["action"],
+        ruleId: r.rule_id,
+        summary: r.summary,
+        before: r.before_json ? (JSON.parse(r.before_json) as StoredSoulRule[]) : null,
+        after: r.after_json ? (JSON.parse(r.after_json) as StoredSoulRule[]) : [],
+        createdAt: r.created_at,
+      }));
+    }
+
+    return this.readFileRevisions().reverse().slice(0, limit);
+  }
+
+  /**
+   * Compile a deterministic, CJK-aware token-budgeted Runtime Pack for
+   * injection into the Form A prediction prompt.
+   *
+   * Supports `asOfTimestamp` so offline historical replay never leaks future
+   * preferences back into past turns.
+   */
+  renderRuntimePack(options: RuntimePackOptions = {}): RuntimePackResult {
+    const maxTokens = Math.max(100, options.maxTokens ?? 2_000);
+    const includeManualNotes = options.includeManualNotes ?? true;
+
+    const existingMd = existsSync(this.soulPath)
+      ? readFileSync(this.soulPath, "utf8")
+      : null;
+
+    let manualNotes = "";
+    if (includeManualNotes && existingMd) {
+      const parsed = parseExistingSoulFile(existingMd);
+      const customParts: string[] = [];
+      // Exclude default boilerplate header lines; keep user-authored prose/bullets outside markers
+      const nonDefaultPrefix = parsed.prefix
+        .replace(DEFAULT_SOUL_HEADER.trimEnd(), "")
+        .trim();
+      if (nonDefaultPrefix) customParts.push(nonDefaultPrefix);
+      for (const section of SOUL_SECTIONS) {
+        const bullets = parsed.manualSectionBullets[section];
+        if (bullets.length > 0) {
+          customParts.push(`### ${SOUL_SECTION_META[section].title} (manual)\n${bullets.join("\n")}`);
+        }
+      }
+      if (parsed.suffix.trim()) customParts.push(parsed.suffix.trim());
+      manualNotes = customParts.join("\n\n").trim();
+    }
+
+    const candidates = this.listRules({
+      includeDeprecated: false,
+      asOfTimestamp: options.asOfTimestamp,
+    });
+
+    const includedRuleIds: string[] = [];
+    const droppedRuleIds: string[] = [];
+    const bySection = new Map<SoulSectionId, string[]>();
+
+    let includedManualNotes = false;
+    const baseParts: string[] = [];
+    if (manualNotes) {
+      const manualSection = `### User Manual Notes\n${manualNotes}`;
+      if (estimateTokens(manualSection) <= Math.floor(maxTokens * 0.5)) {
+        baseParts.push(manualSection);
+        includedManualNotes = true;
+      }
+    }
+
+    const buildOutput = (): string => {
+      const blocks: string[] = [...baseParts];
+      for (const section of SOUL_SECTIONS) {
+        const lines = bySection.get(section);
+        if (!lines || lines.length === 0) continue;
+        blocks.push(`### ${SOUL_SECTION_META[section].title}\n${lines.join("\n")}`);
+      }
+      return blocks.join("\n\n").trim();
+    };
+
+    for (const rule of candidates) {
+      const compactLine = `- **When:** ${rule.appliesWhen} → **Judgment:** ${rule.judgment} → **Action:** ${rule.action}${rule.exceptions ? ` (Unless: ${rule.exceptions})` : ""}`;
+      const list = bySection.get(rule.section) ?? [];
+      list.push(compactLine);
+      bySection.set(rule.section, list);
+
+      const candidateText = buildOutput();
+      if (estimateTokens(candidateText) <= maxTokens) {
+        includedRuleIds.push(rule.id);
+      } else {
+        list.pop();
+        if (list.length === 0) bySection.delete(rule.section);
+        droppedRuleIds.push(rule.id);
+      }
+    }
+
+    const finalText = buildOutput();
+    return {
+      text: finalText,
+      estimatedTokens: estimateTokens(finalText),
+      includedRuleIds,
+      droppedRuleIds,
+      includedManualNotes,
+    };
+  }
+}

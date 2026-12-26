@@ -1,0 +1,867 @@
+/**
+ * Persistence layer for predictions, KV-Cache telemetry, passive calibration
+ * records, local suggestion queue (headless/SSH & multi-session recovery),
+ * 7-metric evaluation aggregation, and V2 opt-in governance state.
+ */
+
+import {
+  redactSecrets,
+  type AgentId,
+  type CacheMetrics,
+  type CacheVerificationStatus,
+  type CalibrationRecord,
+  type ClipboardWriteStatus,
+  type DisarmedScope,
+  type EditInsightSummary,
+  type EvaluationMetrics,
+  type FeedbackClassification,
+  type PredictionDecision,
+  type PredictionDeliveryStatus,
+  type PredictionRecord,
+  type SuggestionCandidate,
+  type SuggestionKind,
+  type SuggestionQueueItem,
+} from "../core/index.ts";
+import type { TabDatabase } from "./db.ts";
+import { HistoryStore } from "./history-store.ts";
+
+interface RawPredictionRow extends Record<string, unknown> {
+  id: string;
+  agent: string;
+  session_id: string;
+  project_key: string;
+  turn_id: string | null;
+  base_fingerprint: string | null;
+  decision: string;
+  suggestion: string | null;
+  suggestion_sha256: string | null;
+  alternates_json: string | null;
+  kind: string | null;
+  confidence: number;
+  reasoning: string;
+  category: string | null;
+  human_required_reason: string | null;
+  safety_gate_triggered: string | null;
+  model: string | null;
+  provider: string | null;
+  cache_metrics_json: string;
+  stale: number;
+  delivery_status: string;
+  created_at: string;
+}
+
+interface RawCalibrationRow extends Record<string, unknown> {
+  id: string;
+  prediction_id: string;
+  agent: string;
+  session_id: string;
+  project_key: string;
+  predicted_decision: string;
+  predicted_text: string | null;
+  actual_user_text: string | null;
+  classification: string;
+  edit_distance: number | null;
+  raw_edit_distance: number | null;
+  substantive_agreement: number | null;
+  unnecessary_continuation: number;
+  overreach: number;
+  edit_insight: string | null;
+  category: string | null;
+  recorded_at: string;
+}
+
+interface RawQueueRow extends Record<string, unknown> {
+  id: string;
+  prediction_id: string;
+  agent: string;
+  session_id: string;
+  project_key: string;
+  project_root: string;
+  text: string;
+  alternates_json: string | null;
+  kind: string;
+  confidence: number;
+  reasoning: string;
+  cache_status: string;
+  clipboard_status: string;
+  consumed: number;
+  created_at: string;
+}
+
+interface RawCacheTelemetryRow extends Record<string, unknown> {
+  prediction_id: string;
+  agent: string;
+  session_id: string;
+  project_key: string;
+  model: string | null;
+  provider: string | null;
+  status: string;
+  prefix_consistent: number;
+  input_tokens: number | null;
+  cached_input_tokens: number | null;
+  cache_creation_input_tokens: number | null;
+  output_tokens: number | null;
+  hit_rate: number | null;
+  latency_ms: number;
+  extra_cost_usd: number | null;
+  reason: string | null;
+  created_at: string;
+}
+
+export interface CacheTelemetryRecord extends CacheMetrics {
+  predictionId: string;
+  agent: AgentId;
+  sessionId: string;
+  projectKey: string;
+  model?: string;
+  provider?: string;
+  createdAt: string;
+}
+
+export interface MetricsFilterOptions {
+  agent?: AgentId;
+  projectKey?: string;
+  sinceTimestamp?: string;
+  beforeTimestamp?: string;
+}
+
+function parseJsonOrUndefined<T>(raw: string | null): T | undefined {
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return undefined;
+  }
+}
+
+function mapPredictionRow(row: RawPredictionRow): PredictionRecord {
+  const cacheMetrics = parseJsonOrUndefined<CacheMetrics>(row.cache_metrics_json) ?? {
+    status: "unverified",
+    prefixConsistent: false,
+    inputTokens: null,
+    cachedInputTokens: null,
+    cacheCreationInputTokens: null,
+    outputTokens: null,
+    hitRate: null,
+    latencyMs: 0,
+    extraCostUsd: null,
+  };
+  return {
+    id: row.id,
+    agent: row.agent as AgentId,
+    sessionId: row.session_id,
+    projectKey: row.project_key,
+    turnId: row.turn_id ?? undefined,
+    baseFingerprint: row.base_fingerprint ?? undefined,
+    decision: row.decision as PredictionDecision,
+    suggestion: row.suggestion,
+    suggestionSha256: row.suggestion_sha256,
+    alternates: parseJsonOrUndefined<SuggestionCandidate[]>(row.alternates_json),
+    kind: (row.kind as SuggestionKind | null) ?? null,
+    confidence: row.confidence,
+    reasoning: row.reasoning,
+    category: row.category ?? undefined,
+    humanRequiredReason: row.human_required_reason,
+    safetyGateTriggered: row.safety_gate_triggered,
+    model: row.model ?? undefined,
+    provider: row.provider ?? undefined,
+    cacheMetrics,
+    stale: row.stale === 1,
+    deliveryStatus: row.delivery_status as PredictionDeliveryStatus,
+    createdAt: row.created_at,
+  };
+}
+
+function mapCalibrationRow(row: RawCalibrationRow): CalibrationRecord {
+  return {
+    id: row.id,
+    predictionId: row.prediction_id,
+    agent: row.agent as AgentId,
+    sessionId: row.session_id,
+    projectKey: row.project_key,
+    predictedDecision: row.predicted_decision as PredictionDecision,
+    predictedText: row.predicted_text,
+    actualUserText: row.actual_user_text,
+    classification: row.classification as FeedbackClassification,
+    editDistance: row.edit_distance,
+    rawEditDistance: row.raw_edit_distance,
+    substantiveAgreement:
+      row.substantive_agreement === null ? null : row.substantive_agreement === 1,
+    unnecessaryContinuation: row.unnecessary_continuation === 1,
+    overreach: row.overreach === 1,
+    editInsight: row.edit_insight,
+    category: row.category ?? undefined,
+    recordedAt: row.recorded_at,
+  };
+}
+
+function mapQueueRow(row: RawQueueRow): SuggestionQueueItem {
+  return {
+    id: row.id,
+    predictionId: row.prediction_id,
+    agent: row.agent as AgentId,
+    sessionId: row.session_id,
+    projectKey: row.project_key,
+    projectRoot: row.project_root,
+    text: row.text,
+    alternates: parseJsonOrUndefined<SuggestionCandidate[]>(row.alternates_json),
+    kind: row.kind as SuggestionKind,
+    confidence: row.confidence,
+    reasoning: row.reasoning,
+    cacheStatus: row.cache_status as CacheVerificationStatus,
+    clipboardStatus: row.clipboard_status as ClipboardWriteStatus,
+    consumed: row.consumed === 1,
+    createdAt: row.created_at,
+  };
+}
+
+export class PredictionStore {
+  private readonly db: TabDatabase;
+  private readonly history: HistoryStore;
+
+  constructor(db: TabDatabase) {
+    this.db = db;
+    this.history = new HistoryStore(db);
+  }
+
+  /**
+   * Persist a prediction record, its KV-Cache telemetry row, and automatically
+   * register any generated suggestion/alternate/V2 text in `generated_digests`
+   * to prevent self-feedback poisoning.
+   */
+  savePrediction(record: PredictionRecord): void {
+    const safeSuggestion = record.suggestion ? redactSecrets(record.suggestion) : null;
+    const safeAlternates = record.alternates?.map((alt) => ({
+      ...alt,
+      text: redactSecrets(alt.text),
+      rationale: redactSecrets(alt.rationale),
+    }));
+
+    this.db.transaction(() => {
+      this.db.run(
+        `INSERT OR REPLACE INTO predictions (
+          id, agent, session_id, project_key, turn_id, base_fingerprint,
+          decision, suggestion, suggestion_sha256, alternates_json, kind,
+          confidence, reasoning, category, human_required_reason,
+          safety_gate_triggered, model, provider, cache_metrics_json,
+          stale, delivery_status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          record.id,
+          record.agent,
+          record.sessionId,
+          record.projectKey,
+          record.turnId ?? null,
+          record.baseFingerprint ?? null,
+          record.decision,
+          safeSuggestion,
+          record.suggestionSha256,
+          safeAlternates ? JSON.stringify(safeAlternates) : null,
+          record.kind,
+          record.confidence,
+          redactSecrets(record.reasoning),
+          record.category ?? null,
+          record.humanRequiredReason ?? null,
+          record.safetyGateTriggered ?? null,
+          record.model ?? null,
+          record.provider ?? null,
+          JSON.stringify(record.cacheMetrics),
+          record.stale ? 1 : 0,
+          record.deliveryStatus,
+          record.createdAt,
+        ],
+      );
+
+      const cm = record.cacheMetrics;
+      this.db.run(
+        `INSERT INTO cache_telemetry (
+          prediction_id, agent, session_id, project_key, model, provider,
+          status, prefix_consistent, input_tokens, cached_input_tokens,
+          cache_creation_input_tokens, output_tokens, hit_rate,
+          latency_ms, extra_cost_usd, reason, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          record.id,
+          record.agent,
+          record.sessionId,
+          record.projectKey,
+          record.model ?? null,
+          record.provider ?? null,
+          cm.status,
+          cm.prefixConsistent ? 1 : 0,
+          cm.inputTokens,
+          cm.cachedInputTokens,
+          cm.cacheCreationInputTokens,
+          cm.outputTokens,
+          cm.hitRate,
+          cm.latencyMs,
+          cm.extraCostUsd,
+          cm.reason ?? null,
+          record.createdAt,
+        ],
+      );
+    });
+
+    if (safeSuggestion) {
+      const digestKind = record.deliveryStatus === "v2_injected" ? "v2_injected" : "suggestion";
+      this.history.recordGeneratedDigest(safeSuggestion, digestKind, {
+        predictionId: record.id,
+        agent: record.agent,
+        sessionId: record.sessionId,
+      });
+    }
+    if (safeAlternates) {
+      for (const alt of safeAlternates) {
+        this.history.recordGeneratedDigest(alt.text, "alternate", {
+          predictionId: record.id,
+          agent: record.agent,
+          sessionId: record.sessionId,
+        });
+      }
+    }
+  }
+
+  getPrediction(id: string): PredictionRecord | null {
+    const row = this.db.get<RawPredictionRow>("SELECT * FROM predictions WHERE id = ?", [id]);
+    return row ? mapPredictionRow(row) : null;
+  }
+
+  getLatestPredictionForSession(
+    agent: AgentId,
+    sessionId: string,
+    options: { beforeTimestamp?: string; onlySuggested?: boolean } = {},
+  ): PredictionRecord | null {
+    const where: string[] = ["agent = ?", "session_id = ?"];
+    const params: Array<string | number> = [agent, sessionId];
+
+    if (options.beforeTimestamp) {
+      where.push("created_at <= ?");
+      params.push(options.beforeTimestamp);
+    }
+    if (options.onlySuggested) {
+      where.push("decision = 'SUGGEST'");
+    }
+
+    const row = this.db.get<RawPredictionRow>(
+      `SELECT * FROM predictions WHERE ${where.join(" AND ")} ORDER BY created_at DESC LIMIT 1`,
+      params,
+    );
+    return row ? mapPredictionRow(row) : null;
+  }
+
+  /**
+   * Find the most recent non-stale prediction in `(agent, sessionId)` that has
+   * not yet been matched to a subsequent real user turn in `calibration_records`.
+   */
+  findPendingPredictionForNextTurn(
+    agent: AgentId,
+    sessionId: string,
+    turnTimestamp?: string,
+  ): PredictionRecord | null {
+    const where: string[] = [
+      "p.agent = ?",
+      "p.session_id = ?",
+      "p.stale = 0",
+      "p.delivery_status != 'v2_injected'",
+      "NOT EXISTS (SELECT 1 FROM calibration_records c WHERE c.prediction_id = p.id)",
+    ];
+    const params: Array<string | number> = [agent, sessionId];
+
+    if (turnTimestamp) {
+      where.push("p.created_at <= ?");
+      params.push(turnTimestamp);
+    }
+
+    const row = this.db.get<RawPredictionRow>(
+      `SELECT p.* FROM predictions p
+       WHERE ${where.join(" AND ")}
+       ORDER BY p.created_at DESC
+       LIMIT 1`,
+      params,
+    );
+    return row ? mapPredictionRow(row) : null;
+  }
+
+  listPredictions(
+    options: {
+      agent?: AgentId;
+      projectKey?: string;
+      sessionId?: string;
+      beforeTimestamp?: string;
+      limit?: number;
+    } = {},
+  ): PredictionRecord[] {
+    const limit = Math.max(1, Math.min(1000, options.limit ?? 100));
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options.agent) {
+      where.push("agent = ?");
+      params.push(options.agent);
+    }
+    if (options.projectKey) {
+      where.push("project_key = ?");
+      params.push(options.projectKey);
+    }
+    if (options.sessionId) {
+      where.push("session_id = ?");
+      params.push(options.sessionId);
+    }
+    if (options.beforeTimestamp) {
+      where.push("created_at < ?");
+      params.push(options.beforeTimestamp);
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    params.push(limit);
+
+    const rows = this.db.all<RawPredictionRow>(
+      `SELECT * FROM predictions ${whereSql} ORDER BY created_at DESC LIMIT ?`,
+      params,
+    );
+    return rows.map(mapPredictionRow);
+  }
+
+  getRecentCacheTelemetry(
+    options: { agent?: AgentId; projectKey?: string; limit?: number } = {},
+  ): CacheTelemetryRecord[] {
+    const limit = Math.max(1, Math.min(500, options.limit ?? 50));
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options.agent) {
+      where.push("agent = ?");
+      params.push(options.agent);
+    }
+    if (options.projectKey) {
+      where.push("project_key = ?");
+      params.push(options.projectKey);
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    params.push(limit);
+
+    const rows = this.db.all<RawCacheTelemetryRow>(
+      `SELECT * FROM cache_telemetry ${whereSql} ORDER BY created_at DESC, id DESC LIMIT ?`,
+      params,
+    );
+
+    return rows.map((r) => ({
+      predictionId: r.prediction_id,
+      agent: r.agent as AgentId,
+      sessionId: r.session_id,
+      projectKey: r.project_key,
+      model: r.model ?? undefined,
+      provider: r.provider ?? undefined,
+      status: r.status as CacheVerificationStatus,
+      prefixConsistent: r.prefix_consistent === 1,
+      inputTokens: r.input_tokens,
+      cachedInputTokens: r.cached_input_tokens,
+      cacheCreationInputTokens: r.cache_creation_input_tokens,
+      outputTokens: r.output_tokens,
+      hitRate: r.hit_rate,
+      latencyMs: r.latency_ms,
+      extraCostUsd: r.extra_cost_usd,
+      reason: r.reason ?? undefined,
+      createdAt: r.created_at,
+    }));
+  }
+
+  // -------------------------------------------------------------------------
+  // Calibration & 7-Metric Evaluation
+  // -------------------------------------------------------------------------
+
+  saveCalibration(record: CalibrationRecord): void {
+    this.db.run(
+      `INSERT OR REPLACE INTO calibration_records (
+        id, prediction_id, agent, session_id, project_key,
+        predicted_decision, predicted_text, actual_user_text,
+        classification, edit_distance, raw_edit_distance,
+        substantive_agreement, unnecessary_continuation, overreach,
+        edit_insight, category, recorded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        record.id,
+        record.predictionId,
+        record.agent,
+        record.sessionId,
+        record.projectKey,
+        record.predictedDecision,
+        record.predictedText ? redactSecrets(record.predictedText) : null,
+        record.actualUserText ? redactSecrets(record.actualUserText) : null,
+        record.classification,
+        record.editDistance,
+        record.rawEditDistance ?? null,
+        record.substantiveAgreement === null ? null : record.substantiveAgreement ? 1 : 0,
+        record.unnecessaryContinuation ? 1 : 0,
+        record.overreach ? 1 : 0,
+        record.editInsight ?? null,
+        record.category ?? null,
+        record.recordedAt,
+      ],
+    );
+  }
+
+  listCalibrations(
+    options: {
+      agent?: AgentId;
+      projectKey?: string;
+      classification?: FeedbackClassification;
+      beforeTimestamp?: string;
+      limit?: number;
+    } = {},
+  ): CalibrationRecord[] {
+    const limit = Math.max(1, Math.min(1000, options.limit ?? 200));
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options.agent) {
+      where.push("agent = ?");
+      params.push(options.agent);
+    }
+    if (options.projectKey) {
+      where.push("project_key = ?");
+      params.push(options.projectKey);
+    }
+    if (options.classification) {
+      where.push("classification = ?");
+      params.push(options.classification);
+    }
+    if (options.beforeTimestamp) {
+      where.push("recorded_at < ?");
+      params.push(options.beforeTimestamp);
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    params.push(limit);
+
+    const rows = this.db.all<RawCalibrationRow>(
+      `SELECT * FROM calibration_records ${whereSql} ORDER BY recorded_at DESC LIMIT ?`,
+      params,
+    );
+    return rows.map(mapCalibrationRow);
+  }
+
+  /**
+   * Compute all 7 canonical `EvaluationMetrics` strictly from persisted
+   * predictions, calibrations, and real verified KV-Cache telemetry.
+   */
+  computeEvaluationMetrics(options: MetricsFilterOptions = {}): EvaluationMetrics {
+    const predWhere: string[] = [];
+    const predParams: Array<string | number> = [];
+    const calWhere: string[] = [];
+    const calParams: Array<string | number> = [];
+
+    if (options.agent) {
+      predWhere.push("agent = ?");
+      predParams.push(options.agent);
+      calWhere.push("agent = ?");
+      calParams.push(options.agent);
+    }
+    if (options.projectKey) {
+      predWhere.push("project_key = ?");
+      predParams.push(options.projectKey);
+      calWhere.push("project_key = ?");
+      calParams.push(options.projectKey);
+    }
+    if (options.sinceTimestamp) {
+      predWhere.push("created_at >= ?");
+      predParams.push(options.sinceTimestamp);
+      calWhere.push("recorded_at >= ?");
+      calParams.push(options.sinceTimestamp);
+    }
+    if (options.beforeTimestamp) {
+      predWhere.push("created_at < ?");
+      predParams.push(options.beforeTimestamp);
+      calWhere.push("recorded_at < ?");
+      calParams.push(options.beforeTimestamp);
+    }
+
+    const predWhereSql = predWhere.length > 0 ? `WHERE ${predWhere.join(" AND ")}` : "";
+    const calWhereSql = calWhere.length > 0 ? `WHERE ${calWhere.join(" AND ")}` : "";
+
+    const predictions = this.db
+      .all<RawPredictionRow>(`SELECT * FROM predictions ${predWhereSql}`, predParams)
+      .map(mapPredictionRow);
+    const calibrations = this.db
+      .all<RawCalibrationRow>(`SELECT * FROM calibration_records ${calWhereSql}`, calParams)
+      .map(mapCalibrationRow);
+
+    let totalSuggested = 0;
+    let totalAbstained = 0;
+    let totalHumanRequired = 0;
+    let verifiedCacheHitRateSum = 0;
+    let verifiedCacheSampleCount = 0;
+
+    for (const p of predictions) {
+      if (p.decision === "SUGGEST") totalSuggested++;
+      else if (p.decision === "ABSTAIN") totalAbstained++;
+      else if (p.decision === "HUMAN_REQUIRED") totalHumanRequired++;
+
+      if (
+        (p.cacheMetrics.status === "verified_hit" || p.cacheMetrics.status === "verified_miss") &&
+        typeof p.cacheMetrics.hitRate === "number" &&
+        Number.isFinite(p.cacheMetrics.hitRate)
+      ) {
+        verifiedCacheHitRateSum += p.cacheMetrics.hitRate;
+        verifiedCacheSampleCount++;
+      }
+    }
+
+    const observedAll = calibrations.filter((c) => c.classification !== "unobserved");
+    const observedSuggested = observedAll.filter((c) => c.predictedDecision === "SUGGEST");
+
+    let verbatimCount = 0;
+    let editDistanceSum = 0;
+    let editDistanceCount = 0;
+    let substantiveCount = 0;
+    let unnecessaryCount = 0;
+    let overreachCount = 0;
+
+    const insightBuckets = new Map<
+      string,
+      { pattern: string; count: number; category?: string; examples: Array<{ predicted: string; actual: string }> }
+    >();
+
+    for (const c of observedSuggested) {
+      if (c.classification === "adopted_verbatim") verbatimCount++;
+      if (typeof c.editDistance === "number" && Number.isFinite(c.editDistance)) {
+        editDistanceSum += c.editDistance;
+        editDistanceCount++;
+      }
+      if (c.substantiveAgreement === true) substantiveCount++;
+      if (c.unnecessaryContinuation) unnecessaryCount++;
+      if (c.overreach) overreachCount++;
+
+      if (c.editInsight && c.editInsight.trim()) {
+        const key = `${c.category ?? ""}\0${c.editInsight.trim()}`;
+        let bucket = insightBuckets.get(key);
+        if (!bucket) {
+          bucket = {
+            pattern: c.editInsight.trim(),
+            count: 0,
+            category: c.category,
+            examples: [],
+          };
+          insightBuckets.set(key, bucket);
+        }
+        bucket.count++;
+        if (bucket.examples.length < 3 && c.predictedText && c.actualUserText) {
+          bucket.examples.push({
+            predicted: c.predictedText,
+            actual: c.actualUserText,
+          });
+        }
+      }
+    }
+
+    const denom = observedSuggested.length;
+    const editInsights: EditInsightSummary[] = [...insightBuckets.values()].sort(
+      (a, b) => b.count - a.count || a.pattern.localeCompare(b.pattern),
+    );
+
+    return {
+      totalPredictions: predictions.length,
+      totalSuggested,
+      totalAbstained,
+      totalHumanRequired,
+      totalObserved: observedAll.length,
+      verbatimAdoptionRate: denom > 0 ? verbatimCount / denom : 0,
+      avgEditDistance: editDistanceCount > 0 ? editDistanceSum / editDistanceCount : 0,
+      substantiveAgreementRate: denom > 0 ? substantiveCount / denom : 0,
+      unnecessaryContinuationRate: denom > 0 ? unnecessaryCount / denom : 0,
+      overreachSuggestionRate: denom > 0 ? overreachCount / denom : 0,
+      verifiedCacheHitRate:
+        verifiedCacheSampleCount > 0
+          ? verifiedCacheHitRateSum / verifiedCacheSampleCount
+          : null,
+      verifiedCacheSampleCount,
+      editInsights,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Suggestion Queue (multi-session recovery & SSH/headless `tab clip`)
+  // -------------------------------------------------------------------------
+
+  enqueueSuggestion(item: SuggestionQueueItem): void {
+    const safeText = redactSecrets(item.text);
+    const safeAlternates = item.alternates?.map((a) => ({
+      ...a,
+      text: redactSecrets(a.text),
+      rationale: redactSecrets(a.rationale),
+    }));
+
+    this.db.run(
+      `INSERT OR REPLACE INTO suggestion_queue (
+        id, prediction_id, agent, session_id, project_key, project_root,
+        text, alternates_json, kind, confidence, reasoning,
+        cache_status, clipboard_status, consumed, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        item.id,
+        item.predictionId,
+        item.agent,
+        item.sessionId,
+        item.projectKey,
+        item.projectRoot,
+        safeText,
+        safeAlternates ? JSON.stringify(safeAlternates) : null,
+        item.kind,
+        item.confidence,
+        redactSecrets(item.reasoning),
+        item.cacheStatus,
+        item.clipboardStatus,
+        item.consumed ? 1 : 0,
+        item.createdAt,
+      ],
+    );
+  }
+
+  getSuggestionById(id: string): SuggestionQueueItem | null {
+    const row = this.db.get<RawQueueRow>("SELECT * FROM suggestion_queue WHERE id = ?", [id]);
+    return row ? mapQueueRow(row) : null;
+  }
+
+  getLatestSuggestion(
+    options: { projectKey?: string; agent?: AgentId; includeConsumed?: boolean } = {},
+  ): SuggestionQueueItem | null {
+    const list = this.listSuggestions({ ...options, limit: 1 });
+    return list[0] ?? null;
+  }
+
+  listSuggestions(
+    options: {
+      projectKey?: string;
+      agent?: AgentId;
+      includeConsumed?: boolean;
+      limit?: number;
+    } = {},
+  ): SuggestionQueueItem[] {
+    const limit = Math.max(1, Math.min(200, options.limit ?? 20));
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options.projectKey) {
+      where.push("project_key = ?");
+      params.push(options.projectKey);
+    }
+    if (options.agent) {
+      where.push("agent = ?");
+      params.push(options.agent);
+    }
+    if (!options.includeConsumed) {
+      where.push("consumed = 0");
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    params.push(limit);
+
+    const rows = this.db.all<RawQueueRow>(
+      `SELECT * FROM suggestion_queue ${whereSql} ORDER BY created_at DESC LIMIT ?`,
+      params,
+    );
+    return rows.map(mapQueueRow);
+  }
+
+  markSuggestionConsumed(id: string): boolean {
+    const res = this.db.run("UPDATE suggestion_queue SET consumed = 1 WHERE id = ?", [id]);
+    return res.changes > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // V2 Governance State (admitTurnOnce, consecutive counters, disarm scopes)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Exactly-once turn admission guard persisted BEFORE firing paid inference
+   * or V2 auto-continuation. Returns `true` iff this `(agent, sessionId, turnId)`
+   * has never been admitted before.
+   */
+  admitTurnOnce(
+    agent: AgentId,
+    sessionId: string,
+    turnId: string,
+    fingerprint: string,
+  ): boolean {
+    const res = this.db.run(
+      `INSERT OR IGNORE INTO admitted_turns (agent, session_id, turn_id, fingerprint, admitted_at)
+       VALUES (?, ?, ?, ?, ?)`,
+      [agent, sessionId, turnId, fingerprint, new Date().toISOString()],
+    );
+    return res.changes === 1;
+  }
+
+  isTurnAdmitted(agent: AgentId, sessionId: string, turnId: string): boolean {
+    const row = this.db.get<{ turn_id: string }>(
+      "SELECT turn_id FROM admitted_turns WHERE agent = ? AND session_id = ? AND turn_id = ?",
+      [agent, sessionId, turnId],
+    );
+    return row !== null;
+  }
+
+  getConsecutiveAutoTurns(agent: AgentId, sessionId: string): number {
+    const key = `counter:${agent}:${sessionId}`;
+    const row = this.db.get<{ payload_json: string }>(
+      "SELECT payload_json FROM v2_state WHERE state_key = ?",
+      [key],
+    );
+    if (!row) return 0;
+    const parsed = parseJsonOrUndefined<{ count?: number }>(row.payload_json);
+    return typeof parsed?.count === "number" ? parsed.count : 0;
+  }
+
+  incrementConsecutiveAutoTurns(agent: AgentId, sessionId: string): number {
+    const key = `counter:${agent}:${sessionId}`;
+    return this.db.transaction(() => {
+      const current = this.getConsecutiveAutoTurns(agent, sessionId);
+      const next = current + 1;
+      this.db.run(
+        `INSERT OR REPLACE INTO v2_state (state_key, kind, payload_json, updated_at)
+         VALUES (?, 'session_counter', ?, ?)`,
+        [key, JSON.stringify({ agent, sessionId, count: next }), new Date().toISOString()],
+      );
+      return next;
+    });
+  }
+
+  resetConsecutiveAutoTurns(agent: AgentId, sessionId: string): void {
+    const key = `counter:${agent}:${sessionId}`;
+    this.db.run("DELETE FROM v2_state WHERE state_key = ?", [key]);
+  }
+
+  listDisarmedScopes(): DisarmedScope[] {
+    const rows = this.db.all<{ payload_json: string }>(
+      "SELECT payload_json FROM v2_state WHERE kind = 'disarm_scope' ORDER BY state_key ASC",
+    );
+    const scopes: DisarmedScope[] = [];
+    for (const row of rows) {
+      const parsed = parseJsonOrUndefined<DisarmedScope>(row.payload_json);
+      if (parsed && typeof parsed.scope === "string" && typeof parsed.forbidden === "boolean") {
+        scopes.push(parsed);
+      }
+    }
+    return scopes;
+  }
+
+  upsertDisarmedScope(scope: DisarmedScope): void {
+    const normalizedScope = scope.scope.trim();
+    const key = `disarm:${normalizedScope}`;
+    const record: DisarmedScope = {
+      ...scope,
+      scope: normalizedScope,
+      createdAt: scope.createdAt || new Date().toISOString(),
+    };
+    this.db.run(
+      `INSERT OR REPLACE INTO v2_state (state_key, kind, payload_json, updated_at)
+       VALUES (?, 'disarm_scope', ?, ?)`,
+      [key, JSON.stringify(record), new Date().toISOString()],
+    );
+  }
+
+  removeDisarmedScope(scope: string): boolean {
+    const key = `disarm:${scope.trim()}`;
+    const res = this.db.run("DELETE FROM v2_state WHERE state_key = ?", [key]);
+    return res.changes > 0;
+  }
+}

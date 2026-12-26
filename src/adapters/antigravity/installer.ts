@@ -1,0 +1,362 @@
+/**
+ * Idempotent hook installer/uninstaller for Antigravity CLI (`hooks.json`).
+ *
+ * CRITICAL path rules (verified from `https://antigravity.google/docs/hooks`):
+ * - User scope: `~/.gemini/config/hooks.json`
+ * - Project scope: `<projectCwd>/.agents/hooks.json`
+ * - NEVER writes hooks into `~/.gemini/antigravity-cli/settings.json` (not loaded!).
+ *
+ * Strict camelCase protojson contract:
+ * - Owns ONLY top-level key `"tab-intent-predictor"` and preserves all sibling
+ *   named hook entries untouched.
+ * - `Stop` is a flat handler array (runs synchronously in `agy`, `agy -p`, and `agy acp`,
+ *   so the V1 Stop hook handler spawns a detached worker and immediately prints `{}` exit 0).
+ * - `PreToolUse` is grouped (`matcher: "*"`, `hooks: [...]`); because user/workspace
+ *   `PreToolUse` hooks FAIL OPEN on crash/non-zero exit/timeout, our guard handler wraps
+ *   everything in `try/catch` and ALWAYS exits `0` with `{"decision":"deny",...}` when
+ *   `TAB_PREDICT_BRANCH=1`, passing through `{}` exit `0` otherwise.
+ */
+
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { writeFileAtomic } from "../../core/index.ts";
+import {
+  isPredictionBranchProcess,
+  type HookInstallOptions,
+  type HookInstallPlan,
+  type StopHookFormattedOutput,
+} from "../types.ts";
+
+export const ANTIGRAVITY_HOOK_KEY = "tab-intent-predictor" as const;
+export const ANTIGRAVITY_STOP_HOOK_ARGS = ["hook", "antigravity", "stop"] as const;
+export const ANTIGRAVITY_PRETOOL_HOOK_ARGS = ["hook", "antigravity", "pretool-guard"] as const;
+
+export interface AntigravityInstallerOptions {
+  /** Override `~/.gemini/config` directory (primarily for tests). */
+  geminiConfigDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function quoteShellArg(value: string): string {
+  if (/^[A-Za-z0-9_./:@+-]+$/.test(value)) return value;
+  return JSON.stringify(value);
+}
+
+/** Build the command string for an Antigravity `hooks.json` command handler. */
+export function buildAntigravityHookCommand(tabBinPath: string, args: readonly string[]): string {
+  const trimmed = tabBinPath.trim();
+  const base = /\.(?:m?js|cjs|ts)$/i.test(trimmed)
+    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed)}`
+    : quoteShellArg(trimmed);
+  return `${base} ${args.join(" ")}`;
+}
+
+/** Resolve `~/.gemini/config` directory (honoring `ANTIGRAVITY_CONFIG_DIR`, `GEMINI_CONFIG_DIR`, and `env.HOME`/`USERPROFILE`). */
+export function getGeminiConfigDir(
+  env: NodeJS.ProcessEnv = process.env,
+  explicitDir?: string,
+): string {
+  if (explicitDir?.trim()) return resolve(explicitDir.trim());
+  const fromEnv = env.ANTIGRAVITY_CONFIG_DIR?.trim() || env.GEMINI_CONFIG_DIR?.trim();
+  if (fromEnv) return resolve(fromEnv);
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  return join(resolve(home), ".gemini", "config");
+}
+
+/** Resolve target `hooks.json` path (`~/.gemini/config/hooks.json` or `<project>/.agents/hooks.json`). */
+export function resolveAntigravityHooksPath(
+  scope: "user" | "project",
+  projectCwd?: string,
+  installerOptions: AntigravityInstallerOptions = {},
+): string {
+  if (scope === "project") {
+    const baseDir = projectCwd ? resolve(projectCwd) : process.cwd();
+    return join(baseDir, ".agents", "hooks.json");
+  }
+  const configDir = getGeminiConfigDir(installerOptions.env, installerOptions.geminiConfigDir);
+  return join(configDir, "hooks.json");
+}
+
+function readHooksObject(filePath: string): {
+  exists: boolean;
+  data: Record<string, unknown>;
+  parseError?: string;
+} {
+  if (!existsSync(filePath)) {
+    return { exists: false, data: {} };
+  }
+  const raw = readFileSync(filePath, "utf8");
+  if (!raw.trim()) {
+    return { exists: true, data: {} };
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) {
+      return {
+        exists: true,
+        data: {},
+        parseError: `Expected top-level JSON object in ${filePath}`,
+      };
+    }
+    return { exists: true, data: structuredClone(parsed) };
+  } catch (err) {
+    return {
+      exists: true,
+      data: {},
+      parseError: `Failed to parse ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+function buildTabHookEntry(tabBinPath: string): Record<string, unknown> {
+  return {
+    enabled: true,
+    Stop: [
+      {
+        type: "command",
+        command: buildAntigravityHookCommand(tabBinPath, ANTIGRAVITY_STOP_HOOK_ARGS),
+        timeout: 10,
+      },
+    ],
+    PreToolUse: [
+      {
+        matcher: "*",
+        hooks: [
+          {
+            type: "command",
+            command: buildAntigravityHookCommand(tabBinPath, ANTIGRAVITY_PRETOOL_HOOK_ARGS),
+            timeout: 5,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+/** Inspect an Antigravity `hooks.json` file for `tab-intent-predictor`'s Stop and PreToolUse hooks. */
+export function inspectAntigravityHooksFile(filePath: string): {
+  exists: boolean;
+  enabled: boolean;
+  hasStopHook: boolean;
+  hasPreToolGuard: boolean;
+  parseError?: string;
+} {
+  const loaded = readHooksObject(filePath);
+  if (!loaded.exists) {
+    return { exists: false, enabled: false, hasStopHook: false, hasPreToolGuard: false };
+  }
+  if (loaded.parseError) {
+    return {
+      exists: true,
+      enabled: false,
+      hasStopHook: false,
+      hasPreToolGuard: false,
+      parseError: loaded.parseError,
+    };
+  }
+
+  const entry = loaded.data[ANTIGRAVITY_HOOK_KEY];
+  if (!isRecord(entry)) {
+    return { exists: true, enabled: false, hasStopHook: false, hasPreToolGuard: false };
+  }
+
+  const enabled = entry.enabled !== false;
+  const stopList = Array.isArray(entry.Stop) ? entry.Stop : [];
+  const hasStopHook = stopList.some(
+    (h) => isRecord(h) && typeof h.command === "string" && h.command.includes("hook antigravity stop"),
+  );
+
+  const preToolGroups = Array.isArray(entry.PreToolUse) ? entry.PreToolUse : [];
+  let hasPreToolGuard = false;
+  for (const group of preToolGroups) {
+    if (!isRecord(group) || !Array.isArray(group.hooks)) continue;
+    if (
+      group.hooks.some(
+        (h) =>
+          isRecord(h) &&
+          typeof h.command === "string" &&
+          h.command.includes("hook antigravity pretool-guard"),
+      )
+    ) {
+      hasPreToolGuard = true;
+      break;
+    }
+  }
+
+  return { exists: true, enabled, hasStopHook, hasPreToolGuard };
+}
+
+function serializeJson(obj: Record<string, unknown>): string {
+  return `${JSON.stringify(obj, null, 2)}\n`;
+}
+
+/** Compute an idempotent dry-run plan for installing Antigravity CLI hooks. */
+export function planAntigravityHookInstall(
+  options: HookInstallOptions,
+  installerOptions: AntigravityInstallerOptions = {},
+): HookInstallPlan {
+  const filePath = resolveAntigravityHooksPath(options.scope, options.projectCwd, installerOptions);
+  const loaded = readHooksObject(filePath);
+
+  if (loaded.parseError) {
+    return {
+      agent: "antigravity",
+      changes: [
+        {
+          filePath,
+          action: "unchanged",
+          description: `Cannot plan update: ${loaded.parseError}`,
+        },
+      ],
+      warnings: [loaded.parseError],
+    };
+  }
+
+  const next: Record<string, unknown> = structuredClone(loaded.data);
+  next[ANTIGRAVITY_HOOK_KEY] = buildTabHookEntry(options.tabBinPath);
+
+  const desiredJson = serializeJson(next);
+  const currentCanonical = loaded.exists ? serializeJson(loaded.data) : null;
+  const action = !loaded.exists
+    ? "create"
+    : currentCanonical === desiredJson
+      ? "unchanged"
+      : "update";
+
+  return {
+    agent: "antigravity",
+    changes: [
+      {
+        filePath,
+        action,
+        description:
+          action === "unchanged"
+            ? "Antigravity CLI Stop and fail-safe PreToolUse hooks are already up to date."
+            : `Install "${ANTIGRAVITY_HOOK_KEY}" Stop and fail-safe PreToolUse hooks in hooks.json.`,
+        preview: desiredJson,
+      },
+    ],
+  };
+}
+
+/** Install Antigravity CLI Stop and PreToolUse guard hooks idempotently. */
+export function installAntigravityHooks(
+  options: HookInstallOptions,
+  installerOptions: AntigravityInstallerOptions = {},
+): HookInstallPlan {
+  const plan = planAntigravityHookInstall(options, installerOptions);
+  if (plan.warnings && plan.warnings.length > 0) {
+    throw new Error(plan.warnings.join("; "));
+  }
+  const change = plan.changes[0];
+  if (change && (change.action === "create" || change.action === "update") && change.preview) {
+    writeFileAtomic(change.filePath, change.preview, 0o600);
+  }
+  return plan;
+}
+
+/** Uninstall ONLY `"tab-intent-predictor"` from Antigravity `hooks.json`, preserving all sibling hooks. */
+export function uninstallAntigravityHooks(
+  options: Omit<HookInstallOptions, "tabBinPath">,
+  installerOptions: AntigravityInstallerOptions = {},
+): HookInstallPlan {
+  const filePath = resolveAntigravityHooksPath(options.scope, options.projectCwd, installerOptions);
+  const loaded = readHooksObject(filePath);
+
+  if (!loaded.exists) {
+    return {
+      agent: "antigravity",
+      changes: [
+        {
+          filePath,
+          action: "unchanged",
+          description: "Antigravity hooks.json does not exist; nothing to remove.",
+        },
+      ],
+    };
+  }
+
+  if (loaded.parseError) {
+    throw new Error(loaded.parseError);
+  }
+
+  if (!(ANTIGRAVITY_HOOK_KEY in loaded.data)) {
+    return {
+      agent: "antigravity",
+      changes: [
+        {
+          filePath,
+          action: "unchanged",
+          description: `No "${ANTIGRAVITY_HOOK_KEY}" hook entry found.`,
+        },
+      ],
+    };
+  }
+
+  const next: Record<string, unknown> = structuredClone(loaded.data);
+  delete next[ANTIGRAVITY_HOOK_KEY];
+  const cleanedJson = serializeJson(next);
+
+  writeFileAtomic(filePath, cleanedJson, 0o600);
+  return {
+    agent: "antigravity",
+    changes: [
+      {
+        filePath,
+        action: "update",
+        description: `Removed "${ANTIGRAVITY_HOOK_KEY}" from hooks.json while preserving sibling hooks.`,
+        preview: cleanedJson,
+      },
+    ],
+  };
+}
+
+/**
+ * Fail-safe runtime handler for Antigravity CLI's `PreToolUse` guard hook.
+ *
+ * CRITICAL: User and workspace `PreToolUse` hooks in Antigravity CLI FAIL OPEN on
+ * non-zero exit, crashes, or malformed JSON. Therefore, this handler wraps ALL logic
+ * in `try/catch` and ALWAYS exits `0`:
+ * - When `TAB_PREDICT_BRANCH=1`: ALWAYS emits strict camelCase `{"decision":"deny","reason":"..."}`
+ *   with exit code `0`, even if stdin parsing fails!
+ * - Otherwise (normal main session): passes through with `{}` and exit code `0`.
+ */
+export function evaluateAntigravityPreToolGuard(
+  rawInput: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): StopHookFormattedOutput {
+  const inPredictionBranch = (() => {
+    try {
+      return isPredictionBranchProcess(env);
+    } catch {
+      return false;
+    }
+  })();
+
+  if (!inPredictionBranch) {
+    return { exitCode: 0, stdout: "{}" };
+  }
+
+  let toolName = "tool";
+  try {
+    const parsed = typeof rawInput === "string" ? JSON.parse(rawInput) : rawInput;
+    if (isRecord(parsed) && typeof parsed.toolName === "string" && parsed.toolName.trim()) {
+      toolName = parsed.toolName.trim();
+    }
+  } catch {
+    // Intentionally swallow parse errors and still return exit 0 + deny so the hook NEVER fails open.
+  }
+
+  return {
+    exitCode: 0,
+    stdout: JSON.stringify({
+      decision: "deny",
+      reason: `tab prediction branch is read-only; blocked ${toolName} execution.`,
+    }),
+  };
+}

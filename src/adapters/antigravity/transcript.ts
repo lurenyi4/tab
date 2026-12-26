@@ -1,0 +1,485 @@
+/**
+ * Antigravity CLI local transcript and prompt history parser.
+ *
+ * Strictly parses readable JSONL artifacts and NEVER couples to undocumented
+ * protobuf blobs inside `~/.gemini/antigravity-cli/conversations/<uuid>.db`:
+ * - Prefers untruncated `brain/<uuid>/.system_generated/logs/transcript_full.jsonl`
+ *   when present beside the documented `transcript.jsonl`.
+ * - Extracts human inputs strictly from `type === "USER_INPUT"` and assistant
+ *   visible replies from `type === "PLANNER_RESPONSE"` (excluding `thinking` blocks,
+ *   `SYSTEM_MESSAGE`, `ERROR_MESSAGE`, and `GENERIC` internal steps).
+ * - Slices active turns after the latest `CHECKPOINT` boundary while preserving
+ *   `initialGoal`.
+ * - Supports reading `~/.gemini/antigravity-cli/history.jsonl` for lightweight
+ *   cross-session prompt indexing (filtering out `type === "slash_command"`).
+ */
+
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { deriveProjectIdentity, type SessionRef, type VisibleTurn } from "../../core/index.ts";
+import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
+
+export interface AntigravityStepUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+}
+
+export interface AntigravityTranscriptParseResult extends TranscriptParseResult {
+  /** Initial human task goal preserved even when `turns` is sliced after `CHECKPOINT`. */
+  initialGoal?: VisibleTurn;
+  /** Highest observed `step_index` in the transcript. */
+  lastStepIndex?: number;
+  /** Token usage reported on the most recent `PLANNER_RESPONSE` or `CHECKPOINT`. */
+  lastUsage?: AntigravityStepUsage;
+}
+
+export interface AntigravityHistoryEntry {
+  text: string;
+  timestamp?: string;
+  workspace?: string;
+  conversationId?: string;
+}
+
+export interface AntigravityTranscriptDiscoveryOptions {
+  projectRoot?: string;
+  limit?: number;
+  dataDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function asFiniteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * Resolve the Antigravity CLI local data directory (`~/.gemini/antigravity-cli`
+ * unless overridden by `ANTIGRAVITY_CLI_DATA_DIR` or explicit option).
+ */
+export function getAntigravityCliDataDir(
+  env: NodeJS.ProcessEnv = process.env,
+  explicitDir?: string,
+): string {
+  if (explicitDir?.trim()) return resolve(explicitDir.trim());
+  const fromEnv = env.ANTIGRAVITY_CLI_DATA_DIR?.trim();
+  if (fromEnv) return resolve(fromEnv);
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  return join(resolve(home), ".gemini", "antigravity-cli");
+}
+
+/**
+ * Resolve the readable transcript path, preferring the untruncated sibling
+ * `transcript_full.jsonl` when `transcriptPath` points to `transcript.jsonl`.
+ */
+export function resolveAntigravityTranscriptFile(transcriptPath: string): string {
+  const abs = resolve(transcriptPath);
+  if (basename(abs) === "transcript.jsonl") {
+    const fullSibling = join(dirname(abs), "transcript_full.jsonl");
+    if (existsSync(fullSibling)) {
+      return fullSibling;
+    }
+  }
+  return abs;
+}
+
+function inferConversationIdFromTranscriptPath(transcriptPath: string): string {
+  // Expected layout: .../brain/<conversation-uuid>/.system_generated/logs/transcript[_full].jsonl
+  const abs = resolve(transcriptPath);
+  const logsDir = dirname(abs);
+  const sysGenDir = dirname(logsDir);
+  if (basename(logsDir) === "logs" && basename(sysGenDir) === ".system_generated") {
+    const convDir = basename(dirname(sysGenDir));
+    if (convDir) return convDir;
+  }
+  return basename(abs).replace(/\.jsonl$/i, "");
+}
+
+function extractCompactToolSummaries(toolCalls: unknown): string[] {
+  if (!Array.isArray(toolCalls)) return [];
+  const summaries: string[] = [];
+  for (const call of toolCalls) {
+    if (typeof call === "string" && call.trim()) {
+      summaries.push(call.trim().slice(0, 80));
+      continue;
+    }
+    if (!isRecord(call)) continue;
+    const name =
+      asNonEmptyString(call.name) ??
+      asNonEmptyString(call.tool_name) ??
+      asNonEmptyString(call.toolName);
+    if (!name) continue;
+    const args = isRecord(call.arguments)
+      ? call.arguments
+      : isRecord(call.args)
+        ? call.args
+        : isRecord(call.input)
+          ? call.input
+          : null;
+    const target = args
+      ? asNonEmptyString(args.Path) ??
+        asNonEmptyString(args.path) ??
+        asNonEmptyString(args.CommandLine) ??
+        asNonEmptyString(args.command)
+      : undefined;
+    summaries.push(target ? `${name} ${target.split(/\r?\n/, 1)[0]?.slice(0, 80) ?? ""}`.trim() : name);
+  }
+  return summaries;
+}
+
+/**
+ * Pure parser for Antigravity CLI `transcript.jsonl` / `transcript_full.jsonl` content.
+ */
+export function parseAntigravityTranscriptContent(
+  content: string,
+  sessionId: string,
+  options: TranscriptParseOptions = {},
+): AntigravityTranscriptParseResult {
+  const afterLastCompaction = options.afterLastCompaction ?? true;
+  const warnings: string[] = [];
+  const lines = content.split(/\r?\n/);
+
+  interface ParsedEntry {
+    lineIndex: number;
+    stepIndex: number;
+    turn: VisibleTurn;
+  }
+
+  const allEntries: ParsedEntry[] = [];
+  let totalRecordsParsed = 0;
+  let model: string | undefined;
+  let lastStepIndex: number | undefined;
+  let lastRecordId: string | undefined;
+  let lastUsage: AntigravityStepUsage | undefined;
+  let lastCheckpointLineIndex = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]?.trim();
+    if (!raw) continue;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      warnings.push(`Skipped malformed Antigravity JSONL line ${i + 1}`);
+      continue;
+    }
+    if (!isRecord(parsed)) {
+      warnings.push(`Skipped non-object Antigravity JSONL line ${i + 1}`);
+      continue;
+    }
+
+    totalRecordsParsed++;
+    const recType = asNonEmptyString(parsed.type);
+    const stepIndex = asFiniteNumber(parsed.step_index) ?? i;
+    const timestamp = asNonEmptyString(parsed.created_at);
+
+    if (lastStepIndex === undefined || stepIndex >= lastStepIndex) {
+      lastStepIndex = stepIndex;
+      lastRecordId = String(stepIndex);
+    }
+
+    const inputTokens = asFiniteNumber(parsed.input_tokens);
+    const outputTokens = asFiniteNumber(parsed.output_tokens);
+    const cacheReadTokens = asFiniteNumber(parsed.cache_read_tokens);
+    if (inputTokens !== undefined || outputTokens !== undefined || cacheReadTokens !== undefined) {
+      lastUsage = {
+        ...(inputTokens !== undefined ? { inputTokens } : {}),
+        ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+      };
+    }
+
+    if (recType === "CHECKPOINT") {
+      lastCheckpointLineIndex = i;
+      continue;
+    }
+
+    if (recType === "USER_INPUT") {
+      const text = asNonEmptyString(parsed.content);
+      if (!text) continue;
+      allEntries.push({
+        lineIndex: i,
+        stepIndex,
+        turn: {
+          turnIndex: 0,
+          messageIndex: stepIndex,
+          recordId: String(stepIndex),
+          role: "user",
+          text,
+          provenance: "human_direct",
+          ...(timestamp ? { timestamp } : {}),
+        },
+      });
+      continue;
+    }
+
+    if (recType === "PLANNER_RESPONSE") {
+      const recModel = asNonEmptyString(parsed.model);
+      if (recModel) model = recModel;
+
+      // Strictly extract visible `content`; exclude `thinking` and thinking/tool_calls-only lines.
+      const text = asNonEmptyString(parsed.content);
+      if (!text) continue;
+
+      const toolSummaries = extractCompactToolSummaries(parsed.tool_calls);
+      allEntries.push({
+        lineIndex: i,
+        stepIndex,
+        turn: {
+          turnIndex: 0,
+          messageIndex: stepIndex,
+          recordId: String(stepIndex),
+          role: "assistant",
+          text,
+          provenance: "unknown",
+          ...(timestamp ? { timestamp } : {}),
+          ...(toolSummaries.length > 0 ? { toolSummaries } : {}),
+        },
+      });
+    }
+    // Explicitly ignore SYSTEM_MESSAGE, ERROR_MESSAGE, GENERIC, CONVERSATION_HISTORY, etc.
+  }
+
+  const firstHuman = allEntries.find((e) => e.turn.role === "user");
+  const initialGoal: VisibleTurn | undefined = firstHuman
+    ? { ...firstHuman.turn, turnIndex: 0 }
+    : undefined;
+
+  const compacted = lastCheckpointLineIndex >= 0;
+  let active =
+    compacted && afterLastCompaction
+      ? allEntries.filter((e) => e.lineIndex > lastCheckpointLineIndex)
+      : allEntries;
+
+  if (options.maxTurns !== undefined && options.maxTurns > 0 && active.length > options.maxTurns) {
+    active = active.slice(-options.maxTurns);
+  }
+
+  const turns: VisibleTurn[] = active.map((entry, idx) => ({
+    ...entry.turn,
+    turnIndex: idx,
+  }));
+
+  let lastAssistantReply: string | null = null;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i];
+    if (turn?.role === "assistant" && turn.text.trim().length > 0) {
+      lastAssistantReply = turn.text;
+      break;
+    }
+  }
+
+  return {
+    agent: "antigravity",
+    sessionId,
+    ...(model ? { model } : {}),
+    turns,
+    lastAssistantReply,
+    ...(lastRecordId ? { lastRecordId } : {}),
+    totalRecordsParsed,
+    compacted,
+    warnings,
+    ...(initialGoal ? { initialGoal } : {}),
+    ...(lastStepIndex !== undefined ? { lastStepIndex } : {}),
+    ...(lastUsage ? { lastUsage } : {}),
+  };
+}
+
+/**
+ * Parse an Antigravity CLI JSONL transcript file from disk (auto-preferring `transcript_full.jsonl`).
+ */
+export async function parseAntigravityTranscript(
+  transcriptPath: string,
+  options: TranscriptParseOptions = {},
+): Promise<AntigravityTranscriptParseResult> {
+  const resolvedFile = resolveAntigravityTranscriptFile(transcriptPath);
+  const sessionId = inferConversationIdFromTranscriptPath(resolvedFile);
+  const content = await readFile(resolvedFile, "utf8");
+  return parseAntigravityTranscriptContent(content, sessionId, options);
+}
+
+/**
+ * Parse `~/.gemini/antigravity-cli/history.jsonl` prompt recall entries, filtering
+ * out slash commands (`type === "slash_command"`) and optionally scoping by project root.
+ */
+export async function parseAntigravityHistoryJsonl(
+  historyPath: string,
+  options: { projectRoot?: string; limit?: number } = {},
+): Promise<AntigravityHistoryEntry[]> {
+  const absPath = resolve(historyPath);
+  if (!existsSync(absPath)) return [];
+
+  const targetProjectKey = options.projectRoot
+    ? deriveProjectIdentity(options.projectRoot).projectKey
+    : undefined;
+
+  const content = await readFile(absPath, "utf8");
+  const lines = content.split(/\r?\n/);
+  const entries: AntigravityHistoryEntry[] = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    if (parsed.type === "slash_command") continue;
+
+    const text = asNonEmptyString(parsed.display);
+    if (!text) continue;
+
+    const workspace = asNonEmptyString(parsed.workspace);
+    if (targetProjectKey) {
+      if (!workspace) continue;
+      if (deriveProjectIdentity(workspace).projectKey !== targetProjectKey) continue;
+    }
+
+    const tsNum = asFiniteNumber(parsed.timestamp);
+    const timestamp =
+      tsNum !== undefined
+        ? new Date(tsNum).toISOString()
+        : asNonEmptyString(parsed.timestamp);
+    const conversationId = asNonEmptyString(parsed.conversationId);
+
+    entries.push({
+      text,
+      ...(timestamp ? { timestamp } : {}),
+      ...(workspace ? { workspace } : {}),
+      ...(conversationId ? { conversationId } : {}),
+    });
+  }
+
+  if (options.limit !== undefined && options.limit >= 0 && entries.length > options.limit) {
+    return entries.slice(-options.limit);
+  }
+  return entries;
+}
+
+/**
+ * Discover Antigravity CLI readable transcripts under `<dataDir>/brain/<uuid>/.system_generated/logs/`.
+ */
+export async function discoverAntigravityTranscripts(
+  options: AntigravityTranscriptDiscoveryOptions = {},
+): Promise<string[]> {
+  const dataDir = getAntigravityCliDataDir(options.env, options.dataDir);
+  const brainDir = join(dataDir, "brain");
+  if (!existsSync(brainDir)) return [];
+
+  let allowedConvIds: Set<string> | undefined;
+  if (options.projectRoot) {
+    const historyPath = join(dataDir, "history.jsonl");
+    if (existsSync(historyPath)) {
+      const historyEntries = await parseAntigravityHistoryJsonl(historyPath, {
+        projectRoot: options.projectRoot,
+      });
+      allowedConvIds = new Set(
+        historyEntries
+          .map((e) => e.conversationId)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      );
+    }
+  }
+
+  let dirs;
+  try {
+    dirs = readdirSync(brainDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const candidates: Array<{ filePath: string; mtimeMs: number }> = [];
+  for (const entry of dirs) {
+    if (!entry.isDirectory()) continue;
+    if (allowedConvIds && allowedConvIds.size > 0 && !allowedConvIds.has(entry.name)) {
+      continue;
+    }
+    const logsDir = join(brainDir, entry.name, ".system_generated", "logs");
+    const fullPath = join(logsDir, "transcript_full.jsonl");
+    const compactPath = join(logsDir, "transcript.jsonl");
+    const target = existsSync(fullPath) ? fullPath : existsSync(compactPath) ? compactPath : null;
+    if (!target) continue;
+    try {
+      const st = statSync(target);
+      candidates.push({ filePath: target, mtimeMs: st.mtimeMs });
+    } catch {
+      continue;
+    }
+  }
+
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const limit = options.limit ?? candidates.length;
+  return candidates.slice(0, Math.max(0, limit)).map((c) => c.filePath);
+}
+
+/**
+ * Capture a lightweight staleness fingerprint for an Antigravity CLI conversation
+ * using transcript size/mtime/last `step_index` and conversation `.db` stat metadata
+ * ONLY (never parsing undocumented protobuf `.db` blobs).
+ */
+export async function snapshotAntigravitySessionFingerprint(
+  session: SessionRef,
+  dataDir?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | null> {
+  const cliDataDir = getAntigravityCliDataDir(env, dataDir);
+  const candidateTranscript = session.transcriptPath
+    ? resolveAntigravityTranscriptFile(session.transcriptPath)
+    : resolveAntigravityTranscriptFile(
+        join(cliDataDir, "brain", session.sessionId, ".system_generated", "logs", "transcript.jsonl"),
+      );
+
+  const parts: string[] = [];
+
+  if (existsSync(candidateTranscript)) {
+    try {
+      const st = await stat(candidateTranscript);
+      const content = await readFile(candidateTranscript, "utf8");
+      const lines = content.split(/\r?\n/);
+      let lastStep = "";
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i]?.trim();
+        if (!line) continue;
+        try {
+          const parsed: unknown = JSON.parse(line);
+          if (isRecord(parsed) && typeof parsed.step_index === "number") {
+            lastStep = String(parsed.step_index);
+            break;
+          }
+        } catch {
+          continue;
+        }
+      }
+      parts.push(`tr:${st.size}:${Math.trunc(st.mtimeMs)}:${lastStep}`);
+    } catch {
+      // Ignore stat/read errors
+    }
+  }
+
+  const dbPath = join(cliDataDir, "conversations", `${session.sessionId}.db`);
+  if (existsSync(dbPath)) {
+    try {
+      const dbStat = await stat(dbPath);
+      parts.push(`db:${dbStat.size}:${Math.trunc(dbStat.mtimeMs)}`);
+    } catch {
+      // Ignore stat errors
+    }
+  }
+
+  return parts.length > 0 ? `agy:${parts.join("|")}` : null;
+}

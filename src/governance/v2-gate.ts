@@ -1,0 +1,851 @@
+/**
+ * V2 Opt-In Auto-Hook Injection Governance & Circuit Breakers (Section 10 / 11).
+ *
+ * V2 auto-continuation is STRICTLY disabled by default (`config.v2.enabled === false`).
+ * When explicitly enabled, every candidate injection must pass ALL safeguards:
+ * 1. Explicit opt-in (`v2.enabled === true`) + optional agent/project allowlists
+ * 2. V1 reliability calibration gate (`minV1CalibrationSamples` & `minV1AdoptionRate`)
+ *    unless explicitly overridden via documented acknowledgment flag
+ * 3. Human input / abort / host-idle precedence (`humanInputPending`, `aborted`,
+ *    `sessionMutated`, `stopHookActive`, `hasBackgroundWork`, `isSubagent`, `hasPendingQuestion`)
+ * 4. Durable hierarchical scoped disarm (`*`, `project:<key>`, `session:<id>`,
+ *    canonical `projectRoot`, and `workKeys`; narrowest matching scope wins)
+ * 5. Decision & safety gate: ONLY `SUGGEST` allowed (never `ABSTAIN` or `HUMAN_REQUIRED`),
+ *    re-runs `checkGatedActions(suggestion)`, verifies `kind` is reversible/within-scope
+ * 6. Context budget floor (`remainingRatio < minContextRemainingRatio` -> pauses)
+ * 7. Max consecutive auto turns cap (default 3; reset ONLY on real human input)
+ * 8. Duplicate-suggestion & no-progress/stagnation circuit breaker
+ * 9. Exactly-once `admitOnce(turnId)` deduplication
+ * 10. Fail-open on internal error (denies auto-injection so host stops normally)
+ * 11. Provenance tagging (`provenance: "ai_auto_injected"` + SHA-256 digest)
+ *     so V2 injected text is ALWAYS excluded from preference distillation.
+ */
+
+import { readFileSync } from "node:fs";
+import { resolve, sep } from "node:path";
+import {
+  DEFAULT_PREDICTION_CONFIG,
+  DEFAULT_V2_GOVERNANCE_CONFIG,
+  checkGatedActions,
+  sanitizeSingleLine,
+  sha256,
+  type AgentId,
+  type DisarmedScope,
+  type EvaluationMetrics,
+  type ObjectiveProjectState,
+  type PredictionResult,
+  type SuggestionKind,
+  type TabConfig,
+  type V2GovernanceConfig,
+} from "../core/index.ts";
+
+export const DEFAULT_AUTO_INJECTABLE_KINDS: ReadonlyArray<SuggestionKind> = Object.freeze([
+  "continue",
+  "verify",
+]);
+
+export type V2DenialReason =
+  | "v2_disabled"
+  | "agent_not_allowed"
+  | "project_not_allowed"
+  | "v1_calibration_insufficient"
+  | "v1_adoption_rate_too_low"
+  | "scope_disarmed"
+  | "human_input_precedence"
+  | "aborted"
+  | "session_mutated"
+  | "stop_hook_active"
+  | "host_not_idle"
+  | "pending_question"
+  | "decision_not_suggest"
+  | "decision_human_required"
+  | "empty_suggestion"
+  | "low_confidence"
+  | "safety_gate_triggered"
+  | "kind_not_auto_injectable"
+  | "context_budget_low"
+  | "max_consecutive_auto_turns"
+  | "duplicate_suggestion_circuit_breaker"
+  | "no_progress_circuit_breaker"
+  | "duplicate_turn_admission"
+  | "gate_error_fail_open";
+
+export interface DisarmTarget {
+  agent: AgentId;
+  sessionId: string;
+  projectKey: string;
+  projectRoot?: string;
+}
+
+export interface DisarmCheckResult {
+  disarmed: boolean;
+  matchedScope?: string;
+  reason?: string;
+}
+
+export interface V1ReliabilityOverride {
+  acknowledged: true;
+  /** Non-empty documented explanation for bypassing V1 calibration readiness. */
+  reason: string;
+}
+
+export interface AutoInjectedMetadata {
+  source: "tab_v2_auto_inject";
+  provenance: "ai_auto_injected";
+  /** SHA-256 hex digest of normalized injected prompt text (feed into `generated_digests`). */
+  sha256: string;
+  agent: AgentId;
+  sessionId: string;
+  projectKey: string;
+  turnId: string;
+  predictionId?: string;
+  consecutiveAutoTurnNumber: number;
+  injectedAt: string;
+}
+
+export interface AutoInjectedPayload {
+  /** Sanitized single-line prompt text to inject into the host Stop/settle hook. */
+  text: string;
+  /** Always `"ai_auto_injected"` so SOUL.md preference distillation strictly excludes it. */
+  provenance: "ai_auto_injected";
+  /** SHA-256 hex digest of normalized injected text. */
+  sha256: string;
+  metadata: AutoInjectedMetadata;
+}
+
+export interface V2GateAllowedDecision {
+  allowed: true;
+  reason: "allowed";
+  payload: AutoInjectedPayload;
+  consecutiveAutoTurns: number;
+  failOpenToHostStop: false;
+}
+
+export interface V2GateDeniedDecision {
+  allowed: false;
+  reason: V2DenialReason;
+  detail: string;
+  /** True when the host agent should stop/settle normally without auto-continuing. */
+  failOpenToHostStop: true;
+  matchedDisarmScope?: string;
+  safetyGateTriggered?: string | null;
+}
+
+export type V2GateDecision = V2GateAllowedDecision | V2GateDeniedDecision;
+
+export interface V2InjectionRequest {
+  config: Pick<TabConfig, "v2"> & { prediction?: Partial<TabConfig["prediction"]> };
+  agent: AgentId;
+  sessionId: string;
+  projectKey: string;
+  projectRoot?: string;
+  /** Unique identifier of the settled turn (used for `admitOnce` deduplication). */
+  turnId: string;
+  predictionId?: string;
+  prediction: PredictionResult;
+  /** V1 passive evaluation metrics used to verify reliability before allowing V2. */
+  evaluationMetrics?: EvaluationMetrics | null;
+  /** Explicit documented override to bypass V1 calibration readiness check. */
+  v1ReliabilityOverride?: V1ReliabilityOverride | null;
+  /** Additional runtime/disk disarm scopes merged with `config.v2.disarmedScopes`. */
+  extraDisarmedScopes?: readonly DisarmedScope[];
+  /** Optional path to durable `disarm.json` checked on every admission. */
+  disarmPath?: string;
+  /** Host runtime precedence signals. */
+  humanInputPending?: boolean;
+  aborted?: boolean;
+  sessionMutated?: boolean;
+  stopHookActive?: boolean;
+  hasBackgroundWork?: boolean;
+  isSubagent?: boolean;
+  hasPendingQuestion?: boolean;
+  /** Context remaining ratio in [0, 1], OR supply `contextWindow` to compute it. */
+  contextRemainingRatio?: number;
+  contextWindow?: {
+    usedTokens?: number;
+    maxTokens?: number;
+  };
+  /** Optional deterministic progress/stagnation inputs for no-progress circuit breaker. */
+  repoStateHash?: string;
+  turnStateHash?: string;
+  objectiveProjectState?: ObjectiveProjectState | null;
+  /** Override allowed reversible kinds (default `["continue", "verify"]`). */
+  allowedKinds?: readonly SuggestionKind[];
+}
+
+/**
+ * Optional persistence hook so Wave 4 can wire `V2GovernanceGate` directly to
+ * Wave 3A's SQLite `admitted_turns` / `v2_state` tables.
+ */
+export interface V2StatePersistence {
+  admitTurnOnce?(sessionKey: string, turnId: string): boolean;
+  hasAdmittedTurn?(sessionKey: string, turnId: string): boolean;
+  getConsecutiveAutoTurns?(sessionKey: string): number;
+  setConsecutiveAutoTurns?(sessionKey: string, count: number): void;
+  loadDisarmedScopes?(): DisarmedScope[];
+}
+
+export interface V2GovernanceGateOptions {
+  persistence?: V2StatePersistence;
+  now?: () => Date;
+}
+
+interface SessionCircuitState {
+  consecutiveAutoTurns: number;
+  recentSuggestionHashes: Set<string>;
+  lastProgressFingerprint: string | null;
+}
+
+/** Build the canonical BezHarness-style workKey (`agent\0projectRoot\0sessionId`). */
+export function buildWorkKey(
+  agent: AgentId,
+  projectRoot: string,
+  sessionId: string,
+): string {
+  return `${agent}\0${resolve(projectRoot)}\0${sessionId}`;
+}
+
+/** Build the canonical per-session map key used inside `V2GovernanceGate`. */
+export function buildSessionGateKey(agent: AgentId, sessionId: string): string {
+  return `${agent}:${sessionId}`;
+}
+
+/**
+ * Compute a deterministic progress fingerprint from repo state and/or turn hash
+ * for no-progress / stagnation circuit breaking.
+ */
+export function computeProgressFingerprint(params: {
+  repoStateHash?: string;
+  turnStateHash?: string;
+  objectiveProjectState?: ObjectiveProjectState | null;
+}): string | null {
+  const parts: string[] = [];
+
+  if (params.repoStateHash) {
+    parts.push(`repo:${params.repoStateHash}`);
+  } else if (params.objectiveProjectState) {
+    const st = params.objectiveProjectState;
+    parts.push(
+      `git:${st.branch ?? ""}:${st.headCommitHash ?? ""}:${st.stagedCount}:${st.unstagedCount}:${st.untrackedCount}:${st.stagedFiles.join(",")}:${st.unstagedFiles.join(",")}:${st.untrackedFiles.join(",")}`,
+    );
+  }
+
+  if (params.turnStateHash) {
+    parts.push(`turn:${params.turnStateHash}`);
+  }
+
+  if (parts.length === 0) return null;
+  return sha256(parts.join("|"));
+}
+
+/**
+ * Load durable `DisarmedScope[]` entries from a JSON file on disk (e.g., `~/.tab/state/disarm.json`).
+ * Returns `[]` if missing; throws only on callers who want to inspect parse failure (gate catches and fails open).
+ */
+export function loadPersistedDisarmScopes(disarmPath: string): DisarmedScope[] {
+  let raw: string;
+  try {
+    raw = readFileSync(disarmPath, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") return [];
+    throw err;
+  }
+  const parsed: unknown = JSON.parse(raw);
+  const items: unknown[] = Array.isArray(parsed)
+    ? parsed
+    : typeof parsed === "object" &&
+        parsed !== null &&
+        Array.isArray((parsed as Record<string, unknown>).disarmedScopes)
+      ? ((parsed as Record<string, unknown>).disarmedScopes as unknown[])
+      : [];
+
+  const result: DisarmedScope[] = [];
+  for (const item of items) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.scope !== "string" || !rec.scope.trim()) continue;
+    if (typeof rec.forbidden !== "boolean") continue;
+    const entry: DisarmedScope = {
+      scope: rec.scope.trim(),
+      forbidden: rec.forbidden,
+      createdAt:
+        typeof rec.createdAt === "string" && rec.createdAt.trim()
+          ? rec.createdAt
+          : "1970-01-01T00:00:00.000Z",
+    };
+    if (Array.isArray(rec.workKeys)) {
+      const keys = rec.workKeys.filter((k): k is string => typeof k === "string" && k.length > 0);
+      if (keys.length > 0) entry.workKeys = keys;
+    }
+    if (typeof rec.reason === "string" && rec.reason.trim()) {
+      entry.reason = rec.reason.trim();
+    }
+    result.push(entry);
+  }
+  return result;
+}
+
+function isPathInsideOrEqual(childPath: string, parentPath: string): boolean {
+  const normChild = resolve(childPath);
+  const normParent = resolve(parentPath);
+  if (normChild === normParent) return true;
+  const prefix = normParent.endsWith(sep) ? normParent : `${normParent}${sep}`;
+  return normChild.startsWith(prefix);
+}
+
+/**
+ * Evaluate hierarchical disarm scopes using narrowest-scope-wins precedence:
+ * - Specificity 400+: `session:<id>`, `session:<agent>:<id>`, or matching `workKeys`
+ * - Specificity 200+: `project:<projectKey>`, `project:<projectRoot>`, or matching `projectRoot` path (longer path = narrower)
+ * - Specificity 100: `"*"` (global kill switch)
+ *
+ * On identical specificity, later `createdAt` wins; on timestamp tie, `forbidden: true` wins (fail-closed).
+ */
+export function evaluateDisarmScopes(
+  scopes: readonly DisarmedScope[],
+  target: DisarmTarget,
+): DisarmCheckResult {
+  const normalizedProjectRoot = target.projectRoot ? resolve(target.projectRoot) : null;
+  const canonicalWorkKey = normalizedProjectRoot
+    ? buildWorkKey(target.agent, normalizedProjectRoot, target.sessionId)
+    : null;
+  const agentSessionKey = `${target.agent}:${target.sessionId}`;
+
+  let best: { specificity: number; createdAt: string; entry: DisarmedScope; label: string } | null =
+    null;
+
+  const consider = (specificity: number, entry: DisarmedScope, label: string): void => {
+    if (!best) {
+      best = { specificity, createdAt: entry.createdAt, entry, label };
+      return;
+    }
+    if (specificity > best.specificity) {
+      best = { specificity, createdAt: entry.createdAt, entry, label };
+      return;
+    }
+    if (specificity === best.specificity) {
+      if (entry.createdAt > best.createdAt) {
+        best = { specificity, createdAt: entry.createdAt, entry, label };
+      } else if (entry.createdAt === best.createdAt && entry.forbidden && !best.entry.forbidden) {
+        best = { specificity, createdAt: entry.createdAt, entry, label };
+      }
+    }
+  };
+
+  for (const entry of scopes) {
+    const scope = entry.scope.trim();
+
+    // Fine-grained workKeys match (narrowest)
+    if (entry.workKeys && entry.workKeys.length > 0) {
+      for (const wk of entry.workKeys) {
+        if (
+          (canonicalWorkKey && wk === canonicalWorkKey) ||
+          wk === agentSessionKey ||
+          wk === `session:${target.sessionId}` ||
+          wk === `session:${agentSessionKey}`
+        ) {
+          consider(500, entry, wk);
+        }
+      }
+      // If an entry specifies `workKeys`, it scopes ONLY to those workKeys.
+      continue;
+    }
+
+    // Session scope (`session:<id>` or `session:<agent>:<id>`)
+    if (
+      scope === `session:${target.sessionId}` ||
+      scope === `session:${agentSessionKey}`
+    ) {
+      consider(450, entry, scope);
+      continue;
+    }
+
+    // Project key scope (`project:<projectKey>`)
+    if (scope === `project:${target.projectKey}`) {
+      consider(300, entry, scope);
+      continue;
+    }
+
+    // Project path scope (`project:<path>` or bare absolute/canonical path)
+    if (normalizedProjectRoot) {
+      const candidatePath = scope.startsWith("project:") ? scope.slice("project:".length).trim() : scope;
+      if (
+        candidatePath &&
+        candidatePath !== "*" &&
+        !candidatePath.startsWith("session:") &&
+        (candidatePath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(candidatePath))
+      ) {
+        if (isPathInsideOrEqual(normalizedProjectRoot, candidatePath)) {
+          // Longer matched path = narrower project subtree
+          const specificity = 200 + Math.min(99, resolve(candidatePath).length);
+          consider(specificity, entry, scope);
+          continue;
+        }
+      }
+    }
+
+    // Global wildcard scope (`*`)
+    if (scope === "*") {
+      consider(100, entry, "*");
+    }
+  }
+
+  if (!best) {
+    return { disarmed: false };
+  }
+
+  const chosen = best as { specificity: number; createdAt: string; entry: DisarmedScope; label: string };
+  if (chosen.entry.forbidden) {
+    return {
+      disarmed: true,
+      matchedScope: chosen.label,
+      reason: chosen.entry.reason ?? `Disarmed by scope ${chosen.label}`,
+    };
+  }
+
+  return {
+    disarmed: false,
+    matchedScope: chosen.label,
+    reason: chosen.entry.reason,
+  };
+}
+
+/**
+ * Wrap a V2 auto-injected prompt string with strict `"ai_auto_injected"`
+ * provenance and SHA-256 digest metadata so it is ALWAYS excluded from
+ * `SOUL.md` preference distillation and human baseline calibration.
+ */
+export function createAutoInjectedPayload(params: {
+  text: string;
+  agent: AgentId;
+  sessionId: string;
+  projectKey: string;
+  turnId: string;
+  predictionId?: string;
+  consecutiveAutoTurnNumber: number;
+  injectedAt?: string;
+}): AutoInjectedPayload {
+  const normalizedText = sanitizeSingleLine(params.text, 1000);
+  const digest = sha256(normalizedText);
+  const injectedAt = params.injectedAt ?? new Date().toISOString();
+
+  const metadata: AutoInjectedMetadata = {
+    source: "tab_v2_auto_inject",
+    provenance: "ai_auto_injected",
+    sha256: digest,
+    agent: params.agent,
+    sessionId: params.sessionId,
+    projectKey: params.projectKey,
+    turnId: params.turnId,
+    consecutiveAutoTurnNumber: params.consecutiveAutoTurnNumber,
+    injectedAt,
+  };
+  if (params.predictionId !== undefined) {
+    metadata.predictionId = params.predictionId;
+  }
+
+  return {
+    text: normalizedText,
+    provenance: "ai_auto_injected",
+    sha256: digest,
+    metadata,
+  };
+}
+
+function deny(
+  reason: V2DenialReason,
+  detail: string,
+  extra?: { matchedDisarmScope?: string; safetyGateTriggered?: string | null },
+): V2GateDeniedDecision {
+  const result: V2GateDeniedDecision = {
+    allowed: false,
+    reason,
+    detail,
+    failOpenToHostStop: true,
+  };
+  if (extra?.matchedDisarmScope !== undefined) {
+    result.matchedDisarmScope = extra.matchedDisarmScope;
+  }
+  if (extra?.safetyGateTriggered !== undefined) {
+    result.safetyGateTriggered = extra.safetyGateTriggered;
+  }
+  return result;
+}
+
+function resolveContextRemainingRatio(request: V2InjectionRequest): number | undefined {
+  if (
+    typeof request.contextRemainingRatio === "number" &&
+    Number.isFinite(request.contextRemainingRatio)
+  ) {
+    return Math.min(1, Math.max(0, request.contextRemainingRatio));
+  }
+  const win = request.contextWindow;
+  if (
+    win &&
+    typeof win.usedTokens === "number" &&
+    typeof win.maxTokens === "number" &&
+    Number.isFinite(win.usedTokens) &&
+    Number.isFinite(win.maxTokens) &&
+    win.maxTokens > 0
+  ) {
+    return Math.min(1, Math.max(0, 1 - win.usedTokens / win.maxTokens));
+  }
+  return undefined;
+}
+
+function isProjectAllowed(
+  v2: V2GovernanceConfig,
+  projectKey: string,
+  projectRoot?: string,
+): boolean {
+  if (!v2.allowedProjects || v2.allowedProjects.length === 0) return true;
+  const normRoot = projectRoot ? resolve(projectRoot) : null;
+  for (const allowed of v2.allowedProjects) {
+    const trimmed = allowed.trim();
+    if (!trimmed) continue;
+    if (trimmed === "*" || trimmed === projectKey || trimmed === `project:${projectKey}`) {
+      return true;
+    }
+    if (normRoot && isPathInsideOrEqual(normRoot, trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export class V2GovernanceGate {
+  private readonly persistence?: V2StatePersistence;
+  private readonly now: () => Date;
+  private readonly admittedTurns = new Set<string>();
+  private readonly sessionStates = new Map<string, SessionCircuitState>();
+
+  constructor(options: V2GovernanceGateOptions = {}) {
+    this.persistence = options.persistence;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  private getOrCreateSessionState(sessionKey: string): SessionCircuitState {
+    let state = this.sessionStates.get(sessionKey);
+    if (!state) {
+      const persistedCount = this.persistence?.getConsecutiveAutoTurns?.(sessionKey) ?? 0;
+      state = {
+        consecutiveAutoTurns: Math.max(0, persistedCount),
+        recentSuggestionHashes: new Set<string>(),
+        lastProgressFingerprint: null,
+      };
+      this.sessionStates.set(sessionKey, state);
+    }
+    return state;
+  }
+
+  /**
+   * Exactly-once turn admission guard.
+   * Returns `true` on the first call for `(sessionKey, turnId)` and `false` on
+   * all subsequent calls.
+   */
+  admitOnce(turnId: string, sessionKey = "default"): boolean {
+    const trimmed = turnId.trim();
+    if (!trimmed) return false;
+    const compositeKey = `${sessionKey}\0${trimmed}`;
+
+    if (this.admittedTurns.has(compositeKey)) {
+      return false;
+    }
+
+    if (this.persistence?.admitTurnOnce) {
+      const admitted = this.persistence.admitTurnOnce(sessionKey, trimmed);
+      if (!admitted) {
+        this.admittedTurns.add(compositeKey);
+        return false;
+      }
+    }
+
+    this.admittedTurns.add(compositeKey);
+    return true;
+  }
+
+  /** Check whether `(sessionKey, turnId)` was already admitted without mutating state. */
+  hasAdmittedTurn(turnId: string, sessionKey = "default"): boolean {
+    const trimmed = turnId.trim();
+    if (!trimmed) return false;
+    const compositeKey = `${sessionKey}\0${trimmed}`;
+    if (this.admittedTurns.has(compositeKey)) return true;
+    if (this.persistence?.hasAdmittedTurn) {
+      return this.persistence.hasAdmittedTurn(sessionKey, trimmed);
+    }
+    return false;
+  }
+
+  /**
+   * Reset consecutive auto-turn counter and duplicate/stagnation breakers ONLY
+   * when authentic human input arrives. Automated wakes MUST NEVER call this.
+   */
+  recordHumanTurn(sessionKey: string): void {
+    const state = this.getOrCreateSessionState(sessionKey);
+    state.consecutiveAutoTurns = 0;
+    state.recentSuggestionHashes.clear();
+    state.lastProgressFingerprint = null;
+    this.persistence?.setConsecutiveAutoTurns?.(sessionKey, 0);
+  }
+
+  /** Current consecutive auto-injected turn count for a session. */
+  getConsecutiveAutoTurns(sessionKey: string): number {
+    return this.getOrCreateSessionState(sessionKey).consecutiveAutoTurns;
+  }
+
+  /** Evaluate combined config + persisted + extra disarm scopes for a target session. */
+  isDisarmed(
+    target: DisarmTarget,
+    configScopes: readonly DisarmedScope[] = [],
+    extraScopes: readonly DisarmedScope[] = [],
+    disarmPath?: string,
+  ): DisarmCheckResult {
+    const merged: DisarmedScope[] = [...configScopes];
+    if (this.persistence?.loadDisarmedScopes) {
+      merged.push(...this.persistence.loadDisarmedScopes());
+    }
+    if (disarmPath) {
+      merged.push(...loadPersistedDisarmScopes(disarmPath));
+    }
+    merged.push(...extraScopes);
+    return evaluateDisarmScopes(merged, target);
+  }
+
+  /**
+   * Evaluate all V2 auto-hook injection safeguards in strict fail-open order.
+   *
+   * NEVER throws: on any internal error, denies auto-injection with
+   * `reason: "gate_error_fail_open"` so the host agent stops normally.
+   */
+  evaluateInjection(request: V2InjectionRequest): V2GateDecision {
+    try {
+      const v2: V2GovernanceConfig = {
+        ...DEFAULT_V2_GOVERNANCE_CONFIG,
+        ...request.config.v2,
+      };
+      const confidenceThreshold =
+        request.config.prediction?.confidenceThreshold ??
+        DEFAULT_PREDICTION_CONFIG.confidenceThreshold;
+
+      // 1. Strictly disabled by default
+      if (v2.enabled !== true) {
+        return deny("v2_disabled", "V2 auto-continuation is disabled by default (v2.enabled !== true).");
+      }
+
+      // 2. Optional agent / project allowlists
+      if (v2.allowedAgents && v2.allowedAgents.length > 0 && !v2.allowedAgents.includes(request.agent)) {
+        return deny("agent_not_allowed", `Agent "${request.agent}" is not in v2.allowedAgents.`);
+      }
+
+      if (!isProjectAllowed(v2, request.projectKey, request.projectRoot)) {
+        return deny(
+          "project_not_allowed",
+          `Project "${request.projectKey}" is not in v2.allowedProjects.`,
+        );
+      }
+
+      // 3. Human input, abort, mutation, and host-idle precedence
+      if (request.humanInputPending === true) {
+        return deny("human_input_precedence", "Human input is pending; human always takes precedence.");
+      }
+      if (request.aborted === true) {
+        return deny("aborted", "Host turn or prediction was aborted.");
+      }
+      if (request.sessionMutated === true) {
+        return deny("session_mutated", "Main session mutated while prediction was running.");
+      }
+      if (request.stopHookActive === true) {
+        return deny("stop_hook_active", "Stop hook is already active (prevents recursive injection).");
+      }
+      if (request.hasPendingQuestion === true) {
+        return deny("pending_question", "Host has a pending question/dialog requiring human input.");
+      }
+      if (request.hasBackgroundWork === true || request.isSubagent === true) {
+        return deny("host_not_idle", "Host has active background work or is inside a subagent.");
+      }
+
+      // 4. V1 reliability calibration gate (unless explicitly overridden with documented reason)
+      const hasValidOverride =
+        request.v1ReliabilityOverride?.acknowledged === true &&
+        typeof request.v1ReliabilityOverride.reason === "string" &&
+        request.v1ReliabilityOverride.reason.trim().length > 0;
+
+      if (!hasValidOverride) {
+        const metrics = request.evaluationMetrics;
+        if (!metrics || metrics.totalObserved < v2.minV1CalibrationSamples) {
+          return deny(
+            "v1_calibration_insufficient",
+            `Observed V1 calibration samples (${metrics?.totalObserved ?? 0}) below required minimum (${v2.minV1CalibrationSamples}).`,
+          );
+        }
+
+        const adoptionRate = Math.max(
+          metrics.verbatimAdoptionRate,
+          metrics.substantiveAgreementRate,
+        );
+        if (adoptionRate < v2.minV1AdoptionRate) {
+          return deny(
+            "v1_adoption_rate_too_low",
+            `Observed V1 adoption rate (${adoptionRate.toFixed(3)}) below required threshold (${v2.minV1AdoptionRate}).`,
+          );
+        }
+      }
+
+      // 5. Hierarchical scoped disarm check (`*`, `project:<key>`, `session:<id>`, `workKeys`)
+      const disarmCheck = this.isDisarmed(
+        {
+          agent: request.agent,
+          sessionId: request.sessionId,
+          projectKey: request.projectKey,
+          projectRoot: request.projectRoot,
+        },
+        v2.disarmedScopes,
+        request.extraDisarmedScopes ?? [],
+        request.disarmPath,
+      );
+      if (disarmCheck.disarmed) {
+        return deny(
+          "scope_disarmed",
+          disarmCheck.reason ?? `Auto-injection disarmed for scope ${disarmCheck.matchedScope ?? "*"}.`,
+          { matchedDisarmScope: disarmCheck.matchedScope },
+        );
+      }
+
+      // 6. Decision, confidence, deterministic safety gate, and reversible/within-scope kind check
+      const pred = request.prediction;
+      if (pred.decision === "HUMAN_REQUIRED") {
+        return deny(
+          "decision_human_required",
+          pred.humanRequiredReason ?? "Prediction requires human confirmation (HUMAN_REQUIRED).",
+          { safetyGateTriggered: pred.safetyGateTriggered ?? null },
+        );
+      }
+      if (pred.decision !== "SUGGEST") {
+        return deny("decision_not_suggest", `Prediction decision is ${pred.decision}; only SUGGEST may auto-inject.`);
+      }
+
+      const cleanSuggestion = pred.suggestion ? sanitizeSingleLine(pred.suggestion, 1000) : "";
+      if (!cleanSuggestion) {
+        return deny("empty_suggestion", "Prediction SUGGEST has empty suggestion text.");
+      }
+
+      if (!Number.isFinite(pred.confidence) || pred.confidence < confidenceThreshold) {
+        return deny(
+          "low_confidence",
+          `Prediction confidence (${pred.confidence}) below threshold (${confidenceThreshold}).`,
+        );
+      }
+
+      // Defense-in-depth: re-run deterministic safety gate on candidate text
+      const safetyGate = checkGatedActions(cleanSuggestion);
+      if (safetyGate.matched) {
+        return deny(
+          "safety_gate_triggered",
+          `Deterministic safety gate blocked auto-injection (${safetyGate.patternName}): ${safetyGate.reason}`,
+          { safetyGateTriggered: safetyGate.patternName },
+        );
+      }
+
+      const allowedKinds = request.allowedKinds ?? DEFAULT_AUTO_INJECTABLE_KINDS;
+      if (!pred.kind || !allowedKinds.includes(pred.kind)) {
+        return deny(
+          "kind_not_auto_injectable",
+          `Suggestion kind "${pred.kind ?? "null"}" is not in reversible/within-scope allowed kinds (${allowedKinds.join(", ")}).`,
+        );
+      }
+
+      // 7. Context budget floor
+      const remainingRatio = resolveContextRemainingRatio(request);
+      if (remainingRatio !== undefined && remainingRatio < v2.minContextRemainingRatio) {
+        return deny(
+          "context_budget_low",
+          `Remaining context ratio (${remainingRatio.toFixed(3)}) below floor (${v2.minContextRemainingRatio}).`,
+        );
+      }
+
+      const sessionKey = buildSessionGateKey(request.agent, request.sessionId);
+      const sessionState = this.getOrCreateSessionState(sessionKey);
+
+      // 8. Max consecutive auto turns cap (default 3)
+      if (sessionState.consecutiveAutoTurns >= v2.maxConsecutiveAutoTurns) {
+        return deny(
+          "max_consecutive_auto_turns",
+          `Reached maxConsecutiveAutoTurns cap (${v2.maxConsecutiveAutoTurns}); waiting for real human input.`,
+        );
+      }
+
+      // 9. Duplicate suggestion & no-progress/stagnation circuit breaker
+      const normalizedSuggestionHash = sha256(cleanSuggestion.toLowerCase());
+      if (sessionState.recentSuggestionHashes.has(normalizedSuggestionHash)) {
+        return deny(
+          "duplicate_suggestion_circuit_breaker",
+          "Duplicate auto-injected suggestion detected without intervening human input.",
+        );
+      }
+
+      const progressFingerprint = computeProgressFingerprint({
+        repoStateHash: request.repoStateHash,
+        turnStateHash: request.turnStateHash,
+        objectiveProjectState: request.objectiveProjectState,
+      });
+      if (
+        progressFingerprint !== null &&
+        sessionState.lastProgressFingerprint !== null &&
+        progressFingerprint === sessionState.lastProgressFingerprint
+      ) {
+        return deny(
+          "no_progress_circuit_breaker",
+          "No repository or turn progress detected since previous auto-injected turn.",
+        );
+      }
+
+      // 10. Exactly-once `admitOnce(turnId)` deduplication
+      if (!this.admitOnce(request.turnId, sessionKey)) {
+        return deny(
+          "duplicate_turn_admission",
+          `Turn "${request.turnId}" was already admitted for session "${sessionKey}".`,
+        );
+      }
+
+      // All safeguards passed: increment consecutive counter, record circuit-breaker state,
+      // and tag payload with `ai_auto_injected` provenance + SHA-256 digest.
+      const nextCount = sessionState.consecutiveAutoTurns + 1;
+      sessionState.consecutiveAutoTurns = nextCount;
+      sessionState.recentSuggestionHashes.add(normalizedSuggestionHash);
+      if (progressFingerprint !== null) {
+        sessionState.lastProgressFingerprint = progressFingerprint;
+      }
+      this.persistence?.setConsecutiveAutoTurns?.(sessionKey, nextCount);
+
+      const payload = createAutoInjectedPayload({
+        text: cleanSuggestion,
+        agent: request.agent,
+        sessionId: request.sessionId,
+        projectKey: request.projectKey,
+        turnId: request.turnId,
+        predictionId: request.predictionId,
+        consecutiveAutoTurnNumber: nextCount,
+        injectedAt: this.now().toISOString(),
+      });
+
+      return {
+        allowed: true,
+        reason: "allowed",
+        payload,
+        consecutiveAutoTurns: nextCount,
+        failOpenToHostStop: false,
+      };
+    } catch (err) {
+      // Fail-open for host agent: never throw, never block host Stop hook.
+      return deny(
+        "gate_error_fail_open",
+        `Governance gate error (failing open to normal host stop): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+}
+
+export function createV2GovernanceGate(options?: V2GovernanceGateOptions): V2GovernanceGate {
+  return new V2GovernanceGate(options);
+}

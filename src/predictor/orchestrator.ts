@@ -1,0 +1,1069 @@
+/**
+ * End-to-End V1/V2 Prediction Orchestrator (`TabOrchestrator`) and Pi
+ * In-Process Runtime Bridge (`createPiRuntimeDeps`).
+ *
+ * Coordinates all four native host adapters with:
+ * - Single-slot latest-wins per-session `AbortController` concurrency
+ * - Pre/post session fingerprint & clipboard changeToken fencing
+ * - Continuous next-turn calibration (`SoulCalibrator.observeNextUserTurn`)
+ * - Deterministic visible dialogue + project-isolated FTS5 history + SOUL.md + objective git state
+ * - Strict Form A branch prediction using the host's active model/provider/auth (NEVER a fallback model)
+ * - Strict output parsing & deterministic safety gate downgrade
+ * - Raw-prompt-only write-only clipboard delivery + local suggestion queue recovery
+ * - Strictly opt-in V2 governance gate persisted via SQLite (`PredictionStore`)
+ */
+
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import {
+  collectObjectiveProjectState,
+  createDefaultConfig,
+  deriveProjectIdentity,
+  isHumanAuthoredProvenance,
+  resolveTabPaths,
+  sanitizeSingleLine,
+  sha256,
+  writeFileAtomic,
+  type AgentId,
+  type CacheMetrics,
+  type DisarmedScope,
+  type ObjectiveProjectState,
+  type PredictionDeliveryStatus,
+  type PredictionRecord,
+  type SessionRef,
+  type SuggestionQueueItem,
+  type TabConfig,
+  type TabPaths,
+  type VisibleTurn,
+} from "../core/index.ts";
+import {
+  isPredictionBranchProcess,
+  type AgentAdapter,
+  type BranchPredictionResponse,
+  type StopEventContext,
+  type StopHookDecision,
+} from "../adapters/types.ts";
+import type { AdapterRegistry } from "../adapters/registry.ts";
+import {
+  extractPiAssistantText,
+  type PiAgentBeforeSettleEvent,
+  type PiExtensionContext,
+  type PiLivePredictionHandle,
+  type TabPiExtensionDeps,
+} from "../adapters/pi/extension.ts";
+import {
+  HistoryStore,
+  PredictionStore,
+  type TabDatabase,
+} from "../storage/index.ts";
+import {
+  SoulCalibrator,
+  SoulStore,
+  type ObserveNextUserTurnOutcome,
+} from "../soul/index.ts";
+import {
+  ClipboardManager,
+  type ClipboardDeliveryResult,
+} from "../clipboard/index.ts";
+import {
+  V2GovernanceGate,
+  buildSessionGateKey,
+  type V1ReliabilityOverride,
+  type V2GateDecision,
+  type V2StatePersistence,
+} from "../governance/index.ts";
+import {
+  extractVisibleDialogue,
+  type HistorySnippetInput,
+} from "./dialogue.ts";
+import { buildPredictionSuffix } from "./prompt-builder.ts";
+import {
+  parseBranchPredictionResponse,
+  type ParsedPrediction,
+} from "./parser.ts";
+
+export interface TabOrchestratorOptions {
+  registry: AdapterRegistry;
+  db: TabDatabase;
+  historyStore?: HistoryStore;
+  predictionStore?: PredictionStore;
+  soulStore?: SoulStore;
+  calibrator?: SoulCalibrator;
+  clipboard?: ClipboardManager;
+  v2Gate?: V2GovernanceGate;
+  config?: TabConfig;
+  paths?: TabPaths;
+  env?: NodeJS.ProcessEnv;
+  now?: () => Date;
+}
+
+export interface PredictSessionOptions {
+  /** Pre-parsed visible turns if already known (otherwise parsed from `session.transcriptPath`). */
+  visibleTurns?: readonly VisibleTurn[];
+  /** Latest assistant message supplied directly by host hook (avoids transcript flush lag). */
+  lastAssistantMessage?: string | null;
+  /** Latest user input supplied directly by host hook. */
+  lastUserInput?: string | null;
+  /** Pre-known session fingerprint from host event. */
+  sessionFingerprint?: string;
+  /** Context window occupancy from host (used by dialogue scaling & V2 budget floor). */
+  contextWindow?: { usedTokens?: number; maxTokens?: number };
+  /** Pending dialog / permission prompt if host is awaiting an answer. */
+  pendingDialog?: string | null;
+  /** Adapter-specific live runtime handle (e.g., Pi `PiLivePredictionHandle`). */
+  runtimeHandle?: unknown;
+  /** External cancellation signal. */
+  signal?: AbortSignal;
+  /** Run synchronous V2 opt-in governance evaluation (only active when `config.v2.enabled === true`). */
+  syncV2?: boolean;
+  /** Optional explicit V1 reliability override for V2 testing/opt-in. */
+  v1ReliabilityOverride?: V1ReliabilityOverride | null;
+  /** Optional additional runtime disarm scopes. */
+  extraDisarmedScopes?: readonly DisarmedScope[];
+  /** Skip writing to system clipboard (still persists prediction & queue). */
+  skipClipboard?: boolean;
+  /** Host runtime state forwarded to V2 gate. */
+  stopHookActive?: boolean;
+  hasBackgroundWork?: boolean;
+  isSubagent?: boolean;
+  hasPendingQuestion?: boolean;
+}
+
+export type OrchestratorOutcomeStatus =
+  | "delivered_clipboard"
+  | "queued_only"
+  | "abstained"
+  | "human_required"
+  | "discarded_stale"
+  | "v2_injected"
+  | "skipped";
+
+export interface OrchestratorRunResult {
+  outcomeStatus: OrchestratorOutcomeStatus;
+  deliveryStatus: PredictionDeliveryStatus | null;
+  session: SessionRef | null;
+  prediction: ParsedPrediction | null;
+  record: PredictionRecord | null;
+  queueItem: SuggestionQueueItem | null;
+  clipboardResult: ClipboardDeliveryResult | null;
+  v2Decision: V2GateDecision | null;
+  stopHookDecision: StopHookDecision;
+  calibrationOutcome: ObserveNextUserTurnOutcome | null;
+  cacheMetrics: CacheMetrics | null;
+  stale: boolean;
+  skipReason?: string;
+}
+
+interface SessionSlot {
+  generation: number;
+  controller: AbortController;
+}
+
+function splitSessionGateKey(sessionKey: string): { agent: AgentId; sessionId: string } | null {
+  const idx = sessionKey.indexOf(":");
+  if (idx <= 0 || idx >= sessionKey.length - 1) return null;
+  const agent = sessionKey.slice(0, idx) as AgentId;
+  const sessionId = sessionKey.slice(idx + 1);
+  return { agent, sessionId };
+}
+
+function createPredictionStoreV2Persistence(store: PredictionStore): V2StatePersistence {
+  return {
+    admitTurnOnce(sessionKey: string, turnId: string): boolean {
+      const parsed = splitSessionGateKey(sessionKey);
+      if (!parsed) return false;
+      return store.admitTurnOnce(parsed.agent, parsed.sessionId, turnId, turnId);
+    },
+    hasAdmittedTurn(sessionKey: string, turnId: string): boolean {
+      const parsed = splitSessionGateKey(sessionKey);
+      if (!parsed) return false;
+      return store.isTurnAdmitted(parsed.agent, parsed.sessionId, turnId);
+    },
+    getConsecutiveAutoTurns(sessionKey: string): number {
+      const parsed = splitSessionGateKey(sessionKey);
+      if (!parsed) return 0;
+      return store.getConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
+    },
+    setConsecutiveAutoTurns(sessionKey: string, count: number): void {
+      const parsed = splitSessionGateKey(sessionKey);
+      if (!parsed) return;
+      if (count <= 0) {
+        store.resetConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
+        return;
+      }
+      const current = store.getConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
+      if (count > current) {
+        for (let i = current; i < count; i++) {
+          store.incrementConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
+        }
+      } else if (count < current) {
+        store.resetConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
+        for (let i = 0; i < count; i++) {
+          store.incrementConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
+        }
+      }
+    },
+    loadDisarmedScopes(): DisarmedScope[] {
+      return store.listDisarmedScopes();
+    },
+  };
+}
+
+function makeUnverifiedCacheMetrics(reason: string): CacheMetrics {
+  return {
+    status: "unverified",
+    prefixConsistent: false,
+    inputTokens: null,
+    cachedInputTokens: null,
+    cacheCreationInputTokens: null,
+    outputTokens: null,
+    hitRate: null,
+    latencyMs: 0,
+    extraCostUsd: null,
+    reason,
+  };
+}
+
+function buildSearchQueryFromContext(
+  turns: readonly VisibleTurn[],
+  fallbackAssistant?: string | null,
+): string {
+  const parts: string[] = [];
+  for (let i = turns.length - 1; i >= 0 && parts.length < 2; i--) {
+    const t = turns[i];
+    if (t && t.role === "user" && isHumanAuthoredProvenance(t.provenance) && t.text.trim()) {
+      parts.push(t.text.trim());
+    }
+  }
+  const firstHuman = turns.find(
+    (t) => t.role === "user" && isHumanAuthoredProvenance(t.provenance) && t.text.trim(),
+  );
+  if (firstHuman && !parts.includes(firstHuman.text.trim())) {
+    parts.push(firstHuman.text.trim());
+  }
+  if (parts.length === 0 && fallbackAssistant?.trim()) {
+    parts.push(fallbackAssistant.trim().slice(-240));
+  }
+  return parts.join(" ").slice(0, 400).trim();
+}
+
+export class TabOrchestrator {
+  readonly registry: AdapterRegistry;
+  readonly db: TabDatabase;
+  readonly historyStore: HistoryStore;
+  readonly predictionStore: PredictionStore;
+  readonly soulStore: SoulStore;
+  readonly calibrator: SoulCalibrator;
+  readonly clipboard: ClipboardManager;
+  readonly v2Gate: V2GovernanceGate;
+  readonly paths: TabPaths;
+
+  private config: TabConfig;
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly now: () => Date;
+  private readonly activeSlots = new Map<string, SessionSlot>();
+  private generationCounter = 0;
+  private predictionSequenceCounter = 0;
+
+  constructor(options: TabOrchestratorOptions) {
+    this.registry = options.registry;
+    this.db = options.db;
+    this.env = options.env ?? process.env;
+    this.paths = options.paths ?? resolveTabPaths(undefined, this.env);
+    this.config = options.config ?? createDefaultConfig();
+    this.now = options.now ?? (() => new Date());
+
+    this.historyStore = options.historyStore ?? new HistoryStore(this.db);
+    this.predictionStore = options.predictionStore ?? new PredictionStore(this.db);
+    this.soulStore =
+      options.soulStore ??
+      new SoulStore({ soulPath: this.paths.soulPath, db: this.db });
+    this.calibrator =
+      options.calibrator ??
+      new SoulCalibrator({
+        soulStore: this.soulStore,
+        historyStore: this.historyStore,
+        predictionStore: this.predictionStore,
+      });
+    this.clipboard =
+      options.clipboard ??
+      new ClipboardManager({
+        config: this.config.clipboard,
+        ownerStatePath: this.paths.clipboardOwnerPath,
+      });
+    this.v2Gate =
+      options.v2Gate ??
+      new V2GovernanceGate({
+        persistence: createPredictionStoreV2Persistence(this.predictionStore),
+        now: this.now,
+      });
+  }
+
+  getConfig(): TabConfig {
+    return this.config;
+  }
+
+  setConfig(config: TabConfig): void {
+    this.config = config;
+  }
+
+  /**
+   * Immediately abort any in-flight prediction for `(agent, sessionId)` and
+   * advance its slot generation so late responses are discarded as stale.
+   */
+  cancelSession(agent: AgentId, sessionId: string): void {
+    const key = buildSessionGateKey(agent, sessionId);
+    const existing = this.activeSlots.get(key);
+    this.generationCounter += 1;
+    if (existing && !existing.controller.signal.aborted) {
+      existing.controller.abort();
+    }
+    this.activeSlots.delete(key);
+  }
+
+  /** Handle a normalized host `StopEventContext` end-to-end. */
+  async handleStopEvent(
+    event: StopEventContext,
+    options: Omit<
+      PredictSessionOptions,
+      | "lastAssistantMessage"
+      | "lastUserInput"
+      | "sessionFingerprint"
+      | "contextWindow"
+      | "stopHookActive"
+      | "hasBackgroundWork"
+      | "isSubagent"
+    > = {},
+  ): Promise<OrchestratorRunResult> {
+    if (isPredictionBranchProcess(this.env)) {
+      return this.makeSkippedResult("prediction_branch_recursion_guard");
+    }
+    if (!this.config.enabled) {
+      return this.makeSkippedResult("tab_disabled");
+    }
+    if (event.isSubagent) {
+      return this.makeSkippedResult("subagent_turn");
+    }
+    if (event.hasBackgroundWork) {
+      return this.makeSkippedResult("background_work_active");
+    }
+    if (event.stopHookActive && !options.syncV2) {
+      return this.makeSkippedResult("stop_hook_active");
+    }
+
+    const adapter = this.registry.get(event.agent);
+    if (!adapter) {
+      return this.makeSkippedResult(`unregistered_adapter:${event.agent}`);
+    }
+
+    const identity = deriveProjectIdentity(event.cwd);
+    const session: SessionRef = {
+      agent: event.agent,
+      sessionId: event.sessionId,
+      cwd: identity.cwd,
+      projectKey: identity.projectKey,
+      projectRoot: identity.projectRoot,
+      transcriptPath: event.transcriptPath,
+      turnId: event.turnId,
+      model: event.model,
+      provider: event.provider,
+      effort: event.effort,
+    };
+
+    return this.predictForSession(session, adapter, {
+      ...options,
+      lastAssistantMessage: event.lastAssistantMessage,
+      lastUserInput: event.lastUserInput,
+      sessionFingerprint: event.sessionFingerprint,
+      contextWindow: event.contextWindow,
+      stopHookActive: event.stopHookActive,
+      hasBackgroundWork: event.hasBackgroundWork,
+      isSubagent: event.isSubagent,
+    });
+  }
+
+  /**
+   * Execute the full Form A branch prediction, calibration, persistence,
+   * clipboard delivery, and optional V2 governance flow for one session.
+   */
+  async predictForSession(
+    sessionInput: SessionRef,
+    adapter: AgentAdapter,
+    options: PredictSessionOptions = {},
+  ): Promise<OrchestratorRunResult> {
+    if (isPredictionBranchProcess(this.env)) {
+      return this.makeSkippedResult("prediction_branch_recursion_guard");
+    }
+    if (!this.config.enabled) {
+      return this.makeSkippedResult("tab_disabled");
+    }
+
+    // Acquire single-slot latest-wins per-session AbortController.
+    const slotKey = buildSessionGateKey(sessionInput.agent, sessionInput.sessionId);
+    const prevSlot = this.activeSlots.get(slotKey);
+    if (prevSlot && !prevSlot.controller.signal.aborted) {
+      prevSlot.controller.abort();
+    }
+    const generation = ++this.generationCounter;
+    const controller = new AbortController();
+    this.activeSlots.set(slotKey, { generation, controller });
+
+    const onExternalAbort = (): void => {
+      if (!controller.signal.aborted) {
+        controller.abort();
+      }
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onExternalAbort();
+      } else {
+        options.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    const isLatestSlot = (): boolean => {
+      const current = this.activeSlots.get(slotKey);
+      return current !== undefined && current.generation === generation;
+    };
+
+    const session: SessionRef = { ...sessionInput };
+    const startedMs = this.now().getTime();
+    const predictionSequence = ++this.predictionSequenceCounter;
+
+    try {
+      // 1. Freeze pre-prediction session fingerprint & content-free clipboard state
+      const [snapshotBefore, clipboardStateBefore] = await Promise.all([
+        adapter.snapshotSessionFingerprint(session).catch(() => null),
+        this.clipboard.captureClipboardState(),
+      ]);
+      const fingerprintBefore = snapshotBefore ?? options.sessionFingerprint ?? null;
+
+      // 2. Parse transcript (if present), ingest visible turns, and run continuous next-turn calibration
+      const isV2InjectedText = (text: string): boolean => {
+        const match = this.historyStore.lookupGeneratedDigest(text);
+        return match.matched && match.kind === "v2_injected";
+      };
+      const tagV2InjectedTurns = (turns: readonly VisibleTurn[]): VisibleTurn[] =>
+        turns.map((turn) =>
+          turn.role === "user" && isV2InjectedText(turn.text)
+            ? { ...turn, provenance: "ai_auto_injected" }
+            : turn,
+        );
+
+      let visibleTurns: VisibleTurn[] = options.visibleTurns
+        ? tagV2InjectedTurns(options.visibleTurns)
+        : [];
+      let calibrationOutcome: ObserveNextUserTurnOutcome | null = null;
+
+      if (session.transcriptPath && existsSync(session.transcriptPath)) {
+        try {
+          const parsedTranscript = await adapter.parseTranscript(session.transcriptPath);
+          if (parsedTranscript.model && !session.model) session.model = parsedTranscript.model;
+          if (parsedTranscript.provider && !session.provider) {
+            session.provider = parsedTranscript.provider;
+          }
+
+          const taggedTurns = tagV2InjectedTurns(parsedTranscript.turns);
+          if (taggedTurns.length > 0 && visibleTurns.length === 0) {
+            visibleTurns = taggedTurns;
+          }
+
+          // Inspect the MOST RECENT user turn (never skipping over a trailing `ai_auto_injected`
+          // turn to falsely re-observe an older human turn!).
+          const latestUserTurn = [...taggedTurns]
+            .reverse()
+            .find((t) => t.role === "user");
+
+          if (
+            latestUserTurn &&
+            latestUserTurn.provenance !== "ai_auto_injected" &&
+            isHumanAuthoredProvenance(latestUserTurn.provenance)
+          ) {
+            const pendingPred = this.predictionStore.findPendingPredictionForNextTurn(
+              session.agent,
+              session.sessionId,
+              latestUserTurn.timestamp,
+            );
+            const msgIndex = latestUserTurn.messageIndex ?? latestUserTurn.turnIndex;
+            const sourceMessageId =
+              latestUserTurn.recordId ??
+              `user:${msgIndex}:${sha256(latestUserTurn.text).slice(0, 12)}`;
+
+            if (pendingPred) {
+              calibrationOutcome = this.calibrator.observeNextUserTurn({
+                agent: session.agent,
+                sessionId: session.sessionId,
+                projectKey: session.projectKey,
+                projectRoot: session.projectRoot,
+                sourceMessageId,
+                messageIndex: msgIndex,
+                text: latestUserTurn.text,
+                timestamp: latestUserTurn.timestamp ?? this.now().toISOString(),
+              });
+              // Real human input resets consecutive V2 auto-turn counter.
+              if (
+                calibrationOutcome.resolvedProvenance !== "ai_auto_injected" &&
+                calibrationOutcome.resolvedProvenance !== "system_synthetic"
+              ) {
+                this.v2Gate.recordHumanTurn(slotKey);
+              }
+            } else {
+              // No pending V1 prediction (e.g., human intervened after V2 auto-injections):
+              // reset consecutive counter ONLY if this authentic human turn is newly ingested.
+              const ingestCheck = this.historyStore.ingestMessage({
+                agent: session.agent,
+                sessionId: session.sessionId,
+                projectKey: session.projectKey,
+                projectRoot: session.projectRoot,
+                sourceMessageId,
+                messageIndex: msgIndex,
+                role: "user",
+                text: latestUserTurn.text,
+                provenance: latestUserTurn.provenance,
+                timestamp: latestUserTurn.timestamp ?? this.now().toISOString(),
+              });
+              if (
+                ingestCheck.inserted &&
+                ingestCheck.message &&
+                ingestCheck.message.provenance !== "ai_auto_injected" &&
+                ingestCheck.message.provenance !== "system_synthetic"
+              ) {
+                this.v2Gate.recordHumanTurn(slotKey);
+              }
+            }
+          }
+
+          this.historyStore.ingestVisibleTurns(session, taggedTurns);
+        } catch {
+          // Non-fatal: continue with hook-provided fields if transcript is temporarily mid-flush.
+        }
+      } else if (options.lastUserInput?.trim()) {
+        // Handle hosts that supply lastUserInput directly without a flushed transcript file.
+        if (!isV2InjectedText(options.lastUserInput)) {
+          const pendingPred = this.predictionStore.findPendingPredictionForNextTurn(
+            session.agent,
+            session.sessionId,
+          );
+          if (pendingPred) {
+            calibrationOutcome = this.calibrator.observeNextUserTurn({
+              agent: session.agent,
+              sessionId: session.sessionId,
+              projectKey: session.projectKey,
+              projectRoot: session.projectRoot,
+              sourceMessageId: `hook-user:${session.turnId ?? sha256(options.lastUserInput).slice(0, 12)}`,
+              messageIndex: visibleTurns.length,
+              text: options.lastUserInput,
+              timestamp: this.now().toISOString(),
+            });
+            if (
+              calibrationOutcome.resolvedProvenance !== "ai_auto_injected" &&
+              calibrationOutcome.resolvedProvenance !== "system_synthetic"
+            ) {
+              this.v2Gate.recordHumanTurn(slotKey);
+            }
+          } else {
+            this.v2Gate.recordHumanTurn(slotKey);
+          }
+        }
+      }
+
+      // Append hook-supplied lastUserInput / lastAssistantMessage when transcript lagged or was absent
+      if (visibleTurns.length === 0) {
+        if (options.lastUserInput?.trim()) {
+          const userText = options.lastUserInput.trim();
+          visibleTurns.push({
+            turnIndex: 0,
+            role: "user",
+            text: userText,
+            provenance: isV2InjectedText(userText) ? "ai_auto_injected" : "human_direct",
+          });
+        }
+        if (options.lastAssistantMessage?.trim()) {
+          visibleTurns.push({
+            turnIndex: visibleTurns.length,
+            role: "assistant",
+            text: options.lastAssistantMessage.trim(),
+            provenance: "unknown",
+          });
+        }
+      } else if (options.lastAssistantMessage?.trim()) {
+        const lastTurn = visibleTurns[visibleTurns.length - 1];
+        if (
+          !lastTurn ||
+          lastTurn.role !== "assistant" ||
+          lastTurn.text.trim() !== options.lastAssistantMessage.trim()
+        ) {
+          visibleTurns.push({
+            turnIndex: visibleTurns.length,
+            role: "assistant",
+            text: options.lastAssistantMessage.trim(),
+            provenance: "unknown",
+          });
+        }
+      }
+
+      // 3. Query SOUL.md runtime pack, same-project FTS5 history, dialogue review, and objective git state
+      const soulPackResult = this.soulStore.renderRuntimePack({
+        maxTokens: this.config.prediction.soulMaxTokens,
+      });
+
+      const searchQuery = buildSearchQueryFromContext(visibleTurns, options.lastAssistantMessage);
+      const historyMatches =
+        searchQuery && this.config.prediction.historyTopK > 0
+          ? this.historyStore.searchProjectHistory(session.projectKey, searchQuery, {
+              limit: this.config.prediction.historyTopK,
+              role: "user",
+              excludeSessionId: session.sessionId,
+            })
+          : [];
+
+      const projectHistorySnippets: HistorySnippetInput[] = historyMatches.map((m) => ({
+        text: m.text,
+        timestamp: m.timestamp,
+        sessionId: m.sessionId,
+        score: m.score,
+      }));
+
+      const remainingContextTokens =
+        options.contextWindow?.maxTokens !== undefined &&
+        options.contextWindow?.usedTokens !== undefined
+          ? Math.max(0, options.contextWindow.maxTokens - options.contextWindow.usedTokens)
+          : undefined;
+
+      const dialogueReview = extractVisibleDialogue(visibleTurns, {
+        remainingContextTokens,
+        recentTurnsLimit: this.config.prediction.visibleTurnsLimit,
+      });
+
+      const objectiveProjectState: ObjectiveProjectState | null = this.config.prediction
+        .includeGitState
+        ? collectObjectiveProjectState(session.cwd)
+        : null;
+
+      // 4. Build KV-Cache-friendly Form A suffix
+      const suffix = buildPredictionSuffix({
+        soulPack: soulPackResult.text || null,
+        soulMaxTokens: this.config.prediction.soulMaxTokens,
+        projectHistorySnippets,
+        projectKey: session.projectKey,
+        dialogueReview,
+        nativeBranchHasFullContext: adapter.capabilities.supportsNativeFork,
+        objectiveProjectState,
+        pendingDialog: options.pendingDialog,
+        maxContextChars: this.config.prediction.maxContextChars,
+      });
+
+      // 5. Execute Form A ephemeral branch prediction on host's active model/provider/auth
+      let response: BranchPredictionResponse;
+      try {
+        response = await adapter.runBranchPrediction({
+          session,
+          prompt: suffix.prompt,
+          expectedTurnId: session.turnId,
+          expectedFingerprint: fingerprintBefore ?? undefined,
+          timeoutMs: this.config.prediction.timeoutMs,
+          signal: controller.signal,
+          runtimeHandle: options.runtimeHandle,
+        });
+      } catch (err) {
+        response = {
+          rawText: null,
+          toolCallBlocked: false,
+          stale: controller.signal.aborted,
+          model: session.model,
+          provider: session.provider,
+          cacheMetrics: makeUnverifiedCacheMetrics(
+            `adapter_error: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+
+      // 6. Post-prediction staleness & mutation fencing
+      const fingerprintAfter = await adapter
+        .snapshotSessionFingerprint(session)
+        .catch(() => null);
+      const fingerprintChanged =
+        fingerprintBefore !== null &&
+        fingerprintAfter !== null &&
+        fingerprintAfter !== fingerprintBefore;
+
+      const isStale =
+        response.stale ||
+        controller.signal.aborted ||
+        !isLatestSlot() ||
+        fingerprintChanged;
+
+      const predictionId = randomUUID();
+      const createdAt = this.now().toISOString();
+
+      if (isStale) {
+        const staleParsed = parseBranchPredictionResponse(
+          { ...response, stale: true },
+          { confidenceThreshold: this.config.prediction.confidenceThreshold },
+        );
+        const staleRecord: PredictionRecord = {
+          id: predictionId,
+          agent: session.agent,
+          sessionId: session.sessionId,
+          projectKey: session.projectKey,
+          turnId: session.turnId,
+          baseFingerprint: fingerprintBefore ?? undefined,
+          decision: "ABSTAIN",
+          suggestion: null,
+          suggestionSha256: null,
+          kind: null,
+          confidence: 0,
+          reasoning: fingerprintChanged
+            ? "Discarded stale prediction: session fingerprint mutated mid-flight."
+            : "Discarded stale prediction: superseded or aborted mid-flight.",
+          humanRequiredReason: null,
+          safetyGateTriggered: null,
+          model: staleParsed.model ?? session.model,
+          provider: staleParsed.provider ?? session.provider,
+          cacheMetrics: response.cacheMetrics,
+          stale: true,
+          deliveryStatus: "stale",
+          createdAt,
+        };
+        this.predictionStore.savePrediction(staleRecord);
+
+        return {
+          outcomeStatus: "discarded_stale",
+          deliveryStatus: "stale",
+          session,
+          prediction: staleParsed,
+          record: staleRecord,
+          queueItem: null,
+          clipboardResult: null,
+          v2Decision: null,
+          stopHookDecision: { mode: "v1_observe" },
+          calibrationOutcome,
+          cacheMetrics: response.cacheMetrics,
+          stale: true,
+        };
+      }
+
+      // 7. Strict output parsing & deterministic safety gate
+      const parsed = parseBranchPredictionResponse(response, {
+        confidenceThreshold: this.config.prediction.confidenceThreshold,
+      });
+
+      let deliveryStatus: PredictionDeliveryStatus;
+      let outcomeStatus: OrchestratorOutcomeStatus;
+      let clipboardResult: ClipboardDeliveryResult | null = null;
+      let queueItem: SuggestionQueueItem | null = null;
+      let v2Decision: V2GateDecision | null = null;
+      let stopHookDecision: StopHookDecision = { mode: "v1_observe" };
+
+      if (parsed.decision === "SUGGEST" && parsed.suggestion) {
+        // 8a. Optional V2 opt-in auto-hook injection check (strictly off by default)
+        if (options.syncV2 === true && this.config.v2.enabled === true) {
+          const metrics = this.predictionStore.computeEvaluationMetrics();
+          const turnId = session.turnId ?? fingerprintBefore ?? predictionId;
+          v2Decision = this.v2Gate.evaluateInjection({
+            config: this.config,
+            agent: session.agent,
+            sessionId: session.sessionId,
+            projectKey: session.projectKey,
+            projectRoot: session.projectRoot,
+            turnId,
+            predictionId,
+            prediction: parsed,
+            evaluationMetrics: metrics,
+            v1ReliabilityOverride: options.v1ReliabilityOverride,
+            extraDisarmedScopes: options.extraDisarmedScopes,
+            disarmPath: this.paths.disarmPath,
+            sessionMutated: false,
+            stopHookActive: options.stopHookActive,
+            hasBackgroundWork: options.hasBackgroundWork,
+            isSubagent: options.isSubagent,
+            hasPendingQuestion: options.hasPendingQuestion,
+            contextWindow: options.contextWindow,
+            objectiveProjectState,
+          });
+        }
+
+        if (v2Decision?.allowed) {
+          this.historyStore.recordGeneratedDigest(v2Decision.payload.text, "v2_injected", {
+            predictionId,
+            agent: session.agent,
+            sessionId: session.sessionId,
+          });
+          deliveryStatus = "v2_injected";
+          outcomeStatus = "v2_injected";
+          stopHookDecision = {
+            mode: "v2_inject",
+            prompt: v2Decision.payload.text,
+          };
+        } else {
+          // 8b. V1 delivery: write ONLY raw suggestion text to clipboard + enqueue locally
+          if (!options.skipClipboard) {
+            clipboardResult = await this.clipboard.writeSuggestion({
+              text: parsed.suggestion,
+              predictionId,
+              predictionTimestampMs: startedMs,
+              predictionSequence,
+              stateBefore: clipboardStateBefore,
+              sessionMutated: false,
+            });
+          }
+
+          const wroteClipboard = clipboardResult?.status === "written";
+          deliveryStatus = wroteClipboard ? "clipboard" : "queue_only";
+          outcomeStatus = wroteClipboard ? "delivered_clipboard" : "queued_only";
+
+          queueItem = {
+            id: randomUUID(),
+            predictionId,
+            agent: session.agent,
+            sessionId: session.sessionId,
+            projectKey: session.projectKey,
+            projectRoot: session.projectRoot,
+            text: parsed.suggestion,
+            alternates: parsed.alternates,
+            kind: parsed.kind ?? "continue",
+            confidence: parsed.confidence,
+            reasoning: parsed.reasoning,
+            cacheStatus: parsed.cacheMetrics.status,
+            clipboardStatus: clipboardResult?.clipboardStatus ?? "skipped_disabled",
+            consumed: false,
+            createdAt,
+          };
+          this.predictionStore.enqueueSuggestion(queueItem);
+
+          try {
+            writeFileAtomic(
+              this.paths.latestSuggestionPath,
+              `${JSON.stringify(queueItem, null, 2)}\n`,
+              0o600,
+            );
+          } catch {
+            // Non-fatal: SQLite queue remains authoritative.
+          }
+        }
+      } else if (parsed.decision === "HUMAN_REQUIRED") {
+        deliveryStatus = "human_required";
+        outcomeStatus = "human_required";
+      } else {
+        deliveryStatus = "abstained";
+        outcomeStatus = "abstained";
+      }
+
+      // 9. Persist PredictionRecord + honest CacheMetrics
+      const normalizedSug = parsed.suggestion ? sanitizeSingleLine(parsed.suggestion, 1000) : null;
+      const record: PredictionRecord = {
+        id: predictionId,
+        agent: session.agent,
+        sessionId: session.sessionId,
+        projectKey: session.projectKey,
+        turnId: session.turnId,
+        baseFingerprint: fingerprintBefore ?? undefined,
+        decision: parsed.decision,
+        suggestion: normalizedSug,
+        suggestionSha256: normalizedSug ? sha256(normalizedSug) : null,
+        alternates: parsed.alternates,
+        kind: parsed.kind,
+        confidence: parsed.confidence,
+        reasoning: parsed.reasoning,
+        category: parsed.category,
+        humanRequiredReason: parsed.humanRequiredReason ?? null,
+        safetyGateTriggered: parsed.safetyGateTriggered ?? null,
+        model: parsed.model ?? session.model,
+        provider: parsed.provider ?? session.provider,
+        cacheMetrics: parsed.cacheMetrics,
+        stale: false,
+        deliveryStatus,
+        createdAt,
+      };
+      this.predictionStore.savePrediction(record);
+
+      return {
+        outcomeStatus,
+        deliveryStatus,
+        session,
+        prediction: parsed,
+        record,
+        queueItem,
+        clipboardResult,
+        v2Decision,
+        stopHookDecision,
+        calibrationOutcome,
+        cacheMetrics: parsed.cacheMetrics,
+        stale: false,
+      };
+    } finally {
+      options.signal?.removeEventListener("abort", onExternalAbort);
+      const current = this.activeSlots.get(slotKey);
+      if (current && current.generation === generation) {
+        this.activeSlots.delete(slotKey);
+      }
+    }
+  }
+
+  private makeSkippedResult(skipReason: string): OrchestratorRunResult {
+    return {
+      outcomeStatus: "skipped",
+      deliveryStatus: null,
+      session: null,
+      prediction: null,
+      record: null,
+      queueItem: null,
+      clipboardResult: null,
+      v2Decision: null,
+      stopHookDecision: { mode: "v1_observe" },
+      calibrationOutcome: null,
+      cacheMetrics: null,
+      stale: false,
+      skipReason,
+    };
+  }
+}
+
+export interface CreatePiRuntimeDepsOptions {
+  /** Optional callback after each settled Pi prediction completes (useful for UI/tests). */
+  onResult?: (result: OrchestratorRunResult, stopEvent: StopEventContext) => void | Promise<void>;
+  /** Optional V1 reliability override for V2 testing on Pi `agent_before_settle`. */
+  v1ReliabilityOverride?: V1ReliabilityOverride | null;
+  /** Whether to record side-branch prediction token usage into Pi via `pi.appendUsage` (default false). */
+  recordUsageInPi?: boolean;
+}
+
+/**
+ * Create the exact `TabPiExtensionDeps` object expected by
+ * `tabPiExtension(pi, runtimeDeps)` (`src/adapters/pi/extension.ts`) so Pi
+ * executes the full V1/V2 `TabOrchestrator` pipeline in-process.
+ */
+export function createPiRuntimeDeps(
+  orchestrator: TabOrchestrator,
+  options: CreatePiRuntimeDepsOptions = {},
+): TabPiExtensionDeps {
+  return {
+    timeoutMs: orchestrator.getConfig().prediction.timeoutMs,
+    recordUsageInPi: options.recordUsageInPi ?? false,
+
+    async onSettled(stopEvent: StopEventContext, handle: PiLivePredictionHandle): Promise<void> {
+      const result = await orchestrator.handleStopEvent(stopEvent, {
+        runtimeHandle: handle,
+        signal: handle.mutationController.signal,
+      });
+
+      if (
+        result.prediction?.decision === "SUGGEST" &&
+        result.prediction.suggestion &&
+        handle.ctx.ui?.setStatus
+      ) {
+        const deliveryTag =
+          result.clipboardResult?.status === "written" ? "copied" : "queued";
+        const preview = result.prediction.suggestion.slice(0, 60);
+        handle.ctx.ui.setStatus("tab-intent", `tab (${deliveryTag}): ${preview}`);
+      }
+
+      if (options.onResult) {
+        await options.onResult(result, stopEvent);
+      }
+    },
+
+    async v2Gate(
+      event: PiAgentBeforeSettleEvent,
+      ctx: PiExtensionContext,
+      handle: PiLivePredictionHandle,
+    ) {
+      if (!orchestrator.getConfig().v2.enabled) {
+        return { approved: false, reason: "v2_disabled" };
+      }
+      if (event.outcome !== "completed" || !ctx.model) {
+        return { approved: false, reason: "not_completed" };
+      }
+
+      const cwd = ctx.cwd || ctx.sessionManager.getCwd();
+      const identity = deriveProjectIdentity(cwd);
+      const stopEvent: StopEventContext = {
+        agent: "pi",
+        sessionId: ctx.sessionManager.getSessionId(),
+        cwd: identity.cwd,
+        turnId: handle.baseLeafId ?? undefined,
+        transcriptPath: ctx.sessionManager.getSessionFile(),
+        model: ctx.model.id,
+        provider: ctx.model.provider,
+        effort: ctx.thinkingLevel,
+        lastAssistantMessage: handle.lastAssistantMessage
+          ? extractPiAssistantText(handle.lastAssistantMessage) || null
+          : null,
+        stopHookActive: false,
+        isSubagent: false,
+        hasBackgroundWork: false,
+        terminationReason: event.outcome,
+        sessionFingerprint: handle.baseLeafId ?? undefined,
+        receivedAt: new Date().toISOString(),
+      };
+
+      const result = await orchestrator.handleStopEvent(stopEvent, {
+        syncV2: true,
+        runtimeHandle: handle,
+        signal: handle.mutationController.signal,
+        v1ReliabilityOverride: options.v1ReliabilityOverride,
+      });
+
+      if (result.v2Decision?.allowed) {
+        return {
+          approved: true,
+          prompt: result.v2Decision.payload.text,
+        };
+      }
+      return {
+        approved: false,
+        reason: result.v2Decision?.reason ?? result.skipReason ?? "v2_denied",
+      };
+    },
+  };
+}
+
+export interface DefaultPiRuntimeBootstrap {
+  deps: TabPiExtensionDeps;
+  orchestrator: TabOrchestrator;
+  close(): void;
+}
+
+/**
+ * Lazily bootstrap a default local `TabOrchestrator` + `TabPiExtensionDeps`
+ * when a real Pi host loads `tab-intent/pi-extension` with zero arguments.
+ */
+export async function bootstrapDefaultPiRuntime(
+  options: CreatePiRuntimeDepsOptions & { env?: NodeJS.ProcessEnv } = {},
+): Promise<DefaultPiRuntimeBootstrap> {
+  const env = options.env ?? process.env;
+  const [{ ensureTabHome, loadConfig }, { openTabDatabase }, { createDefaultAdapterRegistry }] =
+    await Promise.all([
+      import("../core/index.ts"),
+      import("../storage/index.ts"),
+      import("../adapters/registry.ts"),
+    ]);
+
+  const paths = resolveTabPaths(undefined, env);
+  ensureTabHome(paths);
+  const config = loadConfig(paths);
+  const db = openTabDatabase(paths.dbPath);
+  const registry = createDefaultAdapterRegistry({ env });
+  const orchestrator = new TabOrchestrator({
+    registry,
+    db,
+    config,
+    paths,
+    env,
+  });
+  orchestrator.soulStore.ensureInitialized();
+
+  const deps = createPiRuntimeDeps(orchestrator, options);
+  return {
+    deps,
+    orchestrator,
+    close: () => {
+      try {
+        db.close();
+      } catch {
+        // Best-effort cleanup on Pi session_shutdown
+      }
+    },
+  };
+}
