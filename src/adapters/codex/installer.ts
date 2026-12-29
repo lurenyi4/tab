@@ -16,7 +16,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { writeFileAtomic } from "../../core/index.ts";
+import { quotePosixShellArg, writeFileAtomic } from "../../core/index.ts";
 import type { HookFileChange, HookInstallOptions, HookInstallPlan } from "../types.ts";
 import { resolveCodexHome } from "./protocol.ts";
 
@@ -52,13 +52,6 @@ interface CodexHooksFile {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function quoteCommandBinary(binPath: string): string {
-  if (/^[A-Za-z0-9_./:-]+$/.test(binPath)) {
-    return binPath;
-  }
-  return `"${binPath.replace(/(["\\$`])/g, "\\$1")}"`;
 }
 
 export function resolveCodexHooksFilePath(
@@ -97,8 +90,8 @@ export function isTabOwnedCodexHandler(handler: unknown): boolean {
 export function buildCodexHookCommand(tabBinPath: string): string {
   const trimmed = tabBinPath.trim();
   const base = /\.(?:m?js|cjs|ts)$/i.test(trimmed)
-    ? `node --disable-warning=ExperimentalWarning ${quoteCommandBinary(trimmed)}`
-    : quoteCommandBinary(trimmed);
+    ? `node --disable-warning=ExperimentalWarning ${quotePosixShellArg(trimmed)}`
+    : quotePosixShellArg(trimmed);
   return `${base} ${CODEX_STOP_SUBCOMMAND}`;
 }
 

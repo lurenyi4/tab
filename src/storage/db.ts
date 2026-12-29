@@ -300,12 +300,56 @@ const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 2,
+    name: "session_leases_soul_clipboard_telemetry_unique",
+    sql: `
+      CREATE TABLE IF NOT EXISTS session_leases (
+        agent TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        owner_pid INTEGER NOT NULL,
+        lease_token TEXT NOT NULL,
+        acquired_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        PRIMARY KEY (agent, session_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS soul_state (
+        state_key TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL,
+        rules_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS clipboard_ownership (
+        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        backend TEXT NOT NULL,
+        token TEXT,
+        owner_pid INTEGER,
+        prediction_id TEXT,
+        written_at_ms INTEGER NOT NULL,
+        prediction_timestamp_ms INTEGER NOT NULL,
+        prediction_sequence INTEGER
+      );
+
+      DELETE FROM cache_telemetry
+      WHERE id NOT IN (
+        SELECT MAX(id) FROM cache_telemetry GROUP BY prediction_id
+      );
+
+      DROP INDEX IF EXISTS idx_cache_telemetry_prediction;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cache_telemetry_prediction_unique
+        ON cache_telemetry(prediction_id);
+    `,
+  },
 ];
 
 export class TabDatabase {
   readonly path: string;
   readonly db: DatabaseSync;
   private closed = false;
+  private txDepth = 0;
 
   constructor(dbPath: string = resolveTabPaths().dbPath) {
     this.path = dbPath;
@@ -388,12 +432,36 @@ export class TabDatabase {
   }
 
   transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      const savepoint = `tab_sp_${this.txDepth}`;
+      this.db.exec(`SAVEPOINT ${savepoint}`);
+      this.txDepth += 1;
+      try {
+        const value = fn();
+        this.txDepth -= 1;
+        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        return value;
+      } catch (err) {
+        this.txDepth -= 1;
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        } catch {
+          // Ignore rollback failure when transaction is already aborted
+        }
+        throw err;
+      }
+    }
+
     this.db.exec("BEGIN IMMEDIATE");
+    this.txDepth = 1;
     try {
       const value = fn();
+      this.txDepth = 0;
       this.db.exec("COMMIT");
       return value;
     } catch (err) {
+      this.txDepth = 0;
       try {
         this.db.exec("ROLLBACK");
       } catch {

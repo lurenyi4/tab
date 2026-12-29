@@ -32,6 +32,7 @@ export interface CodexDiscoverOptions {
   env?: NodeJS.ProcessEnv;
   projectRoot?: string;
   limit?: number;
+  zstdDecompress?: ZstdDecompressFn;
 }
 
 const DEFAULT_ZSTD_MAX_BUFFER = 64 * 1024 * 1024;
@@ -454,10 +455,14 @@ export async function parseCodexTranscript(
   };
 }
 
-function peekRolloutSessionCwd(filePath: string): string | null {
-  if (filePath.endsWith(".zst")) return null;
+function peekRolloutSessionCwd(
+  filePath: string,
+  zstdDecompress: ZstdDecompressFn = defaultZstdDecompress,
+): string | null {
   try {
-    const content = readFileSync(filePath, "utf8");
+    const content = filePath.endsWith(".zst")
+      ? zstdDecompress(filePath)
+      : readFileSync(filePath, "utf8");
     const firstNewline = content.indexOf("\n");
     const firstLine = (firstNewline === -1 ? content : content.slice(0, firstNewline)).trim();
     if (!firstLine) return null;
@@ -465,7 +470,8 @@ function peekRolloutSessionCwd(filePath: string): string | null {
     if (!isRecord(parsed) || parsed.type !== "session_meta" || !isRecord(parsed.payload)) {
       return null;
     }
-    return typeof parsed.payload.cwd === "string" ? parsed.payload.cwd : null;
+    const cwd = typeof parsed.payload.cwd === "string" ? parsed.payload.cwd.trim() : "";
+    return cwd.length > 0 ? cwd : null;
   } catch {
     return null;
   }
@@ -520,11 +526,10 @@ export async function discoverCodexTranscripts(
 
   for (const item of found) {
     if (targetProjectKey) {
-      const fileCwd = peekRolloutSessionCwd(item.path);
-      if (fileCwd) {
-        const key = deriveProjectIdentity(fileCwd).projectKey;
-        if (key !== targetProjectKey) continue;
-      }
+      const fileCwd = peekRolloutSessionCwd(item.path, options.zstdDecompress);
+      if (!fileCwd) continue;
+      const key = deriveProjectIdentity(fileCwd).projectKey;
+      if (key !== targetProjectKey) continue;
     }
     results.push(item.path);
     if (results.length >= limit) break;

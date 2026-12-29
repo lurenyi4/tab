@@ -20,7 +20,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { writeFileAtomic } from "../../core/index.ts";
+import { quotePosixShellArg, writeFileAtomic } from "../../core/index.ts";
 import {
   isPredictionBranchProcess,
   type HookInstallOptions,
@@ -42,17 +42,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function quoteShellArg(value: string): string {
-  if (/^[A-Za-z0-9_./:@+-]+$/.test(value)) return value;
-  return JSON.stringify(value);
-}
-
 /** Build the command string for an Antigravity `hooks.json` command handler. */
 export function buildAntigravityHookCommand(tabBinPath: string, args: readonly string[]): string {
   const trimmed = tabBinPath.trim();
   const base = /\.(?:m?js|cjs|ts)$/i.test(trimmed)
-    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed)}`
-    : quoteShellArg(trimmed);
+    ? `node --disable-warning=ExperimentalWarning ${quotePosixShellArg(trimmed)}`
+    : quotePosixShellArg(trimmed);
   return `${base} ${args.join(" ")}`;
 }
 

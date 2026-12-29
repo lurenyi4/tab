@@ -13,6 +13,7 @@ import {
   checkGatedActions,
   classifyUserInputForLearning,
   collectObjectiveProjectState,
+  ConfigLoadError,
   createDefaultConfig,
   deriveProjectIdentity,
   estimateTokens,
@@ -21,6 +22,7 @@ import {
   isHumanAuthoredProvenance,
   loadConfig,
   normalizeConfig,
+  quotePosixShellArg,
   redactSecrets,
   resolveTabPaths,
   sanitizeSingleLine,
@@ -267,4 +269,45 @@ test("token estimation and explicit truncation markers behave deterministically"
   assert.equal(TAB_PREDICT_BRANCH_ENV, "TAB_PREDICT_BRANCH");
   assert.equal(isPredictionBranchProcess({ TAB_PREDICT_BRANCH: "1" }), true);
   assert.equal(isPredictionBranchProcess({ TAB_PREDICT_BRANCH: "0" }), false);
+});
+
+test("loadConfig returns defaults only on ENOENT and throws ConfigLoadError on corrupt/unreadable files", () => {
+  const dir = makeTempDir("tab-cfg-err-");
+  try {
+    const missingPaths = resolveTabPaths(undefined, { TAB_HOME: join(dir, "missing-home") });
+    const defaults = loadConfig(missingPaths);
+    assert.equal(defaults.version, 1);
+    assert.equal(defaults.v2.enabled, false);
+
+    // Corrupt JSON throws typed ConfigLoadError without overwriting file
+    const corruptHome = join(dir, "corrupt-home");
+    mkdirSync(corruptHome, { recursive: true });
+    const corruptPaths = resolveTabPaths(undefined, { TAB_HOME: corruptHome });
+    const rawCorrupt = "{invalid json!!!";
+    writeFileSync(corruptPaths.configPath, rawCorrupt, "utf8");
+    assert.throws(
+      () => loadConfig(corruptPaths),
+      (err: unknown) => err instanceof ConfigLoadError && err.configPath === corruptPaths.configPath,
+    );
+    assert.equal(statSync(corruptPaths.configPath).size, Buffer.byteLength(rawCorrupt, "utf8"));
+
+    // Unreadable path (directory instead of file -> EISDIR) throws ConfigLoadError
+    const dirHome = join(dir, "dir-home");
+    const dirPaths = resolveTabPaths(undefined, { TAB_HOME: dirHome });
+    mkdirSync(dirPaths.configPath, { recursive: true });
+    assert.throws(
+      () => loadConfig(dirPaths),
+      (err: unknown) => err instanceof ConfigLoadError && err.configPath === dirPaths.configPath,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("quotePosixShellArg safely quotes shell metacharacters, spaces, quotes, and command substitutions", () => {
+  assert.equal(quotePosixShellArg("/usr/local/bin/tab"), "/usr/local/bin/tab");
+  assert.equal(quotePosixShellArg("/tmp/my app/tab"), '"/tmp/my app/tab"');
+  assert.equal(quotePosixShellArg("/tmp/$HOME/`id`/tab"), '"/tmp/\\$HOME/\\`id\\`/tab"');
+  assert.equal(quotePosixShellArg('/tmp/"quoted"/tab'), '"/tmp/\\"quoted\\"/tab"');
+  assert.equal(quotePosixShellArg(""), '""');
 });

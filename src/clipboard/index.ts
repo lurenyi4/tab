@@ -21,6 +21,7 @@ import {
   type ClipboardConfig,
   type ClipboardWriteStatus,
 } from "../core/index.ts";
+import type { TabDatabase } from "../storage/db.ts";
 import {
   createDefaultClipboardDeps,
   detectClipboardBackend,
@@ -94,7 +95,9 @@ export interface ClipboardDeliveryResult {
 export interface ClipboardManagerOptions {
   config?: Partial<ClipboardConfig>;
   deps?: ClipboardRuntimeDeps;
-  /** Optional path to persist `clipboard-owner.json` (`0600`, atomic write). */
+  /** Optional SQLite database for transactional cross-process ownership state. */
+  db?: TabDatabase;
+  /** Optional file fallback path to persist `clipboard-owner.json` (`0600`, atomic write) when `db` is omitted. */
   ownerStatePath?: string;
 }
 
@@ -137,9 +140,69 @@ function saveOwnerState(filePath: string, state: ClipboardOwnershipState): void 
   }
 }
 
+function loadOwnerStateFromDb(db: TabDatabase): ClipboardOwnershipState | null {
+  try {
+    const row = db.get<{
+      backend: string;
+      token: string | null;
+      owner_pid: number | null;
+      prediction_id: string | null;
+      written_at_ms: number;
+      prediction_timestamp_ms: number;
+      prediction_sequence: number | null;
+    }>("SELECT * FROM clipboard_ownership WHERE singleton_id = 1");
+    if (!row) return null;
+    const state: ClipboardOwnershipState = {
+      backend: row.backend as ClipboardBackend,
+      token: row.token,
+      writtenAtMs: row.written_at_ms,
+      predictionTimestampMs: row.prediction_timestamp_ms,
+      predictionSequence: row.prediction_sequence,
+    };
+    if (typeof row.owner_pid === "number") state.ownerPid = row.owner_pid;
+    if (typeof row.prediction_id === "string") state.predictionId = row.prediction_id;
+    return state;
+  } catch {
+    return null;
+  }
+}
+
+function saveOwnerStateToDb(db: TabDatabase, state: ClipboardOwnershipState): void {
+  try {
+    db.transaction(() => {
+      db.run(
+        `INSERT INTO clipboard_ownership (
+          singleton_id, backend, token, owner_pid, prediction_id,
+          written_at_ms, prediction_timestamp_ms, prediction_sequence
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(singleton_id) DO UPDATE SET
+          backend = excluded.backend,
+          token = excluded.token,
+          owner_pid = excluded.owner_pid,
+          prediction_id = excluded.prediction_id,
+          written_at_ms = excluded.written_at_ms,
+          prediction_timestamp_ms = excluded.prediction_timestamp_ms,
+          prediction_sequence = excluded.prediction_sequence`,
+        [
+          state.backend,
+          state.token,
+          state.ownerPid ?? null,
+          state.predictionId ?? null,
+          state.writtenAtMs,
+          state.predictionTimestampMs,
+          state.predictionSequence,
+        ],
+      );
+    });
+  } catch {
+    // Non-fatal: never disrupt host agent if SQLite write fails.
+  }
+}
+
 export class ClipboardManager {
   private readonly config: ClipboardConfig;
   private readonly deps: ClipboardRuntimeDeps;
+  private readonly db?: TabDatabase;
   private readonly ownerStatePath?: string;
   private lastOwnership: ClipboardOwnershipState | null;
 
@@ -149,22 +212,56 @@ export class ClipboardManager {
       ...options.config,
     };
     this.deps = options.deps ?? createDefaultClipboardDeps();
+    this.db = options.db;
     this.ownerStatePath = options.ownerStatePath;
-    this.lastOwnership = options.ownerStatePath ? loadOwnerState(options.ownerStatePath) : null;
+    this.lastOwnership = this.reloadOwnership();
   }
 
   private now(): number {
     return this.deps.now ? this.deps.now() : Date.now();
   }
 
-  /** Inspect last recorded write-only ownership metadata (never contains clipboard text). */
-  getLastOwnership(): ClipboardOwnershipState | null {
-    return this.lastOwnership ? { ...this.lastOwnership } : null;
+  private reloadOwnership(): ClipboardOwnershipState | null {
+    if (this.db) {
+      const loaded = loadOwnerStateFromDb(this.db);
+      this.lastOwnership = loaded;
+      return loaded;
+    }
+    if (this.ownerStatePath) {
+      const loaded = loadOwnerState(this.ownerStatePath);
+      this.lastOwnership = loaded;
+      return loaded;
+    }
+    return this.lastOwnership;
   }
 
-  /** Clear in-memory ownership tracking (useful in tests or after explicit reset). */
+  private persistOwnership(state: ClipboardOwnershipState): void {
+    this.lastOwnership = state;
+    if (this.db) {
+      saveOwnerStateToDb(this.db, state);
+      return;
+    }
+    if (this.ownerStatePath) {
+      saveOwnerState(this.ownerStatePath, state);
+    }
+  }
+
+  /** Inspect last recorded write-only ownership metadata (never contains clipboard text). */
+  getLastOwnership(): ClipboardOwnershipState | null {
+    const current = this.reloadOwnership();
+    return current ? { ...current } : null;
+  }
+
+  /** Clear ownership tracking (useful in tests or after explicit reset). */
   reset(): void {
     this.lastOwnership = null;
+    if (this.db) {
+      try {
+        this.db.run("DELETE FROM clipboard_ownership WHERE singleton_id = 1");
+      } catch {
+        // Ignore
+      }
+    }
   }
 
   /**
@@ -263,6 +360,9 @@ export class ClipboardManager {
         };
       }
 
+      // Reload latest cross-process ownership metadata before staleness & guard checks
+      this.reloadOwnership();
+
       // 3. Late / stale prediction guard (older predictions never overwrite newer writes)
       if (!manual && this.isStaleComparedToLastWrite(request)) {
         return {
@@ -331,20 +431,22 @@ export class ClipboardManager {
 
           if (
             !detected.supportsChangeToken &&
-            this.lastOwnership.backend === detected.backend &&
-            this.lastOwnership.ownerPid !== undefined &&
-            this.deps.isOwnerProcessAlive
+            this.lastOwnership.backend === detected.backend
           ) {
-            const stillOwned = this.deps.isOwnerProcessAlive(
-              this.lastOwnership.ownerPid,
-              detected.backend,
-            );
+            const ownerPid = this.lastOwnership.ownerPid;
+            const stillOwned =
+              ownerPid !== undefined &&
+              this.deps.isOwnerProcessAlive !== undefined &&
+              this.deps.isOwnerProcessAlive(ownerPid, detected.backend);
             if (!stillOwned) {
               return {
                 status: "skipped_user_owns_clipboard",
                 clipboardStatus: "skipped_user_owns_clipboard",
                 backend: detected.backend,
-                reason: "Previous Linux clipboard owner process exited (another app claimed clipboard)",
+                reason:
+                  ownerPid === undefined
+                    ? "Previous Linux clipboard owner PID is absent; failing closed in guard mode"
+                    : "Previous Linux clipboard owner process exited (another app claimed clipboard)",
                 queuedOnly: true,
               };
             }
@@ -387,10 +489,7 @@ export class ClipboardManager {
         nextOwnership.predictionId = request.predictionId;
       }
 
-      this.lastOwnership = nextOwnership;
-      if (this.ownerStatePath) {
-        saveOwnerState(this.ownerStatePath, nextOwnership);
-      }
+      this.persistOwnership(nextOwnership);
 
       const result: ClipboardDeliveryResult = {
         status: "written",

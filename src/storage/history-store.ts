@@ -222,7 +222,10 @@ export class HistoryStore {
    * Incrementally ingest a single user or final assistant message with strict
    * secret redaction, deduplication, provenance enforcement, and paste firewall.
    */
-  ingestMessage(input: IngestMessageInput): IngestMessageResult {
+  ingestMessage(
+    input: IngestMessageInput,
+    options: { generatedDigests?: ReadonlySet<string> } = {},
+  ): IngestMessageResult {
     if (input.isToolOrSystem) {
       return { inserted: false, skippedReason: "tool_or_system_excluded" };
     }
@@ -268,7 +271,7 @@ export class HistoryStore {
         };
       }
 
-      const generatedSet = this.getGeneratedDigestSet();
+      const generatedSet = options.generatedDigests ?? this.getGeneratedDigestSet();
       const classification = classifyUserInputForLearning(redacted, {
         title: input.title,
         generatedDigests: generatedSet,
@@ -328,37 +331,48 @@ export class HistoryStore {
   }
 
   /**
-   * Bulk-ingest deterministic visible turns from a parsed native transcript.
+   * Bulk-ingest deterministic visible turns from a parsed native transcript
+   * inside a single SQLite transaction with a single `generated_digests` snapshot.
    */
   ingestVisibleTurns(
     session: SessionRef,
     turns: readonly VisibleTurn[],
     options: { title?: string } = {},
   ): { inserted: number; skipped: number } {
-    let inserted = 0;
-    let skipped = 0;
-
-    for (const turn of turns) {
-      const msgIndex = turn.messageIndex ?? turn.turnIndex;
-      const sourceId = turn.recordId ?? `${turn.role}:${msgIndex}:${sha256(turn.text).slice(0, 12)}`;
-      const res = this.ingestMessage({
-        agent: session.agent,
-        sessionId: session.sessionId,
-        projectKey: session.projectKey,
-        projectRoot: session.projectRoot,
-        sourceMessageId: sourceId,
-        messageIndex: msgIndex,
-        role: turn.role,
-        text: turn.text,
-        provenance: turn.provenance,
-        timestamp: turn.timestamp,
-        title: options.title,
-      });
-      if (res.inserted) inserted++;
-      else skipped++;
+    if (turns.length === 0) {
+      return { inserted: 0, skipped: 0 };
     }
 
-    return { inserted, skipped };
+    return this.db.transaction(() => {
+      const generatedDigests = this.getGeneratedDigestSet();
+      let inserted = 0;
+      let skipped = 0;
+
+      for (const turn of turns) {
+        const msgIndex = turn.messageIndex ?? turn.turnIndex;
+        const sourceId = turn.recordId ?? `${turn.role}:${msgIndex}:${sha256(turn.text).slice(0, 12)}`;
+        const res = this.ingestMessage(
+          {
+            agent: session.agent,
+            sessionId: session.sessionId,
+            projectKey: session.projectKey,
+            projectRoot: session.projectRoot,
+            sourceMessageId: sourceId,
+            messageIndex: msgIndex,
+            role: turn.role,
+            text: turn.text,
+            provenance: turn.provenance,
+            timestamp: turn.timestamp,
+            title: options.title,
+          },
+          { generatedDigests },
+        );
+        if (res.inserted) inserted++;
+        else skipped++;
+      }
+
+      return { inserted, skipped };
+    });
   }
 
   /**

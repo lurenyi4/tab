@@ -384,15 +384,19 @@ export async function discoverAntigravityTranscripts(
   let allowedConvIds: Set<string> | undefined;
   if (options.projectRoot) {
     const historyPath = join(dataDir, "history.jsonl");
-    if (existsSync(historyPath)) {
-      const historyEntries = await parseAntigravityHistoryJsonl(historyPath, {
-        projectRoot: options.projectRoot,
-      });
-      allowedConvIds = new Set(
-        historyEntries
-          .map((e) => e.conversationId)
-          .filter((id): id is string => typeof id === "string" && id.length > 0),
-      );
+    if (!existsSync(historyPath)) {
+      return [];
+    }
+    const historyEntries = await parseAntigravityHistoryJsonl(historyPath, {
+      projectRoot: options.projectRoot,
+    });
+    allowedConvIds = new Set(
+      historyEntries
+        .map((e) => e.conversationId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    );
+    if (allowedConvIds.size === 0) {
+      return [];
     }
   }
 
@@ -406,7 +410,7 @@ export async function discoverAntigravityTranscripts(
   const candidates: Array<{ filePath: string; mtimeMs: number }> = [];
   for (const entry of dirs) {
     if (!entry.isDirectory()) continue;
-    if (allowedConvIds && allowedConvIds.size > 0 && !allowedConvIds.has(entry.name)) {
+    if (allowedConvIds && !allowedConvIds.has(entry.name)) {
       continue;
     }
     const logsDir = join(brainDir, entry.name, ".system_generated", "logs");

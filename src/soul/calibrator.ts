@@ -418,7 +418,7 @@ export class SoulCalibrator {
       const turnKey = `${ref.agent}:${ref.sessionId}:${sha256(rawTurnText.trim())}`;
       if (seenTurns.has(turnKey)) return;
 
-      const refKey = `${ref.agent}:${ref.sessionId}#${ref.messageIndex}`;
+      const refKey = ref.evidenceKey ?? `${ref.agent}:${ref.sessionId}#${ref.messageIndex}`;
       if (!bucket.has(refKey)) {
         seenTurns.add(turnKey);
         bucket.set(refKey, ref);
@@ -450,7 +450,7 @@ export class SoulCalibrator {
     }
 
     // 2. Scan calibration edit deltas (ONLY `adopted_edited` or `different_input` — NEVER `adopted_verbatim`!)
-    let syntheticCalIndex = 100_000;
+    // Use an immutable key derived from `cal.id` so new calibrations never shift prior evidence keys.
     for (const cal of calibrations) {
       if (
         cal.classification === "adopted_verbatim" ||
@@ -465,7 +465,7 @@ export class SoulCalibrator {
         continue;
       }
 
-      syntheticCalIndex++;
+      const calEvidenceKey = `cal:${cal.id}`;
       for (const tpl of SIGNAL_TEMPLATES) {
         const insightMatch =
           Boolean(tpl.editInsightPrefix && cal.editInsight?.startsWith(tpl.editInsightPrefix));
@@ -475,7 +475,8 @@ export class SoulCalibrator {
             {
               agent: cal.agent,
               sessionId: cal.sessionId,
-              messageIndex: syntheticCalIndex,
+              messageIndex: 0,
+              evidenceKey: calEvidenceKey,
               projectKey: cal.projectKey,
               timestamp: cal.recordedAt,
               excerpt: cal.actualUserText.slice(0, 140),
@@ -510,12 +511,10 @@ export class SoulCalibrator {
       // Skip redundant write if rule already has identical evidence set
       const existing = this.soulStore.getRule(tpl.id);
       if (existing && existing.evidenceCount >= evidence.length) {
-        const existingKeys = new Set(
-          existing.evidence.map((e) => `${e.agent}:${e.sessionId}#${e.messageIndex}`),
-        );
-        const allPresent = evidence.every((e) =>
-          existingKeys.has(`${e.agent}:${e.sessionId}#${e.messageIndex}`),
-        );
+        const keyOf = (e: EvidenceRef): string =>
+          e.evidenceKey ?? `${e.agent}:${e.sessionId}#${e.messageIndex}`;
+        const existingKeys = new Set(existing.evidence.map(keyOf));
+        const allPresent = evidence.every((e) => existingKeys.has(keyOf(e)));
         if (allPresent) continue;
       }
 

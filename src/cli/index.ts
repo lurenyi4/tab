@@ -19,10 +19,9 @@ import {
   loadConfig,
   resolveTabPaths,
   saveConfig,
-  writeFileAtomic,
   type AgentId,
   type DisarmedScope,
-  type TabPaths,
+  type TabConfig,
 } from "../core/index.ts";
 import {
   createDefaultAdapterRegistry,
@@ -139,13 +138,43 @@ function resolveDefaultTabBinPath(io: CliIo): string {
   return fileURLToPath(import.meta.url);
 }
 
-function syncDisarmFile(paths: TabPaths, scopes: readonly DisarmedScope[]): void {
-  ensureTabHome(paths);
-  writeFileAtomic(
-    paths.disarmPath,
-    `${JSON.stringify({ version: 1, disarmedScopes: scopes }, null, 2)}\n`,
-    0o600,
-  );
+async function syncInstalledHostHooksForV2(
+  syncStop: boolean,
+  io: CliIo,
+  env: NodeJS.ProcessEnv,
+  config: TabConfig,
+  projectCwd: string,
+): Promise<string[]> {
+  const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
+  const tabBinPath = resolveDefaultTabBinPath(io);
+  const syncedAgents: string[] = [];
+
+  for (const adapter of registry.list()) {
+    if (!adapter.capabilities.supportsV2ContinuationInject) continue;
+    try {
+      const status = await adapter.detect(projectCwd);
+      if (!status.installed || status.hookFiles.length === 0) continue;
+
+      let updated = false;
+      for (const scope of ["user", "project"] as const) {
+        const plan = await adapter.planInstall({ tabBinPath, scope, projectCwd, syncStop });
+        const shouldUpdate = plan.changes.some(
+          (c) => c.action === "update" && status.hookFiles.includes(c.filePath),
+        );
+        if (shouldUpdate) {
+          await adapter.install({ tabBinPath, scope, projectCwd, syncStop });
+          updated = true;
+        }
+      }
+      if (updated) {
+        syncedAgents.push(adapter.id);
+      }
+    } catch {
+      // Non-fatal: do not fail `tab v2 enable/disable` if a host config file is unreadable.
+    }
+  }
+
+  return syncedAgents;
 }
 
 async function cmdInit(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
@@ -215,7 +244,7 @@ async function cmdDoctor(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
   const cwd = resolve(values.cwd ?? io.cwd ?? process.cwd());
   const paths = resolveTabPaths(undefined, env);
   const config = loadConfig(paths);
-  const registry = io.registry ?? createDefaultAdapterRegistry({ env });
+  const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
 
   const adapters = await registry.doctorAll(cwd);
 
@@ -310,7 +339,9 @@ async function cmdInstallOrUninstall(
     return 1;
   }
 
-  const registry = io.registry ?? createDefaultAdapterRegistry({ env });
+  const paths = resolveTabPaths(undefined, env);
+  const config = loadConfig(paths);
+  const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
   const targets =
     target === "all"
       ? registry.list()
@@ -327,13 +358,14 @@ async function cmdInstallOrUninstall(
   const projectCwd = resolve(values.cwd ?? io.cwd ?? process.cwd());
   const tabBinPath = resolveDefaultTabBinPath(io);
   const dryRun = Boolean(values["dry-run"]);
+  const syncStop = config.v2.enabled;
 
   const plans = [];
   for (const adapter of targets) {
     if (mode === "install") {
       const plan = dryRun
-        ? await adapter.planInstall({ tabBinPath, scope, projectCwd })
-        : await adapter.install({ tabBinPath, scope, projectCwd });
+        ? await adapter.planInstall({ tabBinPath, scope, projectCwd, syncStop })
+        : await adapter.install({ tabBinPath, scope, projectCwd, syncStop });
       plans.push(plan);
     } else {
       const plan = await adapter.uninstall({ scope, projectCwd });
@@ -419,6 +451,12 @@ async function cmdIngest(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
         try {
           const parsed = await adapter.parseTranscript(filePath);
           const sessionIdentity = parsed.cwd ? deriveProjectIdentity(parsed.cwd) : identity;
+          if (!values.file && parsed.cwd && sessionIdentity.projectKey !== identity.projectKey) {
+            warnings.push(
+              `${adapter.id}:${filePath}: skipped transcript belonging to foreign project (${parsed.cwd})`,
+            );
+            continue;
+          }
           const res = historyStore.ingestVisibleTurns(
             {
               agent: adapter.id,
@@ -665,6 +703,7 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
         new ClipboardManager({
           config: config.clipboard,
           deps: createDefaultClipboardDeps(env),
+          db,
           ownerStatePath: paths.clipboardOwnerPath,
         });
       const result = await clipboard.writeManual(item.text, {
@@ -933,7 +972,7 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
             metrics.totalObserved >= config.v2.minV1CalibrationSamples &&
             observedAdoptionRate >= config.v2.minV1AdoptionRate,
         },
-        disarmedScopes: [...config.v2.disarmedScopes, ...persistedScopes],
+        disarmedScopes: persistedScopes,
       };
 
       if (values.json) {
@@ -990,11 +1029,14 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
 
       config.v2.enabled = true;
       saveConfig(config, paths);
+      const projectCwd = resolve(io.cwd ?? process.cwd());
+      const syncedHooks = await syncInstalledHostHooksForV2(true, io, env, config, projectCwd);
 
       const res = {
         enabled: true,
         forced: Boolean(values.force && (!samplesReady || !adoptionReady)),
         reason: values.reason ?? undefined,
+        syncedHooks,
       };
       if (values.json) {
         printJson(io, res);
@@ -1007,8 +1049,10 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
     if (action === "disable") {
       config.v2.enabled = false;
       saveConfig(config, paths);
+      const projectCwd = resolve(io.cwd ?? process.cwd());
+      const syncedHooks = await syncInstalledHostHooksForV2(false, io, env, config, projectCwd);
       if (values.json) {
-        printJson(io, { enabled: false });
+        printJson(io, { enabled: false, syncedHooks });
       } else {
         writeOut(io, "V2 auto-continuation DISABLED (back to V1 clipboard-only mode).\n");
       }
@@ -1024,11 +1068,6 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         createdAt: new Date().toISOString(),
       };
       predictionStore.upsertDisarmedScope(entry);
-      const nextConfigScopes = config.v2.disarmedScopes.filter((s) => s.scope !== scope);
-      nextConfigScopes.push(entry);
-      config.v2.disarmedScopes = nextConfigScopes;
-      saveConfig(config, paths);
-      syncDisarmFile(paths, predictionStore.listDisarmedScopes());
 
       if (values.json) {
         printJson(io, { disarmed: true, entry });
@@ -1041,9 +1080,6 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
     if (action === "arm") {
       const scope = (values.scope ?? "*").trim() || "*";
       predictionStore.removeDisarmedScope(scope);
-      config.v2.disarmedScopes = config.v2.disarmedScopes.filter((s) => s.scope !== scope);
-      saveConfig(config, paths);
-      syncDisarmFile(paths, predictionStore.listDisarmedScopes());
 
       if (values.json) {
         printJson(io, { armed: true, scope });

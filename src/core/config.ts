@@ -291,8 +291,28 @@ export function normalizeConfig(raw: unknown): TabConfig {
 }
 
 /**
- * Load `config.json` from `paths.configPath`, falling back cleanly to safe
- * defaults when missing or unreadable.
+ * Typed error thrown by `loadConfig` when `config.json` exists but cannot be
+ * read or parsed as valid JSON. Prevents silently resetting safety/disarm
+ * configuration to defaults on syntax or permission errors.
+ */
+export class ConfigLoadError extends Error {
+  readonly configPath: string;
+  override readonly cause: unknown;
+
+  constructor(configPath: string, cause: unknown) {
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    super(`Failed to load config from ${configPath}: ${detail}`);
+    this.name = "ConfigLoadError";
+    this.configPath = configPath;
+    this.cause = cause;
+  }
+}
+
+/**
+ * Load `config.json` from `paths.configPath`, returning safe defaults ONLY when
+ * the file does not exist (`ENOENT`). Throws `ConfigLoadError` on JSON parse
+ * errors or non-`ENOENT` filesystem errors so corrupt configs are never
+ * silently reset to defaults.
  */
 export function loadConfig(paths: TabPaths = resolveTabPaths()): TabConfig {
   try {
@@ -304,7 +324,7 @@ export function loadConfig(paths: TabPaths = resolveTabPaths()): TabConfig {
     if (code === "ENOENT") {
       return createDefaultConfig();
     }
-    return createDefaultConfig();
+    throw new ConfigLoadError(paths.configPath, err);
   }
 }
 

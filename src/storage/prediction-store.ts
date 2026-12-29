@@ -4,6 +4,7 @@
  * 7-metric evaluation aggregation, and V2 opt-in governance state.
  */
 
+import { randomUUID } from "node:crypto";
 import {
   redactSecrets,
   type AgentId,
@@ -24,6 +25,22 @@ import {
 } from "../core/index.ts";
 import type { TabDatabase } from "./db.ts";
 import { HistoryStore } from "./history-store.ts";
+
+export interface PersistedSessionCircuitState {
+  consecutiveAutoTurns: number;
+  recentSuggestionHashes: string[];
+  lastProgressFingerprint: string | null;
+}
+
+export interface SessionLease {
+  agent: AgentId;
+  sessionId: string;
+  generation: number;
+  ownerPid: number;
+  leaseToken: string;
+  acquiredAt: string;
+  expiresAt: string;
+}
 
 interface RawPredictionRow extends Record<string, unknown> {
   id: string;
@@ -279,7 +296,24 @@ export class PredictionStore {
           status, prefix_consistent, input_tokens, cached_input_tokens,
           cache_creation_input_tokens, output_tokens, hit_rate,
           latency_ms, extra_cost_usd, reason, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(prediction_id) DO UPDATE SET
+          agent = excluded.agent,
+          session_id = excluded.session_id,
+          project_key = excluded.project_key,
+          model = excluded.model,
+          provider = excluded.provider,
+          status = excluded.status,
+          prefix_consistent = excluded.prefix_consistent,
+          input_tokens = excluded.input_tokens,
+          cached_input_tokens = excluded.cached_input_tokens,
+          cache_creation_input_tokens = excluded.cache_creation_input_tokens,
+          output_tokens = excluded.output_tokens,
+          hit_rate = excluded.hit_rate,
+          latency_ms = excluded.latency_ms,
+          extra_cost_usd = excluded.extra_cost_usd,
+          reason = excluded.reason,
+          created_at = excluded.created_at`,
         [
           record.id,
           record.agent,
@@ -300,25 +334,25 @@ export class PredictionStore {
           record.createdAt,
         ],
       );
-    });
 
-    if (safeSuggestion) {
-      const digestKind = record.deliveryStatus === "v2_injected" ? "v2_injected" : "suggestion";
-      this.history.recordGeneratedDigest(safeSuggestion, digestKind, {
-        predictionId: record.id,
-        agent: record.agent,
-        sessionId: record.sessionId,
-      });
-    }
-    if (safeAlternates) {
-      for (const alt of safeAlternates) {
-        this.history.recordGeneratedDigest(alt.text, "alternate", {
+      if (safeSuggestion) {
+        const digestKind = record.deliveryStatus === "v2_injected" ? "v2_injected" : "suggestion";
+        this.history.recordGeneratedDigest(safeSuggestion, digestKind, {
           predictionId: record.id,
           agent: record.agent,
           sessionId: record.sessionId,
         });
       }
-    }
+      if (safeAlternates) {
+        for (const alt of safeAlternates) {
+          this.history.recordGeneratedDigest(alt.text, "alternate", {
+            predictionId: record.id,
+            agent: record.agent,
+            sessionId: record.sessionId,
+          });
+        }
+      }
+    });
   }
 
   getPrediction(id: string): PredictionRecord | null {
@@ -800,27 +834,108 @@ export class PredictionStore {
     return row !== null;
   }
 
-  getConsecutiveAutoTurns(agent: AgentId, sessionId: string): number {
+  getSessionCircuitState(agent: AgentId, sessionId: string): PersistedSessionCircuitState {
     const key = `counter:${agent}:${sessionId}`;
     const row = this.db.get<{ payload_json: string }>(
       "SELECT payload_json FROM v2_state WHERE state_key = ?",
       [key],
     );
-    if (!row) return 0;
-    const parsed = parseJsonOrUndefined<{ count?: number }>(row.payload_json);
-    return typeof parsed?.count === "number" ? parsed.count : 0;
+    if (!row) {
+      return {
+        consecutiveAutoTurns: 0,
+        recentSuggestionHashes: [],
+        lastProgressFingerprint: null,
+      };
+    }
+    const parsed = parseJsonOrUndefined<{
+      count?: number;
+      consecutiveAutoTurns?: number;
+      recentSuggestionHashes?: unknown;
+      lastProgressFingerprint?: unknown;
+    }>(row.payload_json);
+    const consecutiveAutoTurns =
+      typeof parsed?.consecutiveAutoTurns === "number"
+        ? parsed.consecutiveAutoTurns
+        : typeof parsed?.count === "number"
+          ? parsed.count
+          : 0;
+    const recentSuggestionHashes = Array.isArray(parsed?.recentSuggestionHashes)
+      ? parsed.recentSuggestionHashes.filter((h): h is string => typeof h === "string" && h.length > 0)
+      : [];
+    const lastProgressFingerprint =
+      typeof parsed?.lastProgressFingerprint === "string" ? parsed.lastProgressFingerprint : null;
+    return {
+      consecutiveAutoTurns,
+      recentSuggestionHashes,
+      lastProgressFingerprint,
+    };
   }
 
-  incrementConsecutiveAutoTurns(agent: AgentId, sessionId: string): number {
+  setSessionCircuitState(
+    agent: AgentId,
+    sessionId: string,
+    state: PersistedSessionCircuitState,
+  ): void {
     const key = `counter:${agent}:${sessionId}`;
-    return this.db.transaction(() => {
-      const current = this.getConsecutiveAutoTurns(agent, sessionId);
-      const next = current + 1;
+    this.db.transaction(() => {
+      if (
+        state.consecutiveAutoTurns <= 0 &&
+        state.recentSuggestionHashes.length === 0 &&
+        state.lastProgressFingerprint === null
+      ) {
+        this.db.run("DELETE FROM v2_state WHERE state_key = ?", [key]);
+        return;
+      }
       this.db.run(
         `INSERT OR REPLACE INTO v2_state (state_key, kind, payload_json, updated_at)
          VALUES (?, 'session_counter', ?, ?)`,
-        [key, JSON.stringify({ agent, sessionId, count: next }), new Date().toISOString()],
+        [
+          key,
+          JSON.stringify({
+            agent,
+            sessionId,
+            count: state.consecutiveAutoTurns,
+            consecutiveAutoTurns: state.consecutiveAutoTurns,
+            recentSuggestionHashes: state.recentSuggestionHashes.slice(-32),
+            lastProgressFingerprint: state.lastProgressFingerprint,
+          }),
+          new Date().toISOString(),
+        ],
       );
+    });
+  }
+
+  getConsecutiveAutoTurns(agent: AgentId, sessionId: string): number {
+    return this.getSessionCircuitState(agent, sessionId).consecutiveAutoTurns;
+  }
+
+  setConsecutiveAutoTurns(agent: AgentId, sessionId: string, count: number): void {
+    this.db.transaction(() => {
+      const current = this.getSessionCircuitState(agent, sessionId);
+      const nextCount = Math.max(0, Math.floor(count));
+      if (nextCount === 0) {
+        this.setSessionCircuitState(agent, sessionId, {
+          consecutiveAutoTurns: 0,
+          recentSuggestionHashes: [],
+          lastProgressFingerprint: null,
+        });
+        return;
+      }
+      this.setSessionCircuitState(agent, sessionId, {
+        ...current,
+        consecutiveAutoTurns: nextCount,
+      });
+    });
+  }
+
+  incrementConsecutiveAutoTurns(agent: AgentId, sessionId: string): number {
+    return this.db.transaction(() => {
+      const current = this.getSessionCircuitState(agent, sessionId);
+      const next = current.consecutiveAutoTurns + 1;
+      this.setSessionCircuitState(agent, sessionId, {
+        ...current,
+        consecutiveAutoTurns: next,
+      });
       return next;
     });
   }
@@ -828,6 +943,118 @@ export class PredictionStore {
   resetConsecutiveAutoTurns(agent: AgentId, sessionId: string): void {
     const key = `counter:${agent}:${sessionId}`;
     this.db.run("DELETE FROM v2_state WHERE state_key = ?", [key]);
+  }
+
+  // -------------------------------------------------------------------------
+  // Cross-Process Session Leases (single-flight latest-wins across OS workers)
+  // -------------------------------------------------------------------------
+
+  acquireSessionLease(
+    agent: AgentId,
+    sessionId: string,
+    ttlMs = 45_000,
+    now: Date = new Date(),
+  ): SessionLease {
+    const safeTtl = Math.max(1_000, Math.floor(ttlMs));
+    const acquiredAt = now.toISOString();
+    const expiresAt = new Date(now.getTime() + safeTtl).toISOString();
+    const leaseToken = randomUUID();
+    const ownerPid = process.pid;
+
+    return this.db.transaction(() => {
+      const existing = this.db.get<{ generation: number }>(
+        "SELECT generation FROM session_leases WHERE agent = ? AND session_id = ?",
+        [agent, sessionId],
+      );
+      const generation = (existing?.generation ?? 0) + 1;
+      this.db.run(
+        `INSERT INTO session_leases (agent, session_id, generation, owner_pid, lease_token, acquired_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(agent, session_id) DO UPDATE SET
+           generation = excluded.generation,
+           owner_pid = excluded.owner_pid,
+           lease_token = excluded.lease_token,
+           acquired_at = excluded.acquired_at,
+           expires_at = excluded.expires_at`,
+        [agent, sessionId, generation, ownerPid, leaseToken, acquiredAt, expiresAt],
+      );
+      return {
+        agent,
+        sessionId,
+        generation,
+        ownerPid,
+        leaseToken,
+        acquiredAt,
+        expiresAt,
+      };
+    });
+  }
+
+  getSessionLease(agent: AgentId, sessionId: string): SessionLease | null {
+    const row = this.db.get<{
+      agent: string;
+      session_id: string;
+      generation: number;
+      owner_pid: number;
+      lease_token: string;
+      acquired_at: string;
+      expires_at: string;
+    }>(
+      "SELECT * FROM session_leases WHERE agent = ? AND session_id = ?",
+      [agent, sessionId],
+    );
+    if (!row) return null;
+    return {
+      agent: row.agent as AgentId,
+      sessionId: row.session_id,
+      generation: row.generation,
+      ownerPid: row.owner_pid,
+      leaseToken: row.lease_token,
+      acquiredAt: row.acquired_at,
+      expiresAt: row.expires_at,
+    };
+  }
+
+  isSessionLeaseActive(
+    agent: AgentId,
+    sessionId: string,
+    leaseToken: string,
+    now: Date = new Date(),
+  ): boolean {
+    const lease = this.getSessionLease(agent, sessionId);
+    if (!lease) return false;
+    if (lease.leaseToken !== leaseToken) return false;
+    return lease.expiresAt > now.toISOString();
+  }
+
+  releaseSessionLease(agent: AgentId, sessionId: string, leaseToken: string): boolean {
+    const res = this.db.run(
+      "DELETE FROM session_leases WHERE agent = ? AND session_id = ? AND lease_token = ?",
+      [agent, sessionId, leaseToken],
+    );
+    return res.changes > 0;
+  }
+
+  supersedeSessionLease(agent: AgentId, sessionId: string, now: Date = new Date()): void {
+    const nowIso = now.toISOString();
+    this.db.transaction(() => {
+      const existing = this.db.get<{ generation: number }>(
+        "SELECT generation FROM session_leases WHERE agent = ? AND session_id = ?",
+        [agent, sessionId],
+      );
+      const generation = (existing?.generation ?? 0) + 1;
+      this.db.run(
+        `INSERT INTO session_leases (agent, session_id, generation, owner_pid, lease_token, acquired_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(agent, session_id) DO UPDATE SET
+           generation = excluded.generation,
+           owner_pid = excluded.owner_pid,
+           lease_token = excluded.lease_token,
+           acquired_at = excluded.acquired_at,
+           expires_at = excluded.expires_at`,
+        [agent, sessionId, generation, process.pid, `superseded:${randomUUID()}`, nowIso, nowIso],
+      );
+    });
   }
 
   listDisarmedScopes(): DisarmedScope[] {

@@ -532,11 +532,13 @@ export async function writeToClipboardBackend(
     if (backend === "xclip") {
       const res = await deps.runCommand(
         "xclip",
-        ["-selection", "clipboard", "-i"],
+        ["-selection", "clipboard", "-i", "-quiet"],
         {
           input: text,
-          // MUST ignore stdout/stderr so xclip's background owner daemon never hangs Node!
+          // Detached foreground mode keeps the selection owner PID observable while
+          // ignoring stdout/stderr so Node never hangs waiting on pipe EOF.
           stdio: "ignore_outputs",
+          detached: true,
           timeoutMs: 1500,
           env: deps.env,
         },
@@ -549,10 +551,11 @@ export async function writeToClipboardBackend(
     if (backend === "xsel") {
       const res = await deps.runCommand(
         "xsel",
-        ["--clipboard", "--input"],
+        ["--clipboard", "--input", "--nodetach"],
         {
           input: text,
           stdio: "ignore_outputs",
+          detached: true,
           timeoutMs: 1500,
           env: deps.env,
         },

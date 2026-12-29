@@ -6,9 +6,11 @@ import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import {
   CodexAdapter,
+  CODEX_ADAPTER_CAPABILITIES,
   buildCodexHookCommand,
   computeWebSocketAccept,
   detectCodexWriterLock,
+  discoverCodexTranscripts,
   parseCodexTranscript,
   resolveCodexControlSocketPath,
   resolveCodexHome,
@@ -17,6 +19,7 @@ import {
   PiAdapter,
   tabPiExtension,
   buildPiSideStreamOptions,
+  discoverPiTranscripts,
   encodePiSessionDirName,
   parsePiTranscript,
   resolvePiAgentDir,
@@ -1718,6 +1721,109 @@ describe("Codex & Pi Adapter Regression Suite (P0-1, P0-2, P1-2, P1-3, P1-6)", (
     assert.equal(resolveCodexHome(winEnv), "/tmp/isolated-win-home/.codex");
     assert.equal(resolvePiAgentDir(winEnv), "/tmp/isolated-win-home/.pi/agent");
     assert.equal(resolvePiSessionsDir(winEnv), "/tmp/isolated-win-home/.pi/agent/sessions");
+  });
+
+  it("fails closed in Codex and Pi transcript discovery when cwd is missing, foreign, or unreadable .jsonl.zst", async () => {
+    const codexHome = createTempDir("tab-codex-iso-");
+    const sessionsDir = join(codexHome, "sessions", "2026", "12", "29");
+    mkdirSync(sessionsDir, { recursive: true });
+
+    const matchJsonl = join(sessionsDir, "rollout-match.jsonl");
+    const noCwdJsonl = join(sessionsDir, "rollout-nocwd.jsonl");
+    const foreignJsonl = join(sessionsDir, "rollout-foreign.jsonl");
+    const matchZst = join(sessionsDir, "rollout-match.jsonl.zst");
+    const foreignZst = join(sessionsDir, "rollout-foreign.jsonl.zst");
+    const corruptZst = join(sessionsDir, "rollout-corrupt.jsonl.zst");
+
+    writeFileSync(
+      matchJsonl,
+      JSON.stringify({ type: "session_meta", payload: { cwd: "/workspace/target-proj" } }) + "\n",
+      "utf8",
+    );
+    writeFileSync(noCwdJsonl, JSON.stringify({ type: "event_msg", payload: { type: "user_message" } }) + "\n", "utf8");
+    writeFileSync(
+      foreignJsonl,
+      JSON.stringify({ type: "session_meta", payload: { cwd: "/workspace/other-proj" } }) + "\n",
+      "utf8",
+    );
+    writeFileSync(matchZst, "fake-zst-match", "utf8");
+    writeFileSync(foreignZst, "fake-zst-foreign", "utf8");
+    writeFileSync(corruptZst, "fake-zst-corrupt", "utf8");
+
+    const codexFound = await discoverCodexTranscripts({
+      codexHome,
+      projectRoot: "/workspace/target-proj",
+      zstdDecompress: (filePath) => {
+        if (filePath.endsWith("rollout-match.jsonl.zst")) {
+          return JSON.stringify({ type: "session_meta", payload: { cwd: "/workspace/target-proj" } }) + "\n";
+        }
+        if (filePath.endsWith("rollout-foreign.jsonl.zst")) {
+          return JSON.stringify({ type: "session_meta", payload: { cwd: "/workspace/other-proj" } }) + "\n";
+        }
+        throw new Error("corrupt zst");
+      },
+    });
+    assert.deepEqual(codexFound.sort(), [matchJsonl, matchZst].sort());
+
+    // Pi transcript discovery fail-closed
+    const piDir = createTempDir("tab-pi-iso-");
+    const encoded = encodePiSessionDirName("/workspace/target-proj");
+    const piSessDir = join(piDir, encoded);
+    mkdirSync(piSessDir, { recursive: true });
+    const piMatch = join(piSessDir, "sess-match.jsonl");
+    const piNoCwd = join(piSessDir, "sess-nocwd.jsonl");
+    const piForeign = join(piSessDir, "sess-foreign.jsonl");
+    writeFileSync(piMatch, JSON.stringify({ type: "session", id: "1", cwd: "/workspace/target-proj" }) + "\n", "utf8");
+    writeFileSync(piNoCwd, JSON.stringify({ type: "message", message: { role: "user", content: "hi" } }) + "\n", "utf8");
+    writeFileSync(piForeign, JSON.stringify({ type: "session", id: "2", cwd: "/workspace/other-proj" }) + "\n", "utf8");
+
+    const piFound = await discoverPiTranscripts({ sessionsDir: piDir, projectRoot: "/workspace/target-proj" });
+    assert.deepEqual(piFound, [piMatch]);
+  });
+
+  it("declares Codex supportsV2ContinuationInject=false, surfaces doctor warning, and POSIX-quotes Codex hook commands", async () => {
+    assert.equal(CODEX_ADAPTER_CAPABILITIES.supportsV2ContinuationInject, false);
+    const codexHome = createTempDir("tab-codex-v2cap-");
+    const adapter = new CodexAdapter({
+      codexHome,
+      env: {},
+      lookupBinary: () => ({ found: true, path: "/usr/bin/codex", version: "0.180.0" }),
+    });
+    const report = await adapter.doctor();
+    const v2Check = report.checks.find((c) => c.name === "v2_continuation_support");
+    assert.equal(v2Check?.status, "info");
+    assert.match(v2Check?.message ?? "", /TurnComplete/i);
+
+    const cmd = buildCodexHookCommand("/tmp/it's $HOME/`id`/tab bin");
+    assert.ok(cmd.startsWith('"/tmp/it\'s \\$HOME/\\`id\\`/tab bin" '));
+  });
+
+  it("aborts in-flight Pi agent_before_settle mutationController on user input and session_shutdown", async () => {
+    const host = new MockPiHost();
+    let capturedSignal: AbortSignal | null = null;
+    let resolvePrediction: (() => void) | null = null;
+
+    tabPiExtension(host.api, {
+      disableDefaultBootstrap: true,
+      v2Gate: async (_event, _ctx, handle: PiLivePredictionHandle) => {
+        capturedSignal = handle.mutationController.signal;
+        await new Promise<void>((res) => {
+          resolvePrediction = res;
+        });
+        return { approved: false };
+      },
+    });
+
+    const settlePromise = host.emit("agent_before_settle", { outcome: "completed", entries: [] });
+    assert.ok(capturedSignal !== null);
+    assert.equal((capturedSignal as AbortSignal).aborted, false);
+
+    // User types while prediction is still in flight -> aborts mutationController.signal
+    await host.emit("input", { source: "interactive", text: "stop and wait" });
+    assert.equal((capturedSignal as AbortSignal).aborted, true);
+
+    resolvePrediction!();
+    await settlePromise;
   });
 });
 

@@ -19,6 +19,7 @@ import {
   ClipboardManager,
   CodexAdapter,
   PiAdapter,
+  PredictionStore,
   TAB_PREDICT_BRANCH_ENV,
   TAB_PREDICT_BRANCH_VALUE,
   TabOrchestrator,
@@ -27,9 +28,11 @@ import {
   createPiRuntimeDeps,
   deriveProjectIdentity,
   handleHookWorkerCommand,
+  loadConfig,
   openTabDatabase,
   resolveTabPaths,
   runCli,
+  saveConfig,
   tabPiExtension,
   type AgentAdapter,
   type ClipboardRuntimeDeps,
@@ -1074,7 +1077,12 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
       { env, cwd: repoDir },
     );
     assert.equal(v2Disarm.code, 0);
-    assert.equal(existsSync(paths.disarmPath), true);
+    // Disarm scopes live exclusively in SQLite `v2_state`, never `state/disarm.json` or `config.json`.
+    assert.equal(existsSync(paths.disarmPath), false);
+    const configAfterDisarm = JSON.parse(readFileSync(paths.configPath, "utf8")) as {
+      v2?: { disarmedScopes?: unknown[] };
+    };
+    assert.equal((configAfterDisarm.v2?.disarmedScopes ?? []).length, 0);
 
     const v2StatusAfter = await invokeCli(["v2", "status", "--json"], { env, cwd: repoDir });
     assert.equal(v2StatusAfter.code, 0);
@@ -1109,10 +1117,9 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     assert.ok(helpOut.includes("eval"));
 
     const cliDist = resolve("dist/cli/index.js");
-    if (existsSync(cliDist)) {
-      const distVer = execFileSync(process.execPath, [cliDist, "--version"], { encoding: "utf8" });
-      assert.equal(distVer.trim(), "0.1.0");
-    }
+    assert.equal(existsSync(cliDist), true, "dist/cli/index.js must be built before running CLI E2E tests");
+    const distVer = execFileSync(process.execPath, [cliDist, "--version"], { encoding: "utf8" });
+    assert.equal(distVer.trim(), "0.1.0");
   });
 
   it("P0-3 regression: 5 consecutive V2 auto-injections respect maxConsecutiveAutoTurns=3, create zero bogus calibration rows, and reset only on authentic human input", async () => {
@@ -1321,7 +1328,7 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     delete env[TAB_PREDICT_BRANCH_ENV];
 
     const cliDist = resolve("dist/cli/index.js");
-    if (!existsSync(cliDist)) return;
+    assert.equal(existsSync(cliDist), true, "dist/cli/index.js must be built before running CLI E2E tests");
 
     const runDist = (args: string[], extraEnv: NodeJS.ProcessEnv = {}, input?: string) => {
       const proc = spawn(process.execPath, [cliDist, ...args], {
@@ -1373,5 +1380,367 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
       assert.equal(guardBranch.stderr, "", "expected zero stderr on branch PreToolUse guard");
       assert.equal((JSON.parse(guardBranch.stdout) as { decision: string }).decision, "deny");
     })();
+  });
+
+  it("re-syncs installed Claude Stop hook async flag on tab v2 enable/disable and handles corrupt config safely", async () => {
+    const tabHome = makeTempDir("tab-v2sync-home-");
+    const claudeDir = makeTempDir("tab-v2sync-claude-");
+    const repoDir = initTempGitRepo("tab-v2sync-repo-");
+    const settingsPath = join(claudeDir, "settings.json");
+    writeFileSync(
+      settingsPath,
+      JSON.stringify(
+        {
+          hooks: {
+            Stop: [{ hooks: [{ type: "command", command: "echo user-sibling-stop" }] }],
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      TAB_HOME: tabHome,
+      CLAUDE_CONFIG_DIR: claudeDir,
+    };
+    delete env[TAB_PREDICT_BRANCH_ENV];
+
+    await invokeCli(["init"], { env, cwd: repoDir });
+
+    // 1. Install Claude with V2 disabled -> Stop hook has async: true
+    const inst = await invokeCli(["install", "claude", "--json"], { env, cwd: repoDir });
+    assert.equal(inst.code, 0, inst.stderr);
+
+    const readStopHooks = () => {
+      const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+        hooks: { Stop: Array<{ hooks: Array<Record<string, unknown>> }> };
+      };
+      return parsed.hooks.Stop;
+    };
+
+    let stops = readStopHooks();
+    assert.equal(stops.length, 2);
+    assert.equal(stops[0]!.hooks[0]!.command, "echo user-sibling-stop");
+    assert.equal(stops[1]!.hooks[0]!.async, true);
+
+    // 2. Enable V2 -> Claude Stop hook re-synced WITHOUT async: true (synchronous), sibling preserved
+    const en = await invokeCli(
+      ["v2", "enable", "--confirm", "--force", "--reason", "test sync stop", "--json"],
+      { env, cwd: repoDir },
+    );
+    assert.equal(en.code, 0, en.stderr);
+    stops = readStopHooks();
+    assert.equal(stops.length, 2);
+    assert.equal(stops[0]!.hooks[0]!.command, "echo user-sibling-stop");
+    assert.equal(stops[1]!.hooks[0]!.async, undefined);
+
+    // 3. Disable V2 -> Claude Stop hook restored to async: true
+    const dis = await invokeCli(["v2", "disable", "--json"], { env, cwd: repoDir });
+    assert.equal(dis.code, 0, dis.stderr);
+    stops = readStopHooks();
+    assert.equal(stops.length, 2);
+    assert.equal(stops[1]!.hooks[0]!.async, true);
+
+    // 4. Corrupt config.json -> CLI fails loudly without overwriting, while hook handler fails open (exit 0, {})
+    const paths = resolveTabPaths(undefined, env);
+    const rawCorrupt = "{corrupt json";
+    writeFileSync(paths.configPath, rawCorrupt, "utf8");
+
+    const cliDist = resolve("dist/cli/index.js");
+    assert.equal(existsSync(cliDist), true);
+
+    const statusFail = await invokeCli(["status"], { env, cwd: repoDir });
+    assert.notEqual(statusFail.code, 0);
+    assert.equal(readFileSync(paths.configPath, "utf8"), rawCorrupt);
+
+    const hookProc = await new Promise<{ code: number | null; stdout: string; stderr: string }>((res, rej) => {
+      const proc = spawn(process.execPath, [cliDist, "hook", "claude", "stop"], {
+        cwd: repoDir,
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      proc.stdout.on("data", (d: Buffer) => {
+        stdout += d.toString("utf8");
+      });
+      proc.stderr.on("data", (d: Buffer) => {
+        stderr += d.toString("utf8");
+      });
+      proc.once("error", rej);
+      proc.once("close", (code) => res({ code, stdout, stderr }));
+      proc.stdin.write(JSON.stringify({ session_id: "s-corrupt", cwd: repoDir }));
+      proc.stdin.end();
+    });
+    assert.equal(hookProc.code, 0);
+    assert.equal(hookProc.stdout.trim(), "{}");
+  });
+
+  it("enforces V2 circuit breakers and SQLite-only disarm across real separate CLI subprocesses", async () => {
+    const cliDist = resolve("dist/cli/index.js");
+    assert.equal(existsSync(cliDist), true);
+
+    const tabHome = makeTempDir("tab-mp-v2-home-");
+    const repoDir = initTempGitRepo("tab-mp-v2-repo-");
+    const fakeBinDir = makeTempDir("tab-mp-v2-bin-");
+    const claudeTranscript = join(tabHome, "claude-session.jsonl");
+    const stateFile = join(tabHome, "mock-claude-state.json");
+
+    // Mock `claude` CLI on PATH that returns a scripted suggestion per invocation
+    const mockClaude = join(fakeBinDir, "claude");
+    writeFileSync(
+      mockClaude,
+      `#!${process.execPath}
+const { readFileSync, writeFileSync } = require("node:fs");
+const statePath = process.env.MOCK_CLAUDE_STATE;
+const state = JSON.parse(readFileSync(statePath, "utf8"));
+const idx = state.calls || 0;
+state.calls = idx + 1;
+writeFileSync(statePath, JSON.stringify(state), "utf8");
+const suggestion = state.suggestions[idx] ?? "Run pnpm test";
+const out = {
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  result: JSON.stringify({
+    decision: "SUGGEST",
+    suggestion,
+    kind: "verify",
+    confidence: 0.92,
+    reasoning: "Next verification step",
+  }),
+  usage: { input_tokens: 100, cache_read_input_tokens: 90, output_tokens: 20 },
+  modelUsage: { "claude-sonnet-4-5": { inputTokens: 100, cacheReadInputTokens: 90, outputTokens: 20 } },
+};
+process.stdout.write(JSON.stringify(out) + "\\n");
+`,
+      { encoding: "utf8", mode: 0o755 },
+    );
+
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        calls: 0,
+        suggestions: [
+          "Run pnpm test for auth module",
+          "Run pnpm test for auth module", // duplicate of turn 1 -> triggers duplicate_suggestion_circuit_breaker!
+          "Run pnpm lint on src/auth.ts",
+          "Run pnpm typecheck across workspace",
+        ],
+      }),
+      "utf8",
+    );
+
+    const writeTranscriptTurn = (turns: Array<{ role: "user" | "assistant"; text: string }>) => {
+      const lines = turns.map((t, i) =>
+        JSON.stringify({
+          uuid: `u-${i}`,
+          type: t.role,
+          timestamp: `2026-12-29T10:0${i}:00.000Z`,
+          cwd: repoDir,
+          sessionId: "mp-sess-1",
+          message: { role: t.role, content: t.text },
+        }),
+      );
+      writeFileSync(claudeTranscript, lines.join("\n") + "\n", "utf8");
+    };
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      TAB_HOME: tabHome,
+      PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+      MOCK_CLAUDE_STATE: stateFile,
+    };
+    delete env[TAB_PREDICT_BRANCH_ENV];
+
+    const runDist = (args: string[], input?: string) =>
+      new Promise<{ code: number | null; stdout: string; stderr: string }>((res, rej) => {
+        const proc = spawn(process.execPath, [cliDist, ...args], {
+          cwd: repoDir,
+          env,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        proc.stdout.on("data", (d: Buffer) => {
+          stdout += d.toString("utf8");
+        });
+        proc.stderr.on("data", (d: Buffer) => {
+          stderr += d.toString("utf8");
+        });
+        proc.once("error", rej);
+        proc.once("close", (code) => res({ code, stdout, stderr }));
+        if (input !== undefined) proc.stdin.write(input);
+        proc.stdin.end();
+      });
+
+    await runDist(["init"]);
+    await runDist(["v2", "enable", "--confirm", "--force", "--reason", "multi-process E2E"]);
+    // Configure V1 readiness threshold = 1 and seed 1 observed adoption so V2 gate admits turns
+    const mpPaths = resolveTabPaths(undefined, env);
+    const mpCfg = loadConfig(mpPaths);
+    mpCfg.v2.minV1CalibrationSamples = 1;
+    mpCfg.v2.minV1AdoptionRate = 0.5;
+    saveConfig(mpCfg, mpPaths);
+    const seedDb = openTabDatabase(mpPaths.dbPath);
+    try {
+      const seedPredStore = new PredictionStore(seedDb);
+      const seedProjKey = deriveProjectIdentity(repoDir).projectKey;
+      seedPredStore.savePrediction({
+        id: "seed-pred-1",
+        agent: "claude",
+        sessionId: "seed-sess",
+        projectKey: seedProjKey,
+        decision: "SUGGEST",
+        suggestion: "run tests",
+        suggestionSha256: "seedhash",
+        kind: "verify",
+        confidence: 0.9,
+        reasoning: "seed",
+        cacheMetrics: {
+          status: "verified_hit",
+          prefixConsistent: true,
+          inputTokens: 100,
+          cachedInputTokens: 90,
+          cacheCreationInputTokens: 0,
+          outputTokens: 10,
+          hitRate: 0.9,
+          latencyMs: 50,
+          extraCostUsd: 0,
+        },
+        stale: false,
+        deliveryStatus: "clipboard",
+        createdAt: "2026-12-29T09:00:00.000Z",
+      });
+      seedPredStore.saveCalibration({
+        id: "cal-seed-1",
+        predictionId: "seed-pred-1",
+        agent: "claude",
+        sessionId: "seed-sess",
+        projectKey: seedProjKey,
+        predictedDecision: "SUGGEST",
+        predictedText: "run tests",
+        actualUserText: "run tests",
+        classification: "adopted_verbatim",
+        editDistance: 0,
+        substantiveAgreement: true,
+        unnecessaryContinuation: false,
+        overreach: false,
+        recordedAt: "2026-12-29T09:01:00.000Z",
+      });
+    } finally {
+      seedDb.close();
+    }
+
+    // Turn 1: distinct assistant output -> V2 injects synchronously via stdout
+    writeTranscriptTurn([
+      { role: "user", text: "Implement auth middleware" },
+      { role: "assistant", text: "Implemented src/auth.ts cleanly." },
+    ]);
+    const stop1 = await runDist(
+      ["hook", "claude", "stop"],
+      JSON.stringify({
+        session_id: "mp-sess-1",
+        cwd: repoDir,
+        transcript_path: claudeTranscript,
+        hook_event_name: "Stop",
+      }),
+    );
+    assert.equal(stop1.code, 0, stop1.stderr);
+    const out1 = JSON.parse(stop1.stdout) as { decision?: string; reason?: string };
+    assert.equal(out1.decision, "block");
+    assert.equal(out1.reason, "Run pnpm test for auth module");
+
+    // Turn 2 (separate OS process!): same suggestion hash -> blocked by duplicate_suggestion_circuit_breaker!
+    writeTranscriptTurn([
+      { role: "user", text: "Implement auth middleware" },
+      { role: "assistant", text: "Implemented src/auth.ts cleanly." },
+      { role: "user", text: "Run pnpm test for auth module" },
+      { role: "assistant", text: "Ran auth tests and 2 passed." },
+    ]);
+    const stop2 = await runDist(
+      ["hook", "claude", "stop"],
+      JSON.stringify({
+        session_id: "mp-sess-1",
+        cwd: repoDir,
+        transcript_path: claudeTranscript,
+        hook_event_name: "Stop",
+      }),
+    );
+    assert.equal(stop2.code, 0, stop2.stderr);
+    assert.deepEqual(JSON.parse(stop2.stdout), {});
+
+    // Turn 3 (separate OS process!): identical progress fingerprint (same git HEAD/status + same last assistant text)
+    // -> blocked by no_progress_circuit_breaker!
+    const stop3 = await runDist(
+      ["hook", "claude", "stop"],
+      JSON.stringify({
+        session_id: "mp-sess-1",
+        cwd: repoDir,
+        transcript_path: claudeTranscript,
+        hook_event_name: "Stop",
+      }),
+    );
+    assert.equal(stop3.code, 0, stop3.stderr);
+    assert.deepEqual(JSON.parse(stop3.stdout), {});
+
+    // Disarm via CLI (SQLite-only), verify next turn with new progress is blocked by scope_disarmed
+    await runDist(["v2", "disarm", "--scope", "session:mp-sess-1", "--reason", "operator pause"]);
+    writeTranscriptTurn([
+      { role: "user", text: "Implement auth middleware" },
+      { role: "assistant", text: "Implemented src/auth.ts cleanly." },
+      { role: "user", text: "Run pnpm test for auth module" },
+      { role: "assistant", text: "Updated auth middleware and linted cleanly." },
+    ]);
+    const stop4 = await runDist(
+      ["hook", "claude", "stop"],
+      JSON.stringify({
+        session_id: "mp-sess-1",
+        cwd: repoDir,
+        transcript_path: claudeTranscript,
+        hook_event_name: "Stop",
+      }),
+    );
+    assert.equal(stop4.code, 0, stop4.stderr);
+    assert.deepEqual(JSON.parse(stop4.stdout), {});
+  });
+
+  it("enforces defense-in-depth project isolation in cmdIngest while preserving explicit --file", async () => {
+    const tabHome = makeTempDir("tab-ingest-iso-home-");
+    const repoA = initTempGitRepo("tab-ingest-iso-a-");
+    const repoB = initTempGitRepo("tab-ingest-iso-b-");
+    const env: NodeJS.ProcessEnv = { ...process.env, TAB_HOME: tabHome };
+    delete env[TAB_PREDICT_BRANCH_ENV];
+
+    await invokeCli(["init"], { env, cwd: repoA });
+
+    const foreignFile = join(tabHome, "foreign-claude.jsonl");
+    writeFileSync(
+      foreignFile,
+      [
+        JSON.stringify({
+          uuid: "f-1",
+          type: "user",
+          timestamp: "2026-12-29T10:00:00.000Z",
+          cwd: repoB,
+          sessionId: "sess-foreign",
+          message: { role: "user", content: "Refactor foreign project B billing logic" },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // Explicit --file ALWAYS ingests into the explicit file's project
+    const explicitRes = await invokeCli(
+      ["ingest", "--agent", "claude", "--file", foreignFile, "--json"],
+      { env, cwd: repoA },
+    );
+    assert.equal(explicitRes.code, 0, explicitRes.stderr);
+    const parsed = JSON.parse(explicitRes.stdout) as { filesProcessed: number; turnsInserted: number };
+    assert.equal(parsed.filesProcessed, 1);
+    assert.equal(parsed.turnsInserted, 1);
   });
 });

@@ -202,6 +202,7 @@ function parseUsageObject(raw: unknown): ExtractedUsage | null {
     asFiniteNumber(raw.thoughtTokens) ?? asFiniteNumber(raw.thinking_tokens);
   const totalTokens =
     asFiniteNumber(raw.totalTokens) ?? asFiniteNumber(raw.total_tokens);
+  const model = asNonEmptyString(raw.model);
 
   if (
     inputTokens === null &&
@@ -219,6 +220,7 @@ function parseUsageObject(raw: unknown): ExtractedUsage | null {
     cachedWriteTokens,
     thoughtTokens,
     totalTokens,
+    ...(model ? { model } : {}),
   };
 }
 
@@ -809,29 +811,42 @@ export async function runAgyAcpForkPrediction(
     }
 
     const promptUsage = isRecord(promptRaw) ? parseUsageObject(promptRaw.usage) : null;
-    const effectiveUsage = promptUsage ?? latestTokenUsage;
+    const observedTokenUsage = latestTokenUsage as ReturnType<typeof parseUsageObject>;
+    const auditedModels = [promptUsage?.model, observedTokenUsage?.model].filter(
+      (m): m is string => typeof m === "string" && m.length > 0,
+    );
+    const resolvedUsageModel = auditedModels[0];
+    const baseUsage = promptUsage ?? observedTokenUsage;
+    const effectiveUsage = baseUsage
+      ? {
+          ...baseUsage,
+          ...(resolvedUsageModel && !baseUsage.model ? { model: resolvedUsageModel } : {}),
+        }
+      : null;
     const effectiveModel =
-      effectiveUsage?.model ?? modelCheck.reportedModel ?? params.expectedModel;
+      resolvedUsageModel ?? modelCheck.reportedModel ?? params.expectedModel;
 
-    // Re-audit model if `token_usage` reported a different model ID than expected
-    if (
-      params.expectedModel &&
-      effectiveUsage?.model &&
-      normalizeModelName(effectiveUsage.model) !== normalizeModelName(params.expectedModel)
-    ) {
+    // Re-audit every reported prompt/token_usage model independently against expectedModel
+    const mismatchedModel = params.expectedModel
+      ? auditedModels.find(
+          (reported) => normalizeModelName(reported) !== normalizeModelName(params.expectedModel!),
+        )
+      : undefined;
+
+    if (params.expectedModel && mismatchedModel) {
       return {
         rawText: null,
         toolCallBlocked,
         stale: false,
-        model: effectiveUsage.model,
+        model: mismatchedModel,
         responseId: forkedSessionId,
         cacheMetrics: buildAntigravityCacheMetrics(
           effectiveUsage,
           latencyMs,
           false,
-          `Model mismatch during prompt: expected ${params.expectedModel}, ran ${effectiveUsage.model}.`,
+          `Model mismatch during prompt: expected ${params.expectedModel}, ran ${mismatchedModel}.`,
         ),
-        error: `Active model mismatch: parent session uses ${params.expectedModel}, but ACP prompt ran ${effectiveUsage.model}.`,
+        error: `Active model mismatch: parent session uses ${params.expectedModel}, but ACP prompt ran ${mismatchedModel}.`,
       };
     }
 

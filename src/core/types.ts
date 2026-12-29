@@ -195,6 +195,8 @@ export interface EvidenceRef {
   agent: AgentId;
   sessionId: string;
   messageIndex: number;
+  /** Optional immutable deduplication key (e.g. `cal:<calibrationId>`) for calibration-derived evidence. */
+  evidenceKey?: string;
   projectKey: string;
   timestamp?: string;
   /** Short secret-redacted excerpt for human inspection. */

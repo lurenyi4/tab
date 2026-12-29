@@ -25,6 +25,7 @@ import {
   AntigravityAdapter,
   ANTIGRAVITY_HOOK_KEY,
   buildAntigravityHookCommand,
+  discoverAntigravityTranscripts,
   evaluateAntigravityPreToolGuard,
   getAntigravityCliDataDir,
   getGeminiConfigDir,
@@ -34,6 +35,8 @@ import {
   resolveAntigravityHooksPath,
   runAgyAcpForkPrediction,
 } from "../src/adapters/antigravity/index.ts";
+import { createDefaultAdapterRegistry } from "../src/adapters/registry.ts";
+import { createDefaultConfig } from "../src/core/config.ts";
 import {
   TAB_PREDICT_BRANCH_ENV,
   TAB_PREDICT_BRANCH_VALUE,
@@ -1583,6 +1586,154 @@ describe("Claude & Antigravity verifier regression tests (P1-2, P1-3, P1-6)", ()
       }),
       "/tmp/custom-agy-data",
     );
+  });
+
+  it("fails closed in discoverAntigravityTranscripts when history.jsonl is missing or has zero project matches", async () => {
+    const agyDataDir = makeTempDir("tab-agy-failclosed-");
+    const makeConvLog = (convId: string) => {
+      const logDir = join(agyDataDir, "brain", convId, ".system_generated", "logs");
+      mkdirSync(logDir, { recursive: true });
+      const file = join(logDir, "transcript_full.jsonl");
+      writeFileSync(
+        file,
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "hello" }) + "\n",
+        "utf8",
+      );
+      return file;
+    };
+
+    makeConvLog("conv-other-1");
+    makeConvLog("conv-other-2");
+
+    // 1. Missing history.jsonl + projectRoot -> MUST return []
+    const noHistory = await discoverAntigravityTranscripts({
+      dataDir: agyDataDir,
+      projectRoot: "/workspace/project-a",
+    });
+    assert.deepEqual(noHistory, []);
+
+    // 2. history.jsonl exists but only contains foreign project -> MUST return []
+    writeFileSync(
+      join(agyDataDir, "history.jsonl"),
+      JSON.stringify({
+        display: "foreign prompt",
+        conversationId: "conv-other-1",
+        workspace: "/workspace/project-b",
+      }) + "\n",
+      "utf8",
+    );
+    const foreignOnly = await discoverAntigravityTranscripts({
+      dataDir: agyDataDir,
+      projectRoot: "/workspace/project-a",
+    });
+    assert.deepEqual(foreignOnly, []);
+
+    // 3. Matching entry in history.jsonl -> returns ONLY matching transcript
+    const matchedFile = makeConvLog("conv-match");
+    writeFileSync(
+      join(agyDataDir, "history.jsonl"),
+      [
+        JSON.stringify({
+          display: "foreign prompt",
+          conversationId: "conv-other-1",
+          workspace: "/workspace/project-b",
+        }),
+        JSON.stringify({
+          display: "target prompt",
+          conversationId: "conv-match",
+          workspace: "/workspace/project-a",
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const matched = await discoverAntigravityTranscripts({
+      dataDir: agyDataDir,
+      projectRoot: "/workspace/project-a",
+    });
+    assert.deepEqual(matched, [matchedFile]);
+  });
+
+  it("audits ACP token_usage.model independently even when PromptResponse.usage omits model", async () => {
+    const fakeBinDir = makeTempDir("tab-agy-audit-");
+    const fakeScript = join(fakeBinDir, "mock-agy-audit.mjs");
+    writeFileSync(
+      fakeScript,
+      `import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    send({ jsonrpc: "2.0", id: req.id, result: { agentCapabilities: { sessionCapabilities: { fork: {} } } } });
+  } else if (req.method === "session/fork") {
+    send({ jsonrpc: "2.0", id: req.id, result: { sessionId: "forked-audit-1", model: "gemini-2.5-pro" } });
+  } else if (req.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "forked-audit-1",
+        update: {
+          sessionUpdate: "token_usage",
+          usage: { model: "gemini-2.5-flash-wrong", inputTokens: 100, cachedInputTokens: 90, outputTokens: 10 }
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "forked-audit-1",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: '{"decision":"SUGGEST","suggestion":"run tests","confidence":0.9}' } }
+      }
+    });
+    // PromptResponse.usage is present WITHOUT a model field!
+    send({
+      jsonrpc: "2.0",
+      id: req.id,
+      result: { usage: { inputTokens: 100, cachedInputTokens: 90, outputTokens: 10 } }
+    });
+  }
+});
+`,
+      "utf8",
+    );
+
+    const res = await runAgyAcpForkPrediction({
+      binary: "agy",
+      sessionId: "orig-sess-1",
+      cwd: "/workspace/demo",
+      prompt: "predict",
+      expectedModel: "gemini-2.5-pro",
+      timeoutMs: 5000,
+      spawnProcess: () =>
+        spawn(process.execPath, [fakeScript], {
+          stdio: ["pipe", "pipe", "pipe"],
+        }),
+    });
+
+    assert.equal(res.rawText, null);
+    assert.equal(res.model, "gemini-2.5-flash-wrong");
+    assert.match(res.error ?? "", /model mismatch/i);
+  });
+
+  it("wires config.prediction.maxUncachedTokensGuard into AntigravityAdapter via createDefaultAdapterRegistry", () => {
+    const cfg = createDefaultConfig();
+    cfg.prediction.maxUncachedTokensGuard = 1234;
+    const registry = createDefaultAdapterRegistry({ config: cfg });
+    const agy = registry.get("antigravity") as unknown as {
+      maxUnverifiedForkContextTokens?: number;
+    };
+    assert.equal(agy.maxUnverifiedForkContextTokens, 1234);
+  });
+
+  it("POSIX-quotes Claude and Antigravity hook commands containing spaces, $HOME, backticks, and single quotes", () => {
+    const trickyBin = "/tmp/it's $HOME/`id`/tab bin";
+    const claudeCmd = buildClaudeHookCommand(trickyBin, ["hook", "claude", "stop"]);
+    assert.ok(claudeCmd.startsWith('"/tmp/it\'s \\$HOME/\\`id\\`/tab bin" '));
+    const agyCmd = buildAntigravityHookCommand(trickyBin, ["hook", "antigravity", "stop"]);
+    assert.ok(agyCmd.startsWith('"/tmp/it\'s \\$HOME/\\`id\\`/tab bin" '));
   });
 });
 

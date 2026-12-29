@@ -63,7 +63,7 @@ test("SQLite + FTS5 schema migrations, CJK normalization, and project-isolated s
   const { dir, dbPath } = makeTempDb();
   const db = openTabDatabase(dbPath);
   try {
-    assert.equal(db.getSchemaVersion(), 1);
+    assert.equal(db.getSchemaVersion(), 2);
     assert.equal(normalizeForFts("帮我重构 auth middleware"), "帮 我 重 构 auth middleware");
     assert.ok(buildFtsQuery("重构 auth").includes('"重 构"'));
     assert.ok(buildFtsQuery("重构 auth").includes('"auth"'));
@@ -521,6 +521,138 @@ test("HistoryStore.listAllMessages preserves assistant turns across projects whe
       allMsgs.map((m) => m.role),
       ["user", "assistant", "user"],
     );
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ingestVisibleTurns batches in one transaction with single getGeneratedDigestSet(), and savePrediction atomically records digests + deduplicates cache_telemetry", () => {
+  const { dir, dbPath } = makeTempDb();
+  const db = openTabDatabase(dbPath);
+  try {
+    const history = new HistoryStore(db);
+    const predictions = new PredictionStore(db);
+
+    // Spy on getGeneratedDigestSet and db.transaction
+    let digestCalls = 0;
+    const origGetDigests = history.getGeneratedDigestSet.bind(history);
+    history.getGeneratedDigestSet = () => {
+      digestCalls += 1;
+      return origGetDigests();
+    };
+
+    let txCalls = 0;
+    const origTx = db.transaction.bind(db);
+    db.transaction = (<T>(fn: () => T): T => {
+      txCalls += 1;
+      return origTx(fn);
+    }) as typeof db.transaction;
+
+    const turns = Array.from({ length: 10 }, (_, i) => ({
+      turnIndex: i,
+      sourceMessageId: `batch-m-${i}`,
+      role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      text: i % 2 === 0 ? `User turn number ${i} with enough content` : `Assistant reply ${i}`,
+      provenance: (i % 2 === 0 ? "human_direct" : "system_synthetic") as
+        | "human_direct"
+        | "system_synthetic",
+      timestamp: `2026-12-20T09:${String(i).padStart(2, "0")}:00.000Z`,
+    }));
+
+    const batchRes = history.ingestVisibleTurns(
+      {
+        agent: "claude",
+        sessionId: "s_batch",
+        projectKey: "proj_batch",
+        projectRoot: "/tmp/batch",
+        cwd: "/tmp/batch",
+      },
+      turns,
+    );
+    assert.equal(batchRes.inserted, 10);
+    assert.equal(digestCalls, 1);
+    assert.equal(txCalls, 1);
+
+    // savePrediction records generated digest atomically AND replacing same prediction_id keeps 1 cache_telemetry row
+    predictions.savePrediction(
+      makePrediction({
+        id: "pred_atomic_1",
+        agent: "claude",
+        sessionId: "s_batch",
+        projectKey: "proj_batch",
+        suggestion: "Run pnpm test and check coverage",
+        cacheMetrics: {
+          status: "verified_hit",
+          prefixConsistent: true,
+          inputTokens: 500,
+          cachedInputTokens: 450,
+          cacheCreationInputTokens: 50,
+          outputTokens: 20,
+          hitRate: 0.9,
+          latencyMs: 320,
+          extraCostUsd: 0.001,
+        },
+        createdAt: "2026-12-20T10:00:00.000Z",
+      }),
+    );
+
+    // Digest was atomically recorded inside savePrediction
+    assert.ok(origGetDigests().size >= 1);
+
+    // Re-saving same prediction ID updates cache_telemetry instead of creating a duplicate row
+    predictions.savePrediction(
+      makePrediction({
+        id: "pred_atomic_1",
+        agent: "claude",
+        sessionId: "s_batch",
+        projectKey: "proj_batch",
+        suggestion: "Run pnpm test and check coverage",
+        confidence: 0.92,
+        cacheMetrics: {
+          status: "verified_hit",
+          prefixConsistent: true,
+          inputTokens: 510,
+          cachedInputTokens: 460,
+          cacheCreationInputTokens: 50,
+          outputTokens: 20,
+          hitRate: 0.902,
+          latencyMs: 280,
+          extraCostUsd: 0.001,
+        },
+        createdAt: "2026-12-20T10:00:05.000Z",
+      }),
+    );
+
+    const telemetryCount = db.get<{ cnt: number }>(
+      "SELECT COUNT(*) as cnt FROM cache_telemetry WHERE prediction_id = ?",
+      ["pred_atomic_1"],
+    );
+    assert.equal(telemetryCount?.cnt, 1);
+
+    // Atomic V2 circuit state persistence
+    predictions.setSessionCircuitState("claude", "s_batch", {
+      consecutiveAutoTurns: 2,
+      recentSuggestionHashes: ["h1", "h2"],
+      lastProgressFingerprint: "fp-abc",
+    });
+    const loadedCircuit = predictions.getSessionCircuitState("claude", "s_batch");
+    assert.deepEqual(loadedCircuit, {
+      consecutiveAutoTurns: 2,
+      recentSuggestionHashes: ["h1", "h2"],
+      lastProgressFingerprint: "fp-abc",
+    });
+
+    // SQLite session_leases acquire / supersede / release
+    const lease1 = predictions.acquireSessionLease("claude", "s_batch");
+    assert.equal(predictions.isSessionLeaseActive("claude", "s_batch", lease1.leaseToken), true);
+
+    const lease2 = predictions.acquireSessionLease("claude", "s_batch");
+    assert.equal(predictions.isSessionLeaseActive("claude", "s_batch", lease1.leaseToken), false);
+    assert.equal(predictions.isSessionLeaseActive("claude", "s_batch", lease2.leaseToken), true);
+
+    predictions.supersedeSessionLease("claude", "s_batch");
+    assert.equal(predictions.isSessionLeaseActive("claude", "s_batch", lease2.leaseToken), false);
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });

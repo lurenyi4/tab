@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { sha256, type PredictionRecord } from "../src/core/index.ts";
 import {
@@ -452,6 +453,161 @@ test("SoulStore reconstructs historical rule versions via soul_revisions without
     assert.ok(packJul.text.includes("FUTURE_2026_UPDATED_JUDGMENT"));
   } finally {
     db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SoulCalibrator uses immutable cal.id evidence keys (no duplicate refs or redundant revisions when new rows arrive)", () => {
+  const { dir, dbPath, soulPath } = makeTempEnv();
+  const db = openTabDatabase(dbPath);
+  try {
+    const historyStore = new HistoryStore(db);
+    const predictionStore = new PredictionStore(db);
+    const soulStore = new SoulStore({ soulPath, db });
+    const calibrator = new SoulCalibrator({ historyStore, predictionStore, soulStore });
+
+    // Seed two edited-suggestion calibrations from distinct sessions/projects
+    predictionStore.savePrediction(
+      makePred("pred_immut_1", "sess_immut_1", "update the parser", "2026-12-20T10:00:00.000Z", "proj_1"),
+    );
+    calibrator.observeNextUserTurn({
+      agent: "claude",
+      sessionId: "sess_immut_1",
+      projectKey: "proj_1",
+      projectRoot: "/tmp/proj_1",
+      sourceMessageId: "immut_1",
+      messageIndex: 1,
+      text: "update the parser and run unit tests first",
+      timestamp: "2026-12-20T10:01:00.000Z",
+    });
+
+    predictionStore.savePrediction(
+      makePred("pred_immut_2", "sess_immut_2", "update the router", "2026-12-20T10:05:00.000Z", "proj_2"),
+    );
+    calibrator.observeNextUserTurn({
+      agent: "claude",
+      sessionId: "sess_immut_2",
+      projectKey: "proj_2",
+      projectRoot: "/tmp/proj_2",
+      sourceMessageId: "immut_2",
+      messageIndex: 1,
+      text: "update the router and run unit tests first",
+      timestamp: "2026-12-20T10:06:00.000Z",
+    });
+
+    calibrator.calibrateFromHistory();
+    const ruleAfterFirst = soulStore.listRules().find((r) => r.id === "rule_verify_tests_before_finish")!;
+    assert.ok(ruleAfterFirst);
+    const revCountAfterFirst = soulStore.listRevisions().length;
+
+    // Insert a brand-new unrelated calibration at the head of DESC order -> existing cal.ids stay stable!
+    predictionStore.savePrediction(
+      makePred("pred_immut_new", "sess_immut_new", "check git diff", "2026-12-20T11:00:00.000Z", "proj_new"),
+    );
+    calibrator.observeNextUserTurn({
+      agent: "claude",
+      sessionId: "sess_immut_new",
+      projectKey: "proj_new",
+      projectRoot: "/tmp/proj_new",
+      sourceMessageId: "immut_new",
+      messageIndex: 1,
+      text: "check git diff",
+      timestamp: "2026-12-20T11:01:00.000Z",
+    });
+
+    const second = calibrator.calibrateFromHistory();
+    assert.equal(second.promotedRules.length, 0);
+    const ruleAfterSecond = soulStore.listRules().find((r) => r.id === ruleAfterFirst.id)!;
+    assert.equal(ruleAfterSecond.evidence.length, ruleAfterFirst.evidence.length);
+    assert.equal(soulStore.listRevisions().length, revCountAfterFirst);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SoulStore preserves all rules and manual SOUL.md notes under concurrent multi-process SQLite writes", async () => {
+  const { dir, dbPath, soulPath } = makeTempEnv();
+  const db = openTabDatabase(dbPath);
+  try {
+    writeFileSync(
+      soulPath,
+      "# SOUL.md\n\n## Manual Notes\n- Always preserve this manual user note.\n",
+      "utf8",
+    );
+    const soul = new SoulStore({ soulPath, db });
+    // Initialize baseline
+    soul.renderRuntimePack();
+    db.close();
+
+    const workerScript = join(dir, "soul-worker.mjs");
+    const dbImport = resolve("src/storage/index.ts");
+    const soulImport = resolve("src/soul/index.ts");
+    writeFileSync(
+      workerScript,
+      `import { openTabDatabase } from ${JSON.stringify(dbImport)};
+import { SoulStore } from ${JSON.stringify(soulImport)};
+const [dbPath, soulPath, workerId] = process.argv.slice(2);
+const db = openTabDatabase(dbPath);
+try {
+  const soul = new SoulStore({ soulPath, db });
+  for (let i = 0; i < 4; i++) {
+    soul.proposeOrApplyRule({
+      id: \`rule_\${workerId}_\${i}\`,
+      section: "testing_verification",
+      appliesWhen: \`When worker \${workerId} step \${i} runs\`,
+      judgment: \`Prefer verification \${workerId}-\${i}\`,
+      action: \`Run check \${workerId}-\${i}\`,
+      evidence: [
+        { agent: "claude", sessionId: \`s_\${workerId}_\${i}_a\`, messageIndex: 1, projectKey: "p1", timestamp: "2026-12-20T10:00:00.000Z" },
+        { agent: "codex", sessionId: \`s_\${workerId}_\${i}_b\`, messageIndex: 2, projectKey: "p2", timestamp: "2026-12-20T10:01:00.000Z" },
+      ],
+      timestamp: \`2026-12-20T10:0\${i}:00.000Z\`,
+    });
+  }
+} finally {
+  db.close();
+}
+`,
+      "utf8",
+    );
+
+    const runWorker = (workerId: string) =>
+      new Promise<void>((res, rej) => {
+        const proc = spawn(
+          process.execPath,
+          ["--disable-warning=ExperimentalWarning", workerScript, dbPath, soulPath, workerId],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let stderr = "";
+        proc.stderr.on("data", (d: Buffer) => {
+          stderr += d.toString("utf8");
+        });
+        proc.on("error", rej);
+        proc.on("close", (code) => {
+          if (code === 0) res();
+          else rej(new Error(`worker ${workerId} exited ${code}: ${stderr}`));
+        });
+      });
+
+    await Promise.all([runWorker("A"), runWorker("B")]);
+
+    const verifyDb = openTabDatabase(dbPath);
+    try {
+      const verifySoul = new SoulStore({ soulPath, db: verifyDb });
+      const rules = verifySoul.listRules();
+      assert.equal(rules.length, 8);
+      const md = readFileSync(soulPath, "utf8");
+      assert.ok(md.includes("Always preserve this manual user note."));
+      for (const w of ["A", "B"]) {
+        for (let i = 0; i < 4; i++) {
+          assert.ok(rules.some((r) => r.id === `rule_${w}_${i}`), `missing rule_${w}_${i}`);
+        }
+      }
+    } finally {
+      verifyDb.close();
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

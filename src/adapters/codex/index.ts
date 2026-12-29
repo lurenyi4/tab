@@ -127,8 +127,9 @@ export const CODEX_ADAPTER_CAPABILITIES: Readonly<AdapterCapabilities> = Object.
   exposesCacheTokenMetrics: true,
   supportsStopHook: true,
   supportsAsyncStopHook: true,
-  supportsV2ContinuationInject: true,
+  supportsV2ContinuationInject: false,
   knownCaveats: [
+    "Codex runs synchronous Stop hooks BEFORE TurnComplete while `thread/sample` requires `allowInProgressTurn: false`; therefore Codex Stop hooks remain `async: true` and V2 continuation injection is unsupported.",
     "thread/sample is an experimental Codex app-server RPC (requires capabilities.experimentalApi: true) and requires the parent thread to be loaded in the shared local daemon.",
     "Sessions launched in embedded/--no-daemon mode hold an exclusive thread writer lock under $CODEX_HOME/thread-writer-locks/; tab honestly abstains instead of switching models or executing tools via codex exec fork.",
     "Live provider KV-Cache hit rates depend on prompt length, TTL, and upstream provider support; tab reports only real returned cachedInputTokens.",
@@ -267,6 +268,13 @@ export class CodexAdapter implements AgentAdapter {
           },
     );
 
+    checks.push({
+      name: "v2_continuation_support",
+      status: "info",
+      message:
+        "V2 auto-continuation injection is unsupported on Codex (synchronous Stop hooks execute before TurnComplete while `thread/sample` requires `allowInProgressTurn: false`); Stop hook remains `async: true` (V1 clipboard/queue mode).",
+    });
+
     const overall: AdapterDoctorReport["overall"] = !installStatus.binaryFound
       ? "unavailable"
       : installStatus.installed && daemonAvailable
@@ -381,6 +389,7 @@ export class CodexAdapter implements AgentAdapter {
       env: this.getEnv(),
       projectRoot: options?.projectRoot,
       limit: options?.limit,
+      zstdDecompress: this.options.zstdDecompress,
     });
   }
 

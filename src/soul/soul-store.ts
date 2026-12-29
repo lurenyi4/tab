@@ -5,7 +5,15 @@
  * audit/undo revision history.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import {
   estimateTokens,
@@ -394,13 +402,17 @@ function renderFullSoulMarkdown(
   return `${parts.join("\n\n")}\n`;
 }
 
+function evidenceRefKey(item: EvidenceRef): string {
+  return item.evidenceKey ?? `${item.agent}:${item.sessionId}#${item.messageIndex}`;
+}
+
 function mergeEvidence(
   existing: readonly EvidenceRef[],
   incoming: readonly EvidenceRef[],
 ): EvidenceRef[] {
   const byKey = new Map<string, EvidenceRef>();
   for (const item of [...existing, ...incoming]) {
-    const key = `${item.agent}:${item.sessionId}#${item.messageIndex}`;
+    const key = evidenceRefKey(item);
     if (!byKey.has(key)) {
       byKey.set(key, {
         ...item,
@@ -438,11 +450,71 @@ export interface SoulStoreOptions {
   db?: TabDatabase;
 }
 
+const SOUL_STATE_KEY = "default" as const;
+const LOCK_STALE_MS = 10_000;
+const LOCK_WAIT_TIMEOUT_MS = 3_000;
+
+function sleepSync(ms: number): void {
+  const arr = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(arr, 0, 0, ms);
+}
+
+function withFileLock<T>(lockPath: string, fn: () => T): T {
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
+  let fd: number | null = null;
+
+  while (fd === null) {
+    try {
+      fd = openSync(lockPath, "wx", 0o600);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "EEXIST") throw err;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        // Reclaim stale/contended lock rather than deadlocking forever
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // Ignore
+        }
+        fd = openSync(lockPath, "wx", 0o600);
+        break;
+      }
+      sleepSync(10);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // Ignore
+    }
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // Ignore
+    }
+  }
+}
+
 export class SoulStore {
   readonly soulPath: string;
   readonly statePath: string;
   private readonly db?: TabDatabase;
   private readonly fileRevisionsPath: string;
+  private readonly lockPath: string;
 
   constructor(options: SoulStoreOptions = {}) {
     const defaultPaths = resolveTabPaths();
@@ -450,10 +522,49 @@ export class SoulStore {
     const baseDir = dirname(this.soulPath);
     this.statePath = join(baseDir, "state", "soul-state.json");
     this.fileRevisionsPath = join(baseDir, "state", "soul-revisions.json");
+    this.lockPath = join(baseDir, "state", "soul-store.lock");
     this.db = options.db;
   }
 
+  private withWriteLock<T>(fn: () => T): T {
+    if (this.db) {
+      return this.db.transaction(fn);
+    }
+    return withFileLock(this.lockPath, fn);
+  }
+
   private readState(): PersistedSoulState {
+    if (this.db) {
+      const row = this.db.get<{
+        revision: number;
+        rules_json: string;
+        updated_at: string;
+      }>("SELECT revision, rules_json, updated_at FROM soul_state WHERE state_key = ?", [
+        SOUL_STATE_KEY,
+      ]);
+      if (row) {
+        try {
+          const rules = JSON.parse(row.rules_json);
+          if (Array.isArray(rules)) {
+            return {
+              version: 1,
+              revision: row.revision,
+              rules: rules as StoredSoulRule[],
+              updatedAt: row.updated_at,
+            };
+          }
+        } catch {
+          // Fall through to empty state
+        }
+      }
+      return {
+        version: 1,
+        revision: 0,
+        rules: [],
+        updatedAt: new Date(0).toISOString(),
+      };
+    }
+
     if (!existsSync(this.statePath)) {
       return {
         version: 1,
@@ -479,7 +590,19 @@ export class SoulStore {
   }
 
   private writeStateAndMarkdown(state: PersistedSoulState): void {
-    writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`, 0o600);
+    if (this.db) {
+      this.db.run(
+        `INSERT INTO soul_state (state_key, revision, rules_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(state_key) DO UPDATE SET
+           revision = excluded.revision,
+           rules_json = excluded.rules_json,
+           updated_at = excluded.updated_at`,
+        [SOUL_STATE_KEY, state.revision, JSON.stringify(state.rules), state.updatedAt],
+      );
+    } else {
+      writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`, 0o600);
+    }
     const existingMd = existsSync(this.soulPath)
       ? readFileSync(this.soulPath, "utf8")
       : null;
@@ -525,8 +648,12 @@ export class SoulStore {
   /** Ensure `SOUL.md` exists on disk with all 6 sections initialized. */
   ensureInitialized(): void {
     if (!existsSync(this.soulPath)) {
-      const state = this.readState();
-      this.writeStateAndMarkdown(state);
+      this.withWriteLock(() => {
+        if (!existsSync(this.soulPath)) {
+          const state = this.readState();
+          this.writeStateAndMarkdown(state);
+        }
+      });
     }
   }
 
@@ -662,174 +789,182 @@ export class SoulStore {
     const ruleId = input.id?.trim() || computeRuleId(section, input.appliesWhen, input.action);
     const now = input.timestamp ?? new Date().toISOString();
 
-    const state = this.readState();
-    const beforeRules = structuredClone(state.rules);
-    const existingIdx = state.rules.findIndex((r) => r.id === ruleId);
+    const applyLocked = (): SoulMutationResult => {
+      const state = this.readState();
+      const beforeRules = structuredClone(state.rules);
+      const existingIdx = state.rules.findIndex((r) => r.id === ruleId);
 
-    let nextRule: StoredSoulRule;
-    let action: "add" | "update";
+      let nextRule: StoredSoulRule;
+      let action: "add" | "update";
 
-    if (existingIdx >= 0) {
-      const existing = state.rules[existingIdx]!;
-      const mergedEvidence = mergeEvidence(existing.evidence, input.evidence);
-      const mergedProjects = Array.from(
-        new Set([...existing.projectKeys, ...mergedEvidence.map((e) => e.projectKey)]),
-      );
-      const nextConfidence = Math.min(
-        0.99,
-        Math.max(existing.confidence, input.confidence ?? Math.min(0.95, 0.55 + mergedEvidence.length * 0.1)),
-      );
-      const nextStatus = deriveRuleStatus(mergedEvidence, mergedProjects, input.status);
+      if (existingIdx >= 0) {
+        const existing = state.rules[existingIdx]!;
+        const mergedEvidence = mergeEvidence(existing.evidence, input.evidence);
+        const mergedProjects = Array.from(
+          new Set([...existing.projectKeys, ...mergedEvidence.map((e) => e.projectKey)]),
+        );
+        const nextConfidence = Math.min(
+          0.99,
+          Math.max(existing.confidence, input.confidence ?? Math.min(0.95, 0.55 + mergedEvidence.length * 0.1)),
+        );
+        const nextStatus = deriveRuleStatus(mergedEvidence, mergedProjects, input.status);
 
-      nextRule = {
-        ...existing,
-        section,
-        category,
-        appliesWhen: input.appliesWhen.trim(),
-        judgment: input.judgment.trim(),
-        action: input.action.trim(),
-        exceptions: input.exceptions?.trim() || existing.exceptions,
-        confidence: Number(nextConfidence.toFixed(3)),
-        status: nextStatus,
-        evidence: mergedEvidence,
-        evidenceCount: mergedEvidence.length,
-        projectKeys: mergedProjects,
-        updatedAt: now,
-      };
-      action = "update";
-    } else {
-      const mergedEvidence = mergeEvidence([], input.evidence);
-      const mergedProjects = Array.from(new Set(mergedEvidence.map((e) => e.projectKey)));
-      const confidence = Math.min(
-        0.99,
-        Math.max(0.1, input.confidence ?? Math.min(0.9, 0.5 + mergedEvidence.length * 0.1)),
-      );
-      const status = deriveRuleStatus(mergedEvidence, mergedProjects, input.status);
+        nextRule = {
+          ...existing,
+          section,
+          category,
+          appliesWhen: input.appliesWhen.trim(),
+          judgment: input.judgment.trim(),
+          action: input.action.trim(),
+          exceptions: input.exceptions?.trim() || existing.exceptions,
+          confidence: Number(nextConfidence.toFixed(3)),
+          status: nextStatus,
+          evidence: mergedEvidence,
+          evidenceCount: mergedEvidence.length,
+          projectKeys: mergedProjects,
+          updatedAt: now,
+        };
+        action = "update";
+      } else {
+        const mergedEvidence = mergeEvidence([], input.evidence);
+        const mergedProjects = Array.from(new Set(mergedEvidence.map((e) => e.projectKey)));
+        const confidence = Math.min(
+          0.99,
+          Math.max(0.1, input.confidence ?? Math.min(0.9, 0.5 + mergedEvidence.length * 0.1)),
+        );
+        const status = deriveRuleStatus(mergedEvidence, mergedProjects, input.status);
 
-      nextRule = {
-        id: ruleId,
-        section,
-        category,
-        appliesWhen: input.appliesWhen.trim(),
-        judgment: input.judgment.trim(),
-        action: input.action.trim(),
-        exceptions: input.exceptions?.trim() || undefined,
-        confidence: Number(confidence.toFixed(3)),
-        status,
-        evidence: mergedEvidence,
-        evidenceCount: mergedEvidence.length,
-        projectKeys: mergedProjects,
+        nextRule = {
+          id: ruleId,
+          section,
+          category,
+          appliesWhen: input.appliesWhen.trim(),
+          judgment: input.judgment.trim(),
+          action: input.action.trim(),
+          exceptions: input.exceptions?.trim() || undefined,
+          confidence: Number(confidence.toFixed(3)),
+          status,
+          evidence: mergedEvidence,
+          evidenceCount: mergedEvidence.length,
+          projectKeys: mergedProjects,
+          createdAt: now,
+          updatedAt: now,
+        };
+        action = "add";
+      }
+
+      if (options.dryRun) {
+        return { applied: false, action: "dry_run", rule: nextRule };
+      }
+
+      const nextRules = structuredClone(state.rules);
+      if (existingIdx >= 0) {
+        nextRules[existingIdx] = nextRule;
+      } else {
+        nextRules.push(nextRule);
+      }
+
+      const revision = this.appendRevision({
+        action,
+        ruleId: nextRule.id,
+        summary: `${action} rule ${nextRule.id} (${section}): ${nextRule.judgment}`,
+        before: beforeRules,
+        after: nextRules,
         createdAt: now,
+      });
+
+      this.writeStateAndMarkdown({
+        version: 1,
+        revision,
+        rules: nextRules,
         updatedAt: now,
+      });
+
+      return {
+        applied: true,
+        action,
+        rule: nextRule,
+        revision,
       };
-      action = "add";
-    }
-
-    if (options.dryRun) {
-      return { applied: false, action: "dry_run", rule: nextRule };
-    }
-
-    const nextRules = structuredClone(state.rules);
-    if (existingIdx >= 0) {
-      nextRules[existingIdx] = nextRule;
-    } else {
-      nextRules.push(nextRule);
-    }
-
-    const revision = this.appendRevision({
-      action,
-      ruleId: nextRule.id,
-      summary: `${action} rule ${nextRule.id} (${section}): ${nextRule.judgment}`,
-      before: beforeRules,
-      after: nextRules,
-      createdAt: now,
-    });
-
-    this.writeStateAndMarkdown({
-      version: 1,
-      revision,
-      rules: nextRules,
-      updatedAt: now,
-    });
-
-    return {
-      applied: true,
-      action,
-      rule: nextRule,
-      revision,
     };
+
+    return options.dryRun ? applyLocked() : this.withWriteLock(applyLocked);
   }
 
   /**
    * Revert (remove) a specific managed rule by ID and record a revision entry.
    */
   revertRule(ruleId: string, reason = "user reverted rule"): SoulMutationResult {
-    const state = this.readState();
-    const idx = state.rules.findIndex((r) => r.id === ruleId);
-    if (idx === -1) {
-      return { applied: false, action: "rejected", rejectionReasons: ["rule_not_found"] };
-    }
+    return this.withWriteLock(() => {
+      const state = this.readState();
+      const idx = state.rules.findIndex((r) => r.id === ruleId);
+      if (idx === -1) {
+        return { applied: false, action: "rejected", rejectionReasons: ["rule_not_found"] };
+      }
 
-    const beforeRules = structuredClone(state.rules);
-    const removed = state.rules[idx]!;
-    const nextRules = state.rules.filter((r) => r.id !== ruleId);
-    const now = new Date().toISOString();
+      const beforeRules = structuredClone(state.rules);
+      const removed = state.rules[idx]!;
+      const nextRules = state.rules.filter((r) => r.id !== ruleId);
+      const now = new Date().toISOString();
 
-    const revision = this.appendRevision({
-      action: "revert",
-      ruleId,
-      summary: `revert rule ${ruleId}: ${reason}`,
-      before: beforeRules,
-      after: nextRules,
-      createdAt: now,
+      const revision = this.appendRevision({
+        action: "revert",
+        ruleId,
+        summary: `revert rule ${ruleId}: ${reason}`,
+        before: beforeRules,
+        after: nextRules,
+        createdAt: now,
+      });
+
+      this.writeStateAndMarkdown({
+        version: 1,
+        revision,
+        rules: nextRules,
+        updatedAt: now,
+      });
+
+      return { applied: true, action: "revert", rule: removed, revision };
     });
-
-    this.writeStateAndMarkdown({
-      version: 1,
-      revision,
-      rules: nextRules,
-      updatedAt: now,
-    });
-
-    return { applied: true, action: "revert", rule: removed, revision };
   }
 
   /**
    * Undo the most recent `SOUL.md` mutation by restoring its recorded `before` snapshot.
    */
   undoLastChange(): SoulUndoResult {
-    const revisions = this.listRevisions(20);
-    const target = revisions.find((r) => r.action !== "undo" && r.before !== null);
-    if (!target || !target.before) {
-      return { undone: false };
-    }
+    return this.withWriteLock(() => {
+      const revisions = this.listRevisions(20);
+      const target = revisions.find((r) => r.action !== "undo" && r.before !== null);
+      if (!target || !target.before) {
+        return { undone: false };
+      }
 
-    const state = this.readState();
-    const beforeUndo = structuredClone(state.rules);
-    const restoredRules = structuredClone(target.before);
-    const now = new Date().toISOString();
+      const state = this.readState();
+      const beforeUndo = structuredClone(state.rules);
+      const restoredRules = structuredClone(target.before);
+      const now = new Date().toISOString();
 
-    const rev = this.appendRevision({
-      action: "undo",
-      ruleId: target.ruleId,
-      summary: `undo revision #${target.revision} (${target.summary})`,
-      before: beforeUndo,
-      after: restoredRules,
-      createdAt: now,
+      const rev = this.appendRevision({
+        action: "undo",
+        ruleId: target.ruleId,
+        summary: `undo revision #${target.revision} (${target.summary})`,
+        before: beforeUndo,
+        after: restoredRules,
+        createdAt: now,
+      });
+
+      this.writeStateAndMarkdown({
+        version: 1,
+        revision: rev,
+        rules: restoredRules,
+        updatedAt: now,
+      });
+
+      return {
+        undone: true,
+        restoredRevision: rev,
+        summary: `Reverted revision #${target.revision}: ${target.summary}`,
+      };
     });
-
-    this.writeStateAndMarkdown({
-      version: 1,
-      revision: rev,
-      rules: restoredRules,
-      updatedAt: now,
-    });
-
-    return {
-      undone: true,
-      restoredRevision: rev,
-      summary: `Reverted revision #${target.revision}: ${target.summary}`,
-    };
   }
 
   /** Return recent `SOUL.md` audit revisions (newest first). */

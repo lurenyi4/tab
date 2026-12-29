@@ -183,6 +183,8 @@ export interface HookInstallOptions {
   /** Target workspace directory when `scope === "project"`. */
   projectCwd?: string;
   scope: "user" | "project";
+  /** Install synchronous Stop hook when host supports V2 continuation injection (default false). */
+  syncStop?: boolean;
 }
 
 export type StopHookDecision =
