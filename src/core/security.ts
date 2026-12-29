@@ -432,3 +432,12 @@ export function sanitizeSingleLine(text: string, maxChars = 1000): string {
   if (cleaned.length <= maxChars) return cleaned;
   return cleaned.slice(0, maxChars).trimEnd();
 }
+
+/**
+ * Quote a POSIX shell argument safely, blocking `$`, backtick, quote, and
+ * backslash expansion inside double quotes.
+ */
+export function quotePosixShellArg(value: string): string {
+  if (/^[A-Za-z0-9_./:@+-]+$/.test(value)) return value;
+  return `"${value.replace(/(["\\$`])/g, "\\$1")}"`;
+}

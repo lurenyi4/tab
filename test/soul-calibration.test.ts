@@ -456,3 +456,170 @@ test("SoulStore reconstructs historical rule versions via soul_revisions without
   }
 });
 
+test("calibrateFromHistory uses immutable calibration keys (zero duplicate evidence or redundant soul_revisions when new calibrations arrive)", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const db = openTabDatabase(dbPath);
+  try {
+    const historyStore = new HistoryStore(db);
+    const predictionStore = new PredictionStore(db);
+    const soulStore = new SoulStore({ soulPath, db });
+    const calibrator = new SoulCalibrator({
+      soulStore,
+      historyStore,
+      predictionStore,
+      minEvidenceCount: 2,
+    });
+
+    // Seed 2 overreach calibrations
+    for (let i = 1; i <= 2; i += 1) {
+      predictionStore.savePrediction(
+        makePred(`pred_ov_${i}`, `sess_ov_${i}`, "push to main", `2026-12-20T0${i}:00:00.000Z`, `proj_${i}`),
+      );
+      predictionStore.saveCalibration({
+        id: `cal_ov_${i}`,
+        predictionId: `pred_ov_${i}`,
+        agent: "claude",
+        sessionId: `sess_ov_${i}`,
+        projectKey: `proj_${i}`,
+        predictedDecision: "SUGGEST",
+        predictedText: "push to main",
+        actualUserText: "do not push yet, just run tests",
+        classification: "different_input",
+        editDistance: 0.7,
+        rawEditDistance: 20,
+        substantiveAgreement: false,
+        unnecessaryContinuation: false,
+        overreach: true,
+        editInsight: "scope_or_boundary_pushback: user restricted scope",
+        category: "human_decision_required",
+        recordedAt: `2026-12-20T0${i}:05:00.000Z`,
+      });
+    }
+
+    const firstPass = calibrator.calibrateFromHistory();
+    assert.equal(firstPass.promotedRules.length, 1);
+    const ruleAfterFirst = soulStore.getRule("rule_confirm_before_risky_boundary");
+    assert.ok(ruleAfterFirst);
+    assert.equal(ruleAfterFirst.evidence.length, 2);
+
+    const revCountAfterFirst = db.get<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM soul_revisions WHERE rule_id = ?",
+      ["rule_confirm_before_risky_boundary"],
+    )?.cnt ?? 0;
+
+    // Insert a NEW unrelated calibration (shifts descending order indices!)
+    predictionStore.savePrediction(
+      makePred("pred_unrel", "sess_unrel", "check lint", "2026-12-21T10:00:00.000Z", "proj_3"),
+    );
+    predictionStore.saveCalibration({
+      id: "cal_unrel",
+      predictionId: "pred_unrel",
+      agent: "codex",
+      sessionId: "sess_unrel",
+      projectKey: "proj_3",
+      predictedDecision: "SUGGEST",
+      predictedText: "check lint",
+      actualUserText: "check lint",
+      classification: "adopted_verbatim",
+      editDistance: 0,
+      rawEditDistance: 0,
+      substantiveAgreement: true,
+      unnecessaryContinuation: false,
+      overreach: false,
+      editInsight: null,
+      category: "testing_verification",
+      recordedAt: "2026-12-21T10:01:00.000Z",
+    });
+
+    // Re-running calibrateFromHistory MUST be idempotent: 0 duplicate evidence refs, 0 redundant soul_revisions
+    const secondPass = calibrator.calibrateFromHistory();
+    assert.equal(secondPass.promotedRules.length, 0);
+    const ruleAfterSecond = soulStore.getRule("rule_confirm_before_risky_boundary");
+    assert.ok(ruleAfterSecond);
+    assert.equal(ruleAfterSecond.evidence.length, 2, "Evidence array must not grow with duplicate refs");
+    const revCountAfterSecond = db.get<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM soul_revisions WHERE rule_id = ?",
+      ["rule_confirm_before_risky_boundary"],
+    )?.cnt ?? 0;
+    assert.equal(revCountAfterSecond, revCountAfterFirst, "No redundant soul_revisions should be appended");
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SoulStore SQLite transactional state preserves concurrent rules and manual SOUL.md notes across independent instances", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const db1 = openTabDatabase(dbPath);
+  const db2 = openTabDatabase(dbPath);
+  try {
+    const storeA = new SoulStore({ soulPath, db: db1 });
+    const storeB = new SoulStore({ soulPath, db: db2 });
+
+    // User adds manual notes outside managed markers
+    writeFileSync(
+      soulPath,
+      [
+        "# My Personal SOUL Notes",
+        "Always keep manual notes intact outside markers.",
+        "",
+        "<!-- TAB:SOUL:START -->",
+        "<!-- TAB:SOUL:END -->",
+        "",
+        "## Footer Notes",
+        "Manual footer preserved.",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const ev = (id: string) => [
+      { agent: "claude" as const, sessionId: `s_${id}_1`, messageIndex: 1, projectKey: "p1", timestamp: "2026-12-20T01:00:00.000Z" },
+      { agent: "codex" as const, sessionId: `s_${id}_2`, messageIndex: 2, projectKey: "p2", timestamp: "2026-12-20T02:00:00.000Z" },
+    ];
+
+    // Interleaved mutations from two separate SoulStore instances sharing SQLite
+    storeA.proposeOrApplyRule({
+      id: "rule_a",
+      section: "testing_verification",
+      appliesWhen: "After editing backend",
+      judgment: "Run unit tests first",
+      action: "Suggest unit tests",
+      evidence: ev("a"),
+      timestamp: "2026-12-20T03:00:00.000Z",
+    });
+    storeB.proposeOrApplyRule({
+      id: "rule_b",
+      section: "code_quality",
+      appliesWhen: "Before refactoring",
+      judgment: "Keep diffs minimal",
+      action: "Suggest minimal diff",
+      evidence: ev("b"),
+      timestamp: "2026-12-20T04:00:00.000Z",
+    });
+
+    // Both rules must exist in both instances without lost updates
+    assert.ok(storeA.getRule("rule_a"));
+    assert.ok(storeA.getRule("rule_b"));
+    assert.ok(storeB.getRule("rule_a"));
+    assert.ok(storeB.getRule("rule_b"));
+
+    // Revert rule_b via storeA, then undo via storeB
+    assert.equal(storeA.revertRule("rule_b", "2026-12-20T05:00:00.000Z").applied, true);
+    assert.equal(storeB.getRule("rule_b"), null);
+    const undone = storeB.undoLastChange();
+    assert.equal(undone.undone, true);
+    assert.ok(storeA.getRule("rule_b"));
+
+    // Manual notes outside markers MUST be preserved in SOUL.md
+    const rendered = readFileSync(soulPath, "utf8");
+    assert.ok(rendered.includes("Always keep manual notes intact outside markers."));
+    assert.ok(rendered.includes("Manual footer preserved."));
+    assert.ok(rendered.includes("Run unit tests first"));
+    assert.ok(rendered.includes("Keep diffs minimal"));
+  } finally {
+    db1.close();
+    db2.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

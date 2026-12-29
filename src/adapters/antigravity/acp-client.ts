@@ -809,30 +809,41 @@ export async function runAgyAcpForkPrediction(
     }
 
     const promptUsage = isRecord(promptRaw) ? parseUsageObject(promptRaw.usage) : null;
-    const effectiveUsage = promptUsage ?? latestTokenUsage;
+    const tokenUsage = latestTokenUsage as ReturnType<typeof parseUsageObject>;
+    const baseUsage = promptUsage ?? tokenUsage;
+    const resolvedUsageModel = promptUsage?.model ?? tokenUsage?.model;
+    const effectiveUsage = baseUsage
+      ? {
+          ...baseUsage,
+          ...(resolvedUsageModel ? { model: resolvedUsageModel } : {}),
+        }
+      : null;
     const effectiveModel =
-      effectiveUsage?.model ?? modelCheck.reportedModel ?? params.expectedModel;
+      resolvedUsageModel ?? modelCheck.reportedModel ?? params.expectedModel;
 
-    // Re-audit model if `token_usage` reported a different model ID than expected
-    if (
-      params.expectedModel &&
-      effectiveUsage?.model &&
-      normalizeModelName(effectiveUsage.model) !== normalizeModelName(params.expectedModel)
-    ) {
-      return {
-        rawText: null,
-        toolCallBlocked,
-        stale: false,
-        model: effectiveUsage.model,
-        responseId: forkedSessionId,
-        cacheMetrics: buildAntigravityCacheMetrics(
-          effectiveUsage,
-          latencyMs,
-          false,
-          `Model mismatch during prompt: expected ${params.expectedModel}, ran ${effectiveUsage.model}.`,
-        ),
-        error: `Active model mismatch: parent session uses ${params.expectedModel}, but ACP prompt ran ${effectiveUsage.model}.`,
-      };
+    // Re-audit BOTH `latestTokenUsage.model` and `promptUsage.model` against `expectedModel`
+    // so a `PromptResponse.usage` without `model` can never mask a `token_usage` model mismatch.
+    if (params.expectedModel) {
+      const expectedNorm = normalizeModelName(params.expectedModel);
+      const mismatchedModel = [tokenUsage?.model, promptUsage?.model].find(
+        (m): m is string => Boolean(m && normalizeModelName(m) !== expectedNorm),
+      );
+      if (mismatchedModel) {
+        return {
+          rawText: null,
+          toolCallBlocked,
+          stale: false,
+          model: mismatchedModel,
+          responseId: forkedSessionId,
+          cacheMetrics: buildAntigravityCacheMetrics(
+            effectiveUsage,
+            latencyMs,
+            false,
+            `Model mismatch during prompt: expected ${params.expectedModel}, ran ${mismatchedModel}.`,
+          ),
+          error: `Active model mismatch: parent session uses ${params.expectedModel}, but ACP prompt ran ${mismatchedModel}.`,
+        };
+      }
     }
 
     const cacheMetrics = buildAntigravityCacheMetrics(effectiveUsage, latencyMs, true);

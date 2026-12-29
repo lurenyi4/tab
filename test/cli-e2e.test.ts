@@ -24,12 +24,15 @@ import {
   TabOrchestrator,
   computeWebSocketAccept,
   createDefaultAdapterRegistry,
+  createDefaultConfig,
   createPiRuntimeDeps,
   deriveProjectIdentity,
   handleHookWorkerCommand,
   openTabDatabase,
+  parseClaudeTranscript,
   resolveTabPaths,
   runCli,
+  saveConfig,
   tabPiExtension,
   type AgentAdapter,
   type ClipboardRuntimeDeps,
@@ -40,6 +43,7 @@ import {
   type PiExtensionContext,
   type PiModel,
   type StopEventContext,
+  type TabDatabase,
 } from "../src/index.ts";
 
 const tempDirs: string[] = [];
@@ -1074,7 +1078,8 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
       { env, cwd: repoDir },
     );
     assert.equal(v2Disarm.code, 0);
-    assert.equal(existsSync(paths.disarmPath), true);
+    // Single source of truth: SQLite v2_state only, never writes state/disarm.json sidecar
+    assert.equal(existsSync(paths.disarmPath), false);
 
     const v2StatusAfter = await invokeCli(["v2", "status", "--json"], { env, cwd: repoDir });
     assert.equal(v2StatusAfter.code, 0);
@@ -1109,10 +1114,9 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     assert.ok(helpOut.includes("eval"));
 
     const cliDist = resolve("dist/cli/index.js");
-    if (existsSync(cliDist)) {
-      const distVer = execFileSync(process.execPath, [cliDist, "--version"], { encoding: "utf8" });
-      assert.equal(distVer.trim(), "0.1.0");
-    }
+    assert.ok(existsSync(cliDist), `Expected compiled CLI at ${cliDist} — run npm run build first`);
+    const distVer = execFileSync(process.execPath, [cliDist, "--version"], { encoding: "utf8" });
+    assert.equal(distVer.trim(), "0.1.0");
   });
 
   it("P0-3 regression: 5 consecutive V2 auto-injections respect maxConsecutiveAutoTurns=3, create zero bogus calibration rows, and reset only on authentic human input", async () => {
@@ -1321,7 +1325,7 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     delete env[TAB_PREDICT_BRANCH_ENV];
 
     const cliDist = resolve("dist/cli/index.js");
-    if (!existsSync(cliDist)) return;
+    assert.ok(existsSync(cliDist), `Expected compiled CLI at ${cliDist} — run npm run build first`);
 
     const runDist = (args: string[], extraEnv: NodeJS.ProcessEnv = {}, input?: string) => {
       const proc = spawn(process.execPath, [cliDist, ...args], {
@@ -1373,5 +1377,450 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
       assert.equal(guardBranch.stderr, "", "expected zero stderr on branch PreToolUse guard");
       assert.equal((JSON.parse(guardBranch.stdout) as { decision: string }).decision, "deny");
     })();
+  });
+
+  it("V2 Stop hook sync/async re-sync, SQLite-only disarm/arm, and corrupt config.json fail-open hook safety (multi-process CLI E2E)", async () => {
+    const tabHome = makeTempDir("tab-v2-e2e-home-");
+    const claudeDir = makeTempDir("tab-v2-e2e-claude-");
+    const repoDir = initTempGitRepo("tab-v2-e2e-repo-");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      TAB_HOME: tabHome,
+      CLAUDE_CONFIG_DIR: claudeDir,
+    };
+    delete env[TAB_PREDICT_BRANCH_ENV];
+
+    const cliDist = resolve("dist/cli/index.js");
+    assert.ok(existsSync(cliDist), `Expected compiled CLI at ${cliDist} — run npm run build first`);
+
+    const runDist = (args: string[], input?: string) => {
+      const proc = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", cliDist, ...args], {
+        cwd: repoDir,
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      return new Promise<{ code: number | null; stdout: string; stderr: string }>((res, rej) => {
+        let stdout = "";
+        let stderr = "";
+        proc.stdout.on("data", (d: Buffer) => {
+          stdout += d.toString("utf8");
+        });
+        proc.stderr.on("data", (d: Buffer) => {
+          stderr += d.toString("utf8");
+        });
+        proc.once("error", rej);
+        proc.once("close", (code) => res({ code, stdout, stderr }));
+        if (input !== undefined) proc.stdin.write(input);
+        proc.stdin.end();
+      });
+    };
+
+    // Pre-populate a sibling Stop hook in Claude settings.json
+    const claudeSettingsPath = join(claudeDir, "settings.json");
+    writeFileSync(
+      claudeSettingsPath,
+      JSON.stringify(
+        {
+          hooks: {
+            Stop: [{ hooks: [{ type: "command", command: "echo sibling-stop-hook" }] }],
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    // 1. `tab init` + `tab install claude` with default v2.enabled=false -> Stop hook has async: true
+    assert.equal((await runDist(["init", "--json"])).code, 0);
+    assert.equal((await runDist(["install", "claude", "--json"])).code, 0);
+
+    const readStopHooks = () => {
+      const parsed = JSON.parse(readFileSync(claudeSettingsPath, "utf8")) as {
+        hooks: { Stop: Array<{ hooks: Array<{ command: string; async?: boolean }> }> };
+      };
+      return parsed.hooks.Stop.flatMap((g) => g.hooks);
+    };
+
+    let stopHooks = readStopHooks();
+    assert.ok(stopHooks.some((h) => h.command === "echo sibling-stop-hook"), "Sibling hook must be preserved");
+    const installedTabStop = stopHooks.find((h) => h.command.includes("hook claude stop"));
+    assert.ok(installedTabStop);
+    assert.equal(installedTabStop.async, true, "V1 default install must keep Claude Stop hook async: true");
+
+    // 2. `tab v2 enable --confirm --force --reason ...` re-syncs Claude Stop hook to synchronous (no async: true)
+    const enableRes = await runDist([
+      "v2",
+      "enable",
+      "--confirm",
+      "--force",
+      "--reason",
+      "E2E V2 sync Stop hook test",
+      "--json",
+    ]);
+    assert.equal(enableRes.code, 0, enableRes.stderr);
+    stopHooks = readStopHooks();
+    assert.ok(stopHooks.some((h) => h.command === "echo sibling-stop-hook"), "Sibling hook preserved after v2 enable");
+    const syncedTabStop = stopHooks.find((h) => h.command.includes("hook claude stop"));
+    assert.ok(syncedTabStop);
+    assert.equal(syncedTabStop.async, undefined, "v2 enable must rewrite Claude Stop hook without async: true");
+
+    // 3. `tab v2 disarm` & `tab v2 arm` write ONLY to SQLite v2_state (no state/disarm.json, no config.json mutation)
+    const configPath = join(tabHome, "config.json");
+    const configBeforeDisarm = readFileSync(configPath, "utf8");
+    const disarmRes = await runDist(["v2", "disarm", repoDir, "--reason", "pause project", "--json"]);
+    assert.equal(disarmRes.code, 0, disarmRes.stderr);
+    assert.equal(existsSync(join(tabHome, "state", "disarm.json")), false, "state/disarm.json must not be created");
+    assert.equal(readFileSync(configPath, "utf8"), configBeforeDisarm, "config.json must not be mutated by disarm");
+
+    const armRes = await runDist(["v2", "arm", repoDir, "--json"]);
+    assert.equal(armRes.code, 0, armRes.stderr);
+    assert.equal(readFileSync(configPath, "utf8"), configBeforeDisarm, "config.json must not be mutated by arm");
+
+    // 4. `tab v2 disable` re-syncs Claude Stop hook back to async: true
+    const disableRes = await runDist(["v2", "disable", "--json"]);
+    assert.equal(disableRes.code, 0, disableRes.stderr);
+    stopHooks = readStopHooks();
+    assert.ok(stopHooks.some((h) => h.command === "echo sibling-stop-hook"), "Sibling hook preserved after v2 disable");
+    const revertedTabStop = stopHooks.find((h) => h.command.includes("hook claude stop"));
+    assert.ok(revertedTabStop);
+    assert.equal(revertedTabStop.async, true, "v2 disable must restore Claude Stop hook async: true");
+
+    // 5. Corrupt config.json -> compiled `hook claude stop` fails open (exit 0, `{}` stdout, no config overwrite)
+    const corruptJson = '{"v2": {"enabled": true, BROKEN';
+    writeFileSync(configPath, corruptJson, "utf8");
+    const hookRes = await runDist(
+      ["hook", "claude", "stop"],
+      JSON.stringify({
+        session_id: "sess-corrupt",
+        cwd: repoDir,
+        last_assistant_message: "Done.",
+      }),
+    );
+    assert.equal(hookRes.code, 0, "Hook must fail open with exit 0 on corrupt config.json");
+    assert.equal(hookRes.stdout.trim(), "{}", "Hook must emit {} on corrupt config.json");
+    assert.equal(readFileSync(configPath, "utf8"), corruptJson, "Hook must never overwrite corrupt config.json");
+  });
+
+  it("Cross-process SQLite V2 circuit breakers, session_leases superseding, native-fork compact budget, and cmdIngest project isolation", async () => {
+    const tabHome = makeTempDir("tab-multi-home-");
+    const repoDir = initTempGitRepo("tab-multi-repo-");
+    const foreignRepoDir = initTempGitRepo("tab-multi-foreign-");
+    const env: NodeJS.ProcessEnv = { ...process.env, TAB_HOME: tabHome };
+    const paths = resolveTabPaths(tabHome);
+
+    const cfg = createDefaultConfig();
+    cfg.v2.enabled = true;
+    cfg.v2.maxConsecutiveAutoTurns = 3;
+    cfg.clipboard.mode = "off";
+    saveConfig(cfg, paths);
+
+    const transcriptPath = join(tabHome, "sess-cb.jsonl");
+    const longAssistantReply = `${"Verbose step output ".repeat(500)} FINAL_CHECK: Ready for next step?`;
+    writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          type: "user",
+          uuid: "u-0",
+          timestamp: "2026-12-27T00:00:00.000Z",
+          message: { role: "user", content: "Run module A verification" },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          uuid: "a-0",
+          timestamp: "2026-12-27T00:00:05.000Z",
+          message: { role: "assistant", content: [{ type: "text", text: longAssistantReply }] },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const capturedPrompts: string[] = [];
+    let suggestionText = "Run pnpm test for module A";
+
+    const makeFreshOrchestrator = (db: TabDatabase, delayMs = 0) => {
+      const mockAdapter: AgentAdapter = {
+        id: "claude",
+        capabilities: {
+          agent: "claude",
+          displayName: "Claude Mock",
+          supportsNativeFork: true,
+          supportsToolBlockingWithPrefixIntact: true,
+          exposesCacheTokenMetrics: true,
+          supportsStopHook: true,
+          supportsAsyncStopHook: true,
+          supportsV2ContinuationInject: true,
+          knownCaveats: [],
+        },
+        detect: async () => ({ agent: "claude", installed: true, hookFiles: [], binaryFound: true }),
+        doctor: async () => ({
+          agent: "claude",
+          capabilities: mockAdapter.capabilities,
+          installStatus: { agent: "claude", installed: true, hookFiles: [], binaryFound: true },
+          checks: [],
+          overall: "ready",
+        }),
+        planInstall: async () => ({ agent: "claude", changes: [] }),
+        install: async () => ({ agent: "claude", changes: [] }),
+        uninstall: async () => ({ agent: "claude", changes: [] }),
+        parseStopEvent: () => null,
+        parseTranscript: async (p) => parseClaudeTranscript(p),
+        snapshotSessionFingerprint: async () => "fp-stable",
+        runBranchPrediction: async (req) => {
+          capturedPrompts.push(req.prompt);
+          if (delayMs > 0) {
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+          return {
+            rawText: JSON.stringify({
+              decision: "SUGGEST",
+              suggestion: suggestionText,
+              kind: "verify",
+              confidence: 0.92,
+              reasoning: "Verify module A.",
+            }),
+            toolCallBlocked: false,
+            stale: false,
+            model: "claude-sonnet-4-5",
+            cacheMetrics: {
+              status: "verified_hit",
+              cachedInputTokens: 4000,
+              cacheCreationInputTokens: 0,
+              inputTokens: 500,
+              outputTokens: 30,
+              hitRate: 0.88,
+              prefixConsistent: true,
+              latencyMs: 80,
+              extraCostUsd: 0,
+            },
+          };
+        },
+      };
+      const registry = new AdapterRegistry();
+      registry.register(mockAdapter);
+      return new TabOrchestrator({
+        db,
+        registry,
+        config: cfg,
+        paths,
+        env,
+        clipboard: new ClipboardManager({ config: { mode: "off" }, db }),
+      });
+    };
+
+    // 1. Turn 1 in Process/Instance A -> allowed + verify compact native-fork dialogue budget
+    const db1 = openTabDatabase(paths.dbPath);
+    try {
+      const orch1 = makeFreshOrchestrator(db1);
+      const t1 = await orch1.handleStopEvent(
+        {
+          agent: "claude",
+          sessionId: "sess-cb",
+          cwd: repoDir,
+          turnId: "turn-1",
+          transcriptPath,
+          model: "claude-sonnet-4-5",
+          lastAssistantMessage: longAssistantReply,
+          stopHookActive: false,
+          isSubagent: false,
+          hasBackgroundWork: false,
+          receivedAt: "2026-12-27T00:01:00.000Z",
+        },
+        {
+          syncV2: true,
+          v1ReliabilityOverride: { acknowledged: true, reason: "test" },
+        },
+      );
+      assert.equal(t1.v2Decision?.allowed, true);
+      // Native-fork prompt must enforce compact dialogue budget (much smaller than raw 10k-char assistant reply)
+      assert.ok(capturedPrompts[0] && capturedPrompts[0].length < 8000);
+    } finally {
+      db1.close();
+    }
+
+    // 2. Turn 2 in FRESH Process/Instance B with SAME suggestion & progress -> duplicate_suggestion_circuit_breaker
+    writeFileSync(join(repoDir, "step2.txt"), "progress\n", "utf8");
+    const db2 = openTabDatabase(paths.dbPath);
+    try {
+      const orch2 = makeFreshOrchestrator(db2);
+      const t2 = await orch2.handleStopEvent(
+        {
+          agent: "claude",
+          sessionId: "sess-cb",
+          cwd: repoDir,
+          turnId: "turn-2",
+          transcriptPath,
+          model: "claude-sonnet-4-5",
+          lastAssistantMessage: "Done.",
+          stopHookActive: false,
+          isSubagent: false,
+          hasBackgroundWork: false,
+          receivedAt: "2026-12-27T00:02:00.000Z",
+        },
+        {
+          syncV2: true,
+          v1ReliabilityOverride: { acknowledged: true, reason: "test" },
+        },
+      );
+      assert.equal(t2.v2Decision?.allowed, false);
+      if (t2.v2Decision && !t2.v2Decision.allowed) {
+        assert.equal(t2.v2Decision.reason, "duplicate_suggestion_circuit_breaker");
+      }
+    } finally {
+      db2.close();
+    }
+
+    // 3. Turn 3 in FRESH Process/Instance C with NEW suggestion but SAME workspace progress -> no_progress_circuit_breaker
+    suggestionText = "Run pnpm run typecheck now";
+    const db3 = openTabDatabase(paths.dbPath);
+    try {
+      const orch3 = makeFreshOrchestrator(db3);
+      // First allow one turn with current progress fingerprint
+      const t3a = await orch3.handleStopEvent(
+        {
+          agent: "claude",
+          sessionId: "sess-cb",
+          cwd: repoDir,
+          turnId: "turn-3a",
+          transcriptPath,
+          model: "claude-sonnet-4-5",
+          lastAssistantMessage: "Done 3a.",
+          stopHookActive: false,
+          isSubagent: false,
+          hasBackgroundWork: false,
+          receivedAt: "2026-12-27T00:03:00.000Z",
+        },
+        {
+          syncV2: true,
+          v1ReliabilityOverride: { acknowledged: true, reason: "test" },
+        },
+      );
+      assert.equal(t3a.v2Decision?.allowed, true);
+    } finally {
+      db3.close();
+    }
+
+    suggestionText = "Inspect lint warnings";
+    const db4 = openTabDatabase(paths.dbPath);
+    try {
+      const orch4 = makeFreshOrchestrator(db4);
+      const t3b = await orch4.handleStopEvent(
+        {
+          agent: "claude",
+          sessionId: "sess-cb",
+          cwd: repoDir,
+          turnId: "turn-3b",
+          transcriptPath,
+          model: "claude-sonnet-4-5",
+          lastAssistantMessage: "Done 3b.",
+          stopHookActive: false,
+          isSubagent: false,
+          hasBackgroundWork: false,
+          receivedAt: "2026-12-27T00:04:00.000Z",
+        },
+        {
+          syncV2: true,
+          v1ReliabilityOverride: { acknowledged: true, reason: "test" },
+        },
+      );
+      assert.equal(t3b.v2Decision?.allowed, false);
+      if (t3b.v2Decision && !t3b.v2Decision.allowed) {
+        assert.equal(t3b.v2Decision.reason, "no_progress_circuit_breaker");
+      }
+    } finally {
+      db4.close();
+    }
+
+    // 4. Overlapping worker SQLite session_leases superseding: slow older worker is superseded by newer worker
+    const dbSlow = openTabDatabase(paths.dbPath);
+    const dbFast = openTabDatabase(paths.dbPath);
+    try {
+      const orchSlow = makeFreshOrchestrator(dbSlow, 80);
+      const orchFast = makeFreshOrchestrator(dbFast, 0);
+
+      const slowPromise = orchSlow.handleStopEvent({
+        agent: "claude",
+        sessionId: "sess-overlap",
+        cwd: repoDir,
+        turnId: "overlap-1",
+        transcriptPath,
+        model: "claude-sonnet-4-5",
+        lastAssistantMessage: "Turn 1",
+        stopHookActive: false,
+        isSubagent: false,
+        hasBackgroundWork: false,
+        receivedAt: "2026-12-27T00:05:00.000Z",
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      const fastRes = await orchFast.handleStopEvent({
+        agent: "claude",
+        sessionId: "sess-overlap",
+        cwd: repoDir,
+        turnId: "overlap-2",
+        transcriptPath,
+        model: "claude-sonnet-4-5",
+        lastAssistantMessage: "Turn 2",
+        stopHookActive: false,
+        isSubagent: false,
+        hasBackgroundWork: false,
+        receivedAt: "2026-12-27T00:05:01.000Z",
+      });
+      const slowRes = await slowPromise;
+
+      assert.equal(fastRes.stale, false);
+      assert.equal(slowRes.outcomeStatus, "discarded_stale");
+      assert.equal(slowRes.stale, true);
+    } finally {
+      dbSlow.close();
+      dbFast.close();
+    }
+
+    // 5. `tab ingest --file` explicit file import still works even for a foreign-project transcript
+    const foreignTranscript = join(tabHome, "foreign-explicit.jsonl");
+    writeFileSync(
+      foreignTranscript,
+      [
+        JSON.stringify({
+          type: "user",
+          uuid: "fu-1",
+          cwd: foreignRepoDir,
+          timestamp: "2026-12-27T01:00:00.000Z",
+          message: { role: "user", content: "Explicitly ingested foreign prompt for testing" },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const cliDist = resolve("dist/cli/index.js");
+    const ingestProc = spawn(
+      process.execPath,
+      [
+        "--disable-warning=ExperimentalWarning",
+        cliDist,
+        "ingest",
+        "--agent",
+        "claude",
+        "--file",
+        foreignTranscript,
+        "--json",
+      ],
+      { cwd: repoDir, env, stdio: ["pipe", "pipe", "pipe"] },
+    );
+    const ingestOut = await new Promise<{ code: number | null; stdout: string; stderr: string }>((res, rej) => {
+      let stdout = "";
+      let stderr = "";
+      ingestProc.stdout.on("data", (d: Buffer) => {
+        stdout += d.toString("utf8");
+      });
+      ingestProc.stderr.on("data", (d: Buffer) => {
+        stderr += d.toString("utf8");
+      });
+      ingestProc.once("error", rej);
+      ingestProc.once("close", (code) => res({ code, stdout, stderr }));
+    });
+    assert.equal(ingestOut.code, 0, ingestOut.stderr);
+    const ingestJson = JSON.parse(ingestOut.stdout) as { filesProcessed: number; turnsInserted: number };
+    assert.equal(ingestJson.filesProcessed, 1);
+    assert.equal(ingestJson.turnsInserted, 1);
   });
 });

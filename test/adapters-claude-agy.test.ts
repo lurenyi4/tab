@@ -25,6 +25,7 @@ import {
   AntigravityAdapter,
   ANTIGRAVITY_HOOK_KEY,
   buildAntigravityHookCommand,
+  discoverAntigravityTranscripts,
   evaluateAntigravityPreToolGuard,
   getAntigravityCliDataDir,
   getGeminiConfigDir,
@@ -34,6 +35,8 @@ import {
   resolveAntigravityHooksPath,
   runAgyAcpForkPrediction,
 } from "../src/adapters/antigravity/index.ts";
+import { createDefaultAdapterRegistry } from "../src/adapters/registry.ts";
+import { createDefaultConfig } from "../src/core/index.ts";
 import {
   TAB_PREDICT_BRANCH_ENV,
   TAB_PREDICT_BRANCH_VALUE,
@@ -920,6 +923,40 @@ rl.on("line", (line) => {
       return;
     }
 
+    if (scenario === "prompt_usage_no_model_token_usage_mismatch") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "token_usage",
+            model: "wrong-routed-model",
+            usage: {
+              totalTokens: 15100,
+              inputTokens: 15000,
+              outputTokens: 100,
+              cachedReadTokens: 12000
+            }
+          }
+        }
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 15000,
+            outputTokens: 60,
+            cachedReadTokens: 12000,
+            totalTokens: 15060
+          }
+        }
+      });
+      return;
+    }
+
     if (scenario === "unverified_no_usage") {
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       return;
@@ -1583,6 +1620,78 @@ describe("Claude & Antigravity verifier regression tests (P1-2, P1-3, P1-6)", ()
       }),
       "/tmp/custom-agy-data",
     );
+  });
+
+  it("Security & Trust Boundaries: fail-closed Antigravity discovery, ACP token_usage model audit, maxUncachedTokensGuard wiring, and shell quoting", async () => {
+    // 1. Fail-closed discoverAntigravityTranscripts when history.jsonl is missing or has 0 matches
+    const agyDataDir = makeTempDir("tab-agy-failclosed-");
+    const convDir = join(agyDataDir, "conversations");
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(join(convDir, "foreign-conv.pb"), Buffer.from("fake-pb"));
+
+    // No history.jsonl -> MUST return [] when projectRoot is set
+    assert.deepEqual(
+      await discoverAntigravityTranscripts({ dataDir: agyDataDir, projectRoot: "/workspace/my-project" }),
+      [],
+    );
+
+    // history.jsonl exists but has only a foreign project -> MUST return []
+    writeFileSync(
+      join(agyDataDir, "history.jsonl"),
+      `${JSON.stringify({ conversationId: "foreign-conv", cwd: "/workspace/other-project" })}\n`,
+      "utf8",
+    );
+    assert.deepEqual(
+      await discoverAntigravityTranscripts({ dataDir: agyDataDir, projectRoot: "/workspace/my-project" }),
+      [],
+    );
+
+    // 2. ACP model audit rejects when PromptResponse.usage omits model while token_usage reports mismatched model
+    const mockDir = makeTempDir("tab-agy-audit-");
+    const mockScript = createMockAcpServerScript(mockDir);
+    const mismatchRes = await runAgyAcpForkPrediction({
+      binary: "agy",
+      sessionId: "conv-audit",
+      cwd: mockDir,
+      prompt: "predict",
+      expectedModel: "gemini-4-neon",
+      timeoutMs: 10_000,
+      spawnProcess: makeMockAcpSpawner(
+        mockScript,
+        "prompt_usage_no_model_token_usage_mismatch",
+        join(mockDir, "audit.jsonl"),
+      ),
+    });
+    assert.equal(mismatchRes.rawText, null);
+    assert.equal(mismatchRes.cacheMetrics.prefixConsistent, false);
+    assert.match(mismatchRes.error ?? "", /model mismatch/i);
+
+    // 3. createDefaultAdapterRegistry forwards config.prediction.maxUncachedTokensGuard into AntigravityAdapter
+    const cfg = createDefaultConfig();
+    cfg.prediction.maxUncachedTokensGuard = 12_345;
+    const registry = createDefaultAdapterRegistry({ env: { HOME: mockDir }, config: cfg });
+    const agyAdapter = registry.get("antigravity") as AntigravityAdapter;
+    const guardRes = await agyAdapter.runBranchPrediction({
+      session: {
+        agent: "antigravity",
+        sessionId: "conv-guard",
+        cwd: mockDir,
+        projectKey: "proj1",
+        projectRoot: mockDir,
+      },
+      prompt: "predict",
+      timeoutMs: 5000,
+      runtimeHandle: { contextUsedTokens: 20_000 },
+    });
+    assert.equal(guardRes.rawText, null);
+    assert.match(guardRes.error ?? "", /12345/);
+
+    // 4. Shell quoting in Claude & Antigravity installers escapes $, backticks, quotes, spaces
+    const riskyBin = '/opt/$HOME/tab`id`/"bin"/index.js';
+    const claudeCmd = buildClaudeHookCommand(riskyBin, ["hook", "claude", "stop"]);
+    const agyCmd = buildAntigravityHookCommand(riskyBin, ["hook", "antigravity", "stop"]);
+    assert.ok(claudeCmd.includes('"/opt/\\$HOME/tab\\`id\\`/\\"bin\\"/index.js"'));
+    assert.ok(agyCmd.includes('"/opt/\\$HOME/tab\\`id\\`/\\"bin\\"/index.js"'));
   });
 });
 

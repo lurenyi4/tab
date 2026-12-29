@@ -6,6 +6,7 @@
  * custom `AgentAdapter` implementations via `register()`.
  */
 
+import type { TabConfig } from "../core/index.ts";
 import type {
   AdapterDoctorReport,
   AgentAdapter,
@@ -33,6 +34,8 @@ export interface DefaultAdapterRegistryOptions {
   pi?: PiAdapterOptions;
   claude?: ClaudeAdapterOptions;
   antigravity?: AntigravityAdapterOptions;
+  /** Optional loaded user configuration (wires e.g. `prediction.maxUncachedTokensGuard`). */
+  config?: TabConfig;
   /** Shared environment passed to all default adapters unless overridden per adapter. */
   env?: NodeJS.ProcessEnv;
 }
@@ -115,10 +118,21 @@ export function createDefaultAdapterRegistry(
     } as T;
   };
 
+  const antigravityOpts: AntigravityAdapterOptions | undefined =
+    options.antigravity || sharedEnv || options.config
+      ? {
+          ...(sharedEnv ? { env: sharedEnv } : {}),
+          ...(options.config
+            ? { maxUnverifiedForkContextTokens: options.config.prediction.maxUncachedTokensGuard }
+            : {}),
+          ...(options.antigravity ?? {}),
+        }
+      : undefined;
+
   return new AdapterRegistry([
     new CodexAdapter(withEnv(options.codex)),
     new PiAdapter(withEnv(options.pi)),
     new ClaudeAdapter(withEnv(options.claude)),
-    new AntigravityAdapter(withEnv(options.antigravity)),
+    new AntigravityAdapter(antigravityOpts),
   ]);
 }

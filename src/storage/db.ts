@@ -300,12 +300,53 @@ const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 2,
+    name: "session_leases_soul_state_clipboard_owner_and_unique_telemetry",
+    sql: `
+      CREATE TABLE IF NOT EXISTS session_leases (
+        agent TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        owner_pid INTEGER NOT NULL,
+        lease_token TEXT NOT NULL,
+        acquired_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        PRIMARY KEY (agent, session_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_session_leases_expires
+        ON session_leases(expires_at);
+
+      CREATE TABLE IF NOT EXISTS soul_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        revision INTEGER NOT NULL,
+        rules_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS clipboard_owner (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        state_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      DELETE FROM cache_telemetry
+      WHERE id NOT IN (
+        SELECT MAX(id) FROM cache_telemetry GROUP BY prediction_id
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cache_telemetry_prediction_id
+        ON cache_telemetry(prediction_id);
+    `,
+  },
 ];
 
 export class TabDatabase {
   readonly path: string;
   readonly db: DatabaseSync;
   private closed = false;
+  private transactionDepth = 0;
 
   constructor(dbPath: string = resolveTabPaths().dbPath) {
     this.path = dbPath;
@@ -388,18 +429,35 @@ export class TabDatabase {
   }
 
   transaction<T>(fn: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
+    const depth = this.transactionDepth;
+    if (depth === 0) {
+      this.db.exec("BEGIN IMMEDIATE");
+    } else {
+      this.db.exec(`SAVEPOINT tab_sp_${depth}`);
+    }
+    this.transactionDepth += 1;
     try {
       const value = fn();
-      this.db.exec("COMMIT");
+      if (depth === 0) {
+        this.db.exec("COMMIT");
+      } else {
+        this.db.exec(`RELEASE SAVEPOINT tab_sp_${depth}`);
+      }
       return value;
     } catch (err) {
       try {
-        this.db.exec("ROLLBACK");
+        if (depth === 0) {
+          this.db.exec("ROLLBACK");
+        } else {
+          this.db.exec(`ROLLBACK TO SAVEPOINT tab_sp_${depth}`);
+          this.db.exec(`RELEASE SAVEPOINT tab_sp_${depth}`);
+        }
       } catch {
         // Ignore rollback failure when transaction is already aborted
       }
       throw err;
+    } finally {
+      this.transactionDepth = depth;
     }
   }
 

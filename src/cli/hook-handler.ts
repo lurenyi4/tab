@@ -208,7 +208,7 @@ export async function handleStopHookCommand(
       };
     }
 
-    const registry = options.registry ?? createDefaultAdapterRegistry({ env });
+    const registry = options.registry ?? createDefaultAdapterRegistry({ env, config });
     const adapter = registry.get(options.agent);
     if (!adapter) {
       return {
@@ -412,7 +412,7 @@ export async function handleHookWorkerCommand(
 
     const paths = options.paths ?? resolveTabPaths(undefined, env);
     const config = options.config ?? loadConfig(paths);
-    const registry = options.registry ?? createDefaultAdapterRegistry({ env });
+    const registry = options.registry ?? createDefaultAdapterRegistry({ env, config });
     const adapter = registry.get(options.agent);
     if (!adapter) {
       return { exitCode: 0, skippedReason: `unknown_adapter:${options.agent}` };

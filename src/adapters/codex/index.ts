@@ -127,8 +127,9 @@ export const CODEX_ADAPTER_CAPABILITIES: Readonly<AdapterCapabilities> = Object.
   exposesCacheTokenMetrics: true,
   supportsStopHook: true,
   supportsAsyncStopHook: true,
-  supportsV2ContinuationInject: true,
+  supportsV2ContinuationInject: false,
   knownCaveats: [
+    "Codex runs synchronous Stop hooks BEFORE TurnComplete while thread/sample requires allowInProgressTurn: false; therefore Codex Stop hooks stay async: true and V2 continuation injection is unsupported (supportsV2ContinuationInject: false).",
     "thread/sample is an experimental Codex app-server RPC (requires capabilities.experimentalApi: true) and requires the parent thread to be loaded in the shared local daemon.",
     "Sessions launched in embedded/--no-daemon mode hold an exclusive thread writer lock under $CODEX_HOME/thread-writer-locks/; tab honestly abstains instead of switching models or executing tools via codex exec fork.",
     "Live provider KV-Cache hit rates depend on prompt length, TTL, and upstream provider support; tab reports only real returned cachedInputTokens.",

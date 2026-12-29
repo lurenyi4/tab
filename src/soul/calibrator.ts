@@ -450,7 +450,11 @@ export class SoulCalibrator {
     }
 
     // 2. Scan calibration edit deltas (ONLY `adopted_edited` or `different_input` — NEVER `adopted_verbatim`!)
-    let syntheticCalIndex = 100_000;
+    // Use an immutable numeric key derived from `cal.id` so inserting new calibrations
+    // never shifts prior evidence keys or creates duplicate evidence / soul_revisions.
+    const stableCalibrationMessageIndex = (calId: string): number =>
+      1_000_000 + (Number.parseInt(sha256(`cal:${calId}`).slice(0, 8), 16) % 1_000_000_000);
+
     for (const cal of calibrations) {
       if (
         cal.classification === "adopted_verbatim" ||
@@ -465,7 +469,7 @@ export class SoulCalibrator {
         continue;
       }
 
-      syntheticCalIndex++;
+      const calMessageIndex = stableCalibrationMessageIndex(cal.id);
       for (const tpl of SIGNAL_TEMPLATES) {
         const insightMatch =
           Boolean(tpl.editInsightPrefix && cal.editInsight?.startsWith(tpl.editInsightPrefix));
@@ -475,7 +479,7 @@ export class SoulCalibrator {
             {
               agent: cal.agent,
               sessionId: cal.sessionId,
-              messageIndex: syntheticCalIndex,
+              messageIndex: calMessageIndex,
               projectKey: cal.projectKey,
               timestamp: cal.recordedAt,
               excerpt: cal.actualUserText.slice(0, 140),

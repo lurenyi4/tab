@@ -532,11 +532,13 @@ export async function writeToClipboardBackend(
     if (backend === "xclip") {
       const res = await deps.runCommand(
         "xclip",
-        ["-selection", "clipboard", "-i"],
+        ["-selection", "clipboard", "-i", "-quiet"],
         {
           input: text,
-          // MUST ignore stdout/stderr so xclip's background owner daemon never hangs Node!
+          // Run detached in foreground (`-quiet`) with stdio ignored so Node never hangs
+          // AND we record `ownerPid` to detect when another X11 app claims the selection.
           stdio: "ignore_outputs",
+          detached: true,
           timeoutMs: 1500,
           env: deps.env,
         },
@@ -549,10 +551,13 @@ export async function writeToClipboardBackend(
     if (backend === "xsel") {
       const res = await deps.runCommand(
         "xsel",
-        ["--clipboard", "--input"],
+        ["--clipboard", "--input", "--nodetach"],
         {
           input: text,
+          // Run detached in foreground (`--nodetach`) with stdio ignored so `ownerPid`
+          // tracks X11 selection ownership cleanly.
           stdio: "ignore_outputs",
+          detached: true,
           timeoutMs: 1500,
           env: deps.env,
         },

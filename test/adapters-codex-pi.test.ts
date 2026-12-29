@@ -4,11 +4,14 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
+import { zstdCompressSync } from "node:zlib";
 import {
+  CODEX_ADAPTER_CAPABILITIES,
   CodexAdapter,
   buildCodexHookCommand,
   computeWebSocketAccept,
   detectCodexWriterLock,
+  discoverCodexTranscripts,
   parseCodexTranscript,
   resolveCodexControlSocketPath,
   resolveCodexHome,
@@ -17,6 +20,7 @@ import {
   PiAdapter,
   tabPiExtension,
   buildPiSideStreamOptions,
+  discoverPiTranscripts,
   encodePiSessionDirName,
   parsePiTranscript,
   resolvePiAgentDir,
@@ -1718,6 +1722,132 @@ describe("Codex & Pi Adapter Regression Suite (P0-1, P0-2, P1-2, P1-3, P1-6)", (
     assert.equal(resolveCodexHome(winEnv), "/tmp/isolated-win-home/.codex");
     assert.equal(resolvePiAgentDir(winEnv), "/tmp/isolated-win-home/.pi/agent");
     assert.equal(resolvePiSessionsDir(winEnv), "/tmp/isolated-win-home/.pi/agent/sessions");
+  });
+
+  it("Security & V2 Hardening: fail-closed Codex/Pi discovery (.jsonl.zst), Codex V2 capability=false, shell quoting, and Pi agent_before_settle abort", async () => {
+    // 1. Codex fail-closed discovery including .jsonl.zst
+    const codexHome = createTempDir("tab-codex-failclosed-");
+    const sessDir = join(codexHome, "sessions", "2026", "12", "20");
+    mkdirSync(sessDir, { recursive: true });
+    const targetProject = join(codexHome, "proj-target");
+    const foreignProject = join(codexHome, "proj-foreign");
+    mkdirSync(targetProject, { recursive: true });
+    mkdirSync(foreignProject, { recursive: true });
+
+    // Missing cwd -> MUST be excluded
+    writeFileSync(
+      join(sessDir, "rollout-missing-cwd.jsonl"),
+      `${JSON.stringify({ type: "session_meta", payload: { id: "s1" } })}\n`,
+      "utf8",
+    );
+    // Foreign .jsonl.zst -> MUST be excluded
+    writeFileSync(
+      join(sessDir, "rollout-foreign.jsonl.zst"),
+      zstdCompressSync(
+        Buffer.from(`${JSON.stringify({ type: "session_meta", payload: { id: "s2", cwd: foreignProject } })}\n`),
+      ),
+    );
+    // Corrupt/unreadable .jsonl.zst -> MUST be excluded (fail closed)
+    writeFileSync(join(sessDir, "rollout-corrupt.jsonl.zst"), Buffer.from("not-valid-zstd-bytes"));
+    // Matching .jsonl.zst -> MUST be included
+    const matchingZst = join(sessDir, "rollout-match.jsonl.zst");
+    writeFileSync(
+      matchingZst,
+      zstdCompressSync(
+        Buffer.from(`${JSON.stringify({ type: "session_meta", payload: { id: "s3", cwd: targetProject } })}\n`),
+      ),
+    );
+
+    const codexDiscovered = await discoverCodexTranscripts({ codexHome, projectRoot: targetProject });
+    assert.deepEqual(codexDiscovered, [matchingZst]);
+
+    // 2. Pi fail-closed discovery when session header lacks cwd
+    const piDir = createTempDir("tab-pi-failclosed-");
+    const piSessions = join(piDir, "sessions", "unknown-dir");
+    mkdirSync(piSessions, { recursive: true });
+    writeFileSync(
+      join(piSessions, "no-cwd.jsonl"),
+      `${JSON.stringify({ type: "session", id: "pi-1" })}\n`,
+      "utf8",
+    );
+    const matchingPi = join(piSessions, "match.jsonl");
+    writeFileSync(
+      matchingPi,
+      `${JSON.stringify({ type: "session", id: "pi-2", cwd: targetProject })}\n`,
+      "utf8",
+    );
+    assert.deepEqual(
+      await discoverPiTranscripts({ sessionsDir: join(piDir, "sessions"), projectRoot: targetProject }),
+      [matchingPi],
+    );
+
+    // 3. Codex V2 capability is false & installer quotes metacharacters
+    assert.equal(CODEX_ADAPTER_CAPABILITIES.supportsV2ContinuationInject, false);
+    const riskyBin = '/opt/$HOME/tab`id`/"bin"/index.js';
+    assert.ok(
+      buildCodexHookCommand(riskyBin).includes(
+        '"/opt/\\$HOME/tab\\`id\\`/\\"bin\\"/index.js"',
+      ),
+    );
+
+    // 4. Pi agent_before_settle registers activeMutationController and aborts it on input & session_shutdown
+    const handlers = new Map<string, PiEventHandler[]>();
+    const mockPi: PiExtensionAPI = {
+      on(event: string, handler: PiEventHandler) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+    };
+
+    const observedSignals: AbortSignal[] = [];
+    let releasePredict!: () => void;
+    tabPiExtension(mockPi, {
+      disableDefaultBootstrap: true,
+      v2Gate: async (_event, _ctx, handle) => {
+        observedSignals.push(handle.mutationController.signal);
+        await new Promise<void>((resolve) => {
+          releasePredict = resolve;
+          handle.mutationController.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { approved: true, prompt: "Run tests" };
+      },
+    });
+
+    const ctx = {
+      cwd: targetProject,
+      model: { id: "claude-sonnet-4-6", provider: "anthropic" },
+      sessionManager: {
+        getSessionId: () => "pi-abort-sess",
+        getLeafId: () => "leaf-1",
+        getBranch: () => [],
+      },
+    } as unknown as PiExtensionContext;
+
+    const settleHandler = handlers.get("agent_before_settle")?.[0];
+    const inputHandler = handlers.get("input")?.[0];
+    const shutdownHandler = handlers.get("session_shutdown")?.[0];
+    assert.ok(settleHandler && inputHandler && shutdownHandler);
+
+    // Trigger agent_before_settle, then fire `input` mid-flight -> signal must abort
+    const p1 = settleHandler({ outcome: "completed", entries: [] }, ctx);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(observedSignals.length, 1);
+    assert.equal(observedSignals[0]?.aborted, false);
+    await inputHandler({ text: "human typed", source: "interactive" }, ctx);
+    assert.equal(observedSignals[0]?.aborted, true);
+    releasePredict();
+    await p1;
+
+    // Trigger agent_before_settle again, then fire `session_shutdown` mid-flight -> signal must abort
+    const p2 = settleHandler({ outcome: "completed", entries: [] }, ctx);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(observedSignals.length, 2);
+    assert.equal(observedSignals[1]?.aborted, false);
+    await shutdownHandler({}, ctx);
+    assert.equal(observedSignals[1]?.aborted, true);
+    releasePredict();
+    await p2;
   });
 });
 

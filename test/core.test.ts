@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -13,6 +13,7 @@ import {
   checkGatedActions,
   classifyUserInputForLearning,
   collectObjectiveProjectState,
+  ConfigLoadError,
   createDefaultConfig,
   deriveProjectIdentity,
   estimateTokens,
@@ -21,6 +22,7 @@ import {
   isHumanAuthoredProvenance,
   loadConfig,
   normalizeConfig,
+  quotePosixShellArg,
   redactSecrets,
   resolveTabPaths,
   sanitizeSingleLine,
@@ -267,4 +269,49 @@ test("token estimation and explicit truncation markers behave deterministically"
   assert.equal(TAB_PREDICT_BRANCH_ENV, "TAB_PREDICT_BRANCH");
   assert.equal(isPredictionBranchProcess({ TAB_PREDICT_BRANCH: "1" }), true);
   assert.equal(isPredictionBranchProcess({ TAB_PREDICT_BRANCH: "0" }), false);
+});
+
+test("loadConfig returns defaults only on ENOENT and throws ConfigLoadError on corrupt JSON or read errors without mutating file", () => {
+  const dir = makeTempDir("tab-config-err-");
+  try {
+    const paths = resolveTabPaths(dir);
+
+    // 1. Missing config.json -> ENOENT -> defaults returned cleanly
+    const defaults = loadConfig(paths);
+    assert.equal(defaults.v2.enabled, false);
+
+    // 2. Corrupt JSON -> throws ConfigLoadError and leaves file intact
+    const corruptContent = '{"v2": {"enabled": true, broken_json';
+    writeFileSync(paths.configPath, corruptContent, "utf8");
+    assert.throws(
+      () => loadConfig(paths),
+      (err: unknown) => {
+        assert.ok(err instanceof ConfigLoadError);
+        assert.equal(err.configPath, paths.configPath);
+        assert.ok(err.cause !== undefined);
+        return true;
+      },
+    );
+    assert.equal(readFileSync(paths.configPath, "utf8"), corruptContent);
+
+    // 3. Non-ENOENT read error (directory at configPath) -> throws ConfigLoadError
+    rmSync(paths.configPath, { force: true });
+    mkdirSync(paths.configPath, { recursive: true });
+    assert.throws(
+      () => loadConfig(paths),
+      (err: unknown) => err instanceof ConfigLoadError && err.configPath === paths.configPath,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("quotePosixShellArg neutralizes shell metacharacters ($, backticks, quotes, backslashes, spaces)", () => {
+  const raw = '/tmp/$HOME/dir`id`/"quoted"\\end';
+  const quoted = quotePosixShellArg(raw);
+  assert.equal(quoted, '"/tmp/\\$HOME/dir\\`id\\`/\\"quoted\\"\\\\end"');
+
+  // Verify POSIX /bin/sh evaluates the quoted argument literally without command substitution
+  const echoed = execFileSync("/bin/sh", ["-c", `printf '%s' ${quoted}`], { encoding: "utf8" });
+  assert.equal(echoed, raw);
 });
