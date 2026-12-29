@@ -85,6 +85,197 @@ export const TRUST_TIER_BOUNDARY_INSTRUCTIONS = `[TRUST TIERS & PROMPT-INJECTION
 const STATIC_HEADER = `${STATIC_PREDICTION_INSTRUCTIONS}\n\n${TRUST_TIER_BOUNDARY_INSTRUCTIONS}`;
 
 /**
+ * Normalize text to strict LF line endings and strip trailing per-line spaces
+ * so cacheable prefixes are byte-identical across platforms and editors.
+ */
+export function normalizePrefixText(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/g, ""))
+    .join("\n")
+    .trim();
+}
+
+const VOLATILE_PREFIX_PATTERNS: ReadonlyArray<{ name: string; pattern: RegExp }> = [
+  {
+    name: "iso_timestamp",
+    pattern: /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b/,
+  },
+  {
+    name: "uuid_v4",
+    pattern: /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/i,
+  },
+  {
+    name: "epoch_ms_timestamp",
+    pattern: /\b1[6-9]\d{11}\b/,
+  },
+  {
+    name: "crlf_line_ending",
+    pattern: /\r/,
+  },
+  {
+    name: "trailing_line_whitespace",
+    pattern: /[ \t]+$/m,
+  },
+  {
+    name: "ephemeral_temp_path",
+    pattern: /(?:\/tmp\/|\/var\/folders\/|C:\\Temp\\)[^\s`'")]+/i,
+  },
+];
+
+/**
+ * Audit a cacheable prefix string for volatile tokens or formatting drift
+ * (ISO timestamps, UUIDs, CRLF, trailing whitespace, ephemeral temp paths).
+ * Returns an empty array when the prefix is strictly byte-stable.
+ */
+export function detectVolatilePrefixLeaks(prefix: string): string[] {
+  const violations: string[] = [];
+  for (const { name, pattern } of VOLATILE_PREFIX_PATTERNS) {
+    if (pattern.test(prefix)) {
+      violations.push(name);
+    }
+  }
+  return violations;
+}
+
+/**
+ * Compute exact UTF-8 shared byte prefix length between two prompts.
+ */
+export function computeSharedBytePrefix(a: string, b: string): {
+  sharedBytes: number;
+  aBytes: number;
+  bBytes: number;
+  ratioOfShorter: number;
+} {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  const minLen = Math.min(bufA.length, bufB.length);
+  let shared = 0;
+  while (shared < minLen && bufA[shared] === bufB[shared]) {
+    shared++;
+  }
+  return {
+    sharedBytes: shared,
+    aBytes: bufA.length,
+    bBytes: bufB.length,
+    ratioOfShorter: minLen > 0 ? Number((shared / minLen).toFixed(6)) : 1,
+  };
+}
+
+export interface PrefixStabilityReport {
+  stable: boolean;
+  turnCount: number;
+  staticInstructionHash: string;
+  cacheablePrefixHashes: string[];
+  /** Number of unique cacheable prefix hashes observed across turns (1 = strictly byte-stable). */
+  uniquePrefixHashCount: number;
+  /** Minimum shared UTF-8 byte prefix length across all consecutive turn pairs. */
+  minSharedPrefixBytes: number;
+  /** Expected cacheable prefix UTF-8 byte length (from turn 1). */
+  expectedPrefixBytes: number;
+  /** Ratio of `minSharedPrefixBytes / expectedPrefixBytes` clamped to [0, 1]. */
+  prefixByteMatchRatio: number;
+  /** Estimated tokens covered by the shared byte-identical prefix. */
+  estimatedSharedPrefixTokens: number;
+  /** Volatile leak violations detected inside any turn's cacheable prefix. */
+  volatileViolations: Array<{ turnIndex: number; violations: string[] }>;
+}
+
+/**
+ * Verify byte-for-byte prefix stability across a sequence of multi-turn
+ * `BuiltPredictionSuffix` objects (or raw prompt strings).
+ */
+export function verifyPrefixStability(
+  turns: readonly (BuiltPredictionSuffix | string)[],
+): PrefixStabilityReport {
+  const staticInstructionHash = computeStaticInstructionHash();
+  if (turns.length === 0) {
+    return {
+      stable: true,
+      turnCount: 0,
+      staticInstructionHash,
+      cacheablePrefixHashes: [],
+      uniquePrefixHashCount: 0,
+      minSharedPrefixBytes: 0,
+      expectedPrefixBytes: 0,
+      prefixByteMatchRatio: 1,
+      estimatedSharedPrefixTokens: 0,
+      volatileViolations: [],
+    };
+  }
+
+  const normalized = turns.map((entry) => {
+    if (typeof entry === "string") {
+      const boundary = Math.min(entry.length, STATIC_HEADER.length);
+      const prefix = entry.slice(0, boundary);
+      return {
+        prompt: entry,
+        prefix,
+        prefixHash: sha256(prefix),
+        prefixBytes: Buffer.byteLength(prefix, "utf8"),
+        violations: detectVolatilePrefixLeaks(prefix),
+      };
+    }
+    const prefix = entry.prompt.slice(0, entry.prefixBoundaryOffset);
+    return {
+      prompt: entry.prompt,
+      prefix,
+      prefixHash: entry.cacheablePrefixHash,
+      prefixBytes: entry.cacheablePrefixByteLength,
+      violations: entry.volatilePrefixViolations,
+    };
+  });
+
+  const hashes = normalized.map((n) => n.prefixHash);
+  const uniqueHashes = new Set(hashes);
+  const expectedPrefixBytes = Math.max(...normalized.map((n) => n.prefixBytes));
+
+  let minSharedPrefixBytes = Buffer.byteLength(normalized[0]!.prompt, "utf8");
+  for (let i = 1; i < normalized.length; i++) {
+    const shared = computeSharedBytePrefix(normalized[i - 1]!.prompt, normalized[i]!.prompt);
+    if (shared.sharedBytes < minSharedPrefixBytes) {
+      minSharedPrefixBytes = shared.sharedBytes;
+    }
+  }
+
+  const effectiveShared = Math.min(minSharedPrefixBytes, expectedPrefixBytes);
+  const prefixByteMatchRatio =
+    expectedPrefixBytes > 0
+      ? Number(Math.min(1, effectiveShared / expectedPrefixBytes).toFixed(6))
+      : 1;
+
+  const sharedPrefixText = Buffer.from(normalized[0]!.prompt, "utf8")
+    .subarray(0, minSharedPrefixBytes)
+    .toString("utf8");
+
+  const volatileViolations: Array<{ turnIndex: number; violations: string[] }> = [];
+  for (let i = 0; i < normalized.length; i++) {
+    if (normalized[i]!.violations.length > 0) {
+      volatileViolations.push({ turnIndex: i, violations: normalized[i]!.violations });
+    }
+  }
+
+  const stable =
+    uniqueHashes.size === 1 &&
+    prefixByteMatchRatio === 1 &&
+    volatileViolations.length === 0;
+
+  return {
+    stable,
+    turnCount: normalized.length,
+    staticInstructionHash,
+    cacheablePrefixHashes: hashes,
+    uniquePrefixHashCount: uniqueHashes.size,
+    minSharedPrefixBytes,
+    expectedPrefixBytes,
+    prefixByteMatchRatio,
+    estimatedSharedPrefixTokens: estimateTokens(sharedPrefixText),
+    volatileViolations,
+  };
+}
+
+/**
  * Compute a deterministic SHA-256 hash of the invariant static instruction
  * header (Sections 1 & 2). Used in tests and telemetry to verify prefix stability.
  */
@@ -134,6 +325,14 @@ export interface BuiltPredictionSuffix {
   prompt: string;
   /** Deterministic SHA-256 hash of the static instruction + trust-tier header. */
   staticInstructionHash: string;
+  /** Deterministic SHA-256 hash of the full cacheable prefix (Sections 1-2, plus Section 3 SOUL.md when present). */
+  cacheablePrefixHash: string;
+  /** UTF-8 byte length of the cacheable prefix strictly before per-turn dynamic sections. */
+  cacheablePrefixByteLength: number;
+  /** Character offset in `prompt` where dynamic per-turn content begins. */
+  prefixBoundaryOffset: number;
+  /** Volatile leak violations detected in the cacheable prefix (empty when strictly byte-stable). */
+  volatilePrefixViolations: string[];
   /** CJK-aware estimated tokens for the entire suffix. */
   estimatedTokens: number;
   /** Total character length of `prompt`. */
@@ -186,13 +385,13 @@ export function formatObjectiveProjectState(
     );
 
     if (state.stagedFiles.length > 0) {
-      lines.push(`stagedFiles: ${state.stagedFiles.join(", ")}`);
+      lines.push(`stagedFiles: ${[...state.stagedFiles].sort().join(", ")}`);
     }
     if (state.unstagedFiles.length > 0) {
-      lines.push(`unstagedFiles: ${state.unstagedFiles.join(", ")}`);
+      lines.push(`unstagedFiles: ${[...state.unstagedFiles].sort().join(", ")}`);
     }
     if (state.untrackedFiles.length > 0) {
-      lines.push(`untrackedFiles: ${state.untrackedFiles.join(", ")}`);
+      lines.push(`untrackedFiles: ${[...state.untrackedFiles].sort().join(", ")}`);
     }
     if (state.filesTruncated) {
       lines.push("filesNote: file lists reached per-group cap (counts above are exact).");
@@ -273,15 +472,15 @@ export function buildPredictionSuffix(input: BuildPredictionSuffixInput): BuiltP
   const truncatedSections = new Set<SuffixSectionName>();
   const droppedSections: SuffixSectionName[] = [];
 
-  // Section 3: [SOUL.md Global User Preferences] (semi-static, optional)
-  const trimmedSoul = input.soulPack ? redactSecrets(input.soulPack.trim()) : "";
+  // Section 3: [SOUL.md Global User Preferences] (semi-static, byte-normalized, optional)
+  const trimmedSoul = input.soulPack ? normalizePrefixText(redactSecrets(input.soulPack)) : "";
   if (trimmedSoul.length > 0) {
     const soulTrunc = truncateToTokenBudget(trimmedSoul, soulMaxTokens, "head");
     if (soulTrunc.truncated) truncatedSections.add("soulPreferences");
     blocks.push({
       name: "soulPreferences",
       heading: "[SOUL.md Global User Preferences]",
-      body: soulTrunc.text,
+      body: normalizePrefixText(soulTrunc.text),
       untrusted: false,
       truncated: soulTrunc.truncated,
     });
@@ -389,9 +588,24 @@ export function buildPredictionSuffix(input: BuildPredictionSuffixInput): BuiltP
     ...blocks.map((b) => b.name),
   ];
 
+  // Cacheable prefix spans Sections 1 & 2, plus Section 3 (`soulPreferences`) when present.
+  // All per-turn dynamic sections (4..6) are strictly isolated after `prefixBoundaryOffset`.
+  const soulBlock = blocks[0]?.name === "soulPreferences" ? blocks[0] : null;
+  const cacheablePrefix = soulBlock
+    ? `${STATIC_HEADER}\n\n${renderDynamicBlock(soulBlock)}`
+    : STATIC_HEADER;
+  const prefixBoundaryOffset = cacheablePrefix.length;
+  const cacheablePrefixHash = sha256(cacheablePrefix);
+  const cacheablePrefixByteLength = Buffer.byteLength(cacheablePrefix, "utf8");
+  const volatilePrefixViolations = detectVolatilePrefixLeaks(cacheablePrefix);
+
   return {
     prompt,
     staticInstructionHash: computeStaticInstructionHash(),
+    cacheablePrefixHash,
+    cacheablePrefixByteLength,
+    prefixBoundaryOffset,
+    volatilePrefixViolations,
     estimatedTokens: estimateTokens(prompt),
     charCount: prompt.length,
     includedSections,

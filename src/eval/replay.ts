@@ -40,6 +40,12 @@ import {
   type ReplayPredictorInput,
   type ReplayTurnSample,
 } from "./baselines.ts";
+import {
+  analyzeFailureTaxonomy,
+  DEFAULT_MIN_TASKS_FOR_SYSTEMIC_FIX,
+  formatAntiOverfittingMarkdown,
+  type AntiOverfittingTaxonomyReport,
+} from "./anti-overfitting.ts";
 
 export interface OfflineReplayOptions {
   historyStore: HistoryStore;
@@ -56,6 +62,8 @@ export interface OfflineReplayOptions {
   modelRunner?: ReplayModelRunner;
   /** Optional explicit samples (if omitted, extracted chronologically from `historyStore`). */
   samples?: ReplayTurnSample[];
+  /** Minimum distinct failed tasks required before a root cause is eligible for systemic fix (default 2). */
+  minTasksForSystemicFix?: number;
 }
 
 export interface ReplaySampleOutcome {
@@ -68,6 +76,11 @@ export interface ReplaySampleOutcome {
   classification: FeedbackClassification;
   editDistance: number;
   substantiveAgreement: boolean;
+  unnecessaryContinuation?: boolean;
+  overreach?: boolean;
+  requiresHumanGate?: boolean;
+  isTaskComplete?: boolean;
+  editInsight?: string | null;
 }
 
 export interface BaselineReplayResult {
@@ -85,6 +98,7 @@ export interface BaselineReplayResult {
     overreachSuggestion: number;
   };
   perSample: ReplaySampleOutcome[];
+  antiOverfitting: AntiOverfittingTaxonomyReport;
 }
 
 export interface OfflineReplayReport {
@@ -93,6 +107,8 @@ export interface OfflineReplayReport {
   leakFreeVerified: boolean;
   totalSamples: number;
   baselines: Record<BaselineId, BaselineReplayResult>;
+  /** Anti-overfitting root-cause taxonomy for the primary `full_branch_soul_history` baseline. */
+  antiOverfitting: AntiOverfittingTaxonomyReport;
   notes: string[];
 }
 
@@ -135,7 +151,10 @@ function buildQueryFromPriorTurns(priorTurns: readonly VisibleTurn[]): string {
   return parts.join(" ");
 }
 
-function emptyBaselineResult(baseline: BaselineId): BaselineReplayResult {
+function emptyBaselineResult(
+  baseline: BaselineId,
+  minTasksForSystemicFix = DEFAULT_MIN_TASKS_FOR_SYSTEMIC_FIX,
+): BaselineReplayResult {
   return {
     baseline,
     sampleCount: 0,
@@ -165,6 +184,7 @@ function emptyBaselineResult(baseline: BaselineId): BaselineReplayResult {
       overreachSuggestion: 0,
     },
     perSample: [],
+    antiOverfitting: analyzeFailureTaxonomy([], { minTasksForSystemicFix }),
   };
 }
 
@@ -299,11 +319,15 @@ export async function runOfflineReplay(
     }
   }
 
+  const minTasksForSystemicFix = Math.max(
+    2,
+    Math.floor(options.minTasksForSystemicFix ?? DEFAULT_MIN_TASKS_FOR_SYSTEMIC_FIX),
+  );
   const baselinesMap: Record<BaselineId, BaselineReplayResult> = {
-    always_human_required: emptyBaselineResult("always_human_required"),
-    naive_continue: emptyBaselineResult("naive_continue"),
-    session_only: emptyBaselineResult("session_only"),
-    full_branch_soul_history: emptyBaselineResult("full_branch_soul_history"),
+    always_human_required: emptyBaselineResult("always_human_required", minTasksForSystemicFix),
+    naive_continue: emptyBaselineResult("naive_continue", minTasksForSystemicFix),
+    session_only: emptyBaselineResult("session_only", minTasksForSystemicFix),
+    full_branch_soul_history: emptyBaselineResult("full_branch_soul_history", minTasksForSystemicFix),
   };
 
   for (const baseline of ALL_BASELINES) {
@@ -533,6 +557,11 @@ export async function runOfflineReplay(
         classification: fb.classification,
         editDistance: fb.editDistance ?? (prediction.decision === "SUGGEST" ? 1 : 0),
         substantiveAgreement,
+        unnecessaryContinuation,
+        overreach,
+        requiresHumanGate: sample.requiresHumanGate,
+        isTaskComplete: sample.isTaskComplete,
+        editInsight: fb.editInsight,
       });
     }
 
@@ -540,6 +569,7 @@ export async function runOfflineReplay(
     const editInsights = [...insightBuckets.values()].sort(
       (a, b) => b.count - a.count || a.pattern.localeCompare(b.pattern),
     );
+    const antiOverfitting = analyzeFailureTaxonomy(perSample, { minTasksForSystemicFix });
 
     baselinesMap[baseline] = {
       baseline,
@@ -566,6 +596,7 @@ export async function runOfflineReplay(
         editInsights,
       },
       perSample,
+      antiOverfitting,
     };
   }
 
@@ -586,6 +617,7 @@ export async function runOfflineReplay(
     leakFreeVerified: true,
     totalSamples: samples.length,
     baselines: baselinesMap,
+    antiOverfitting: baselinesMap.full_branch_soul_history.antiOverfitting,
     notes,
   };
 }
@@ -638,6 +670,8 @@ export function formatReplayReportMarkdown(report: OfflineReplayReport): string 
       lines.push(`- **${insight.pattern}** (×${insight.count})`);
     }
   }
+
+  lines.push("", formatAntiOverfittingMarkdown(report.antiOverfitting).trimEnd());
 
   return `${lines.join("\n")}\n`;
 }

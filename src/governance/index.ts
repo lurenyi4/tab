@@ -3,3 +3,4 @@
  */
 
 export * from "./v2-gate.ts";
+export * from "./uncertainty.ts";

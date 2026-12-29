@@ -36,7 +36,13 @@ import {
   type SuggestionKind,
   type TabConfig,
   type V2GovernanceConfig,
+  type VisibleTurn,
 } from "../core/index.ts";
+import {
+  evaluateTurnUncertainty,
+  type ToolOutcomeSummary,
+  type UncertaintyTrigger,
+} from "./uncertainty.ts";
 
 export const DEFAULT_AUTO_INJECTABLE_KINDS: ReadonlyArray<SuggestionKind> = Object.freeze([
   "continue",
@@ -67,7 +73,20 @@ export type V2DenialReason =
   | "duplicate_suggestion_circuit_breaker"
   | "no_progress_circuit_breaker"
   | "duplicate_turn_admission"
+  | "human_required_uncertainty_pause"
+  | "human_required_paused"
   | "gate_error_fail_open";
+
+export interface HumanRequiredPauseRecord {
+  agent: AgentId;
+  sessionId: string;
+  projectKey: string;
+  turnId: string;
+  reason: string;
+  triggers: string[];
+  evidence: string[];
+  pausedAt: string;
+}
 
 export interface DisarmTarget {
   agent: AgentId;
@@ -126,6 +145,16 @@ export interface V2GateDeniedDecision {
   detail: string;
   /** True when the host agent should stop/settle normally without auto-continuing. */
   failOpenToHostStop: true;
+  /** Explicit `"HUMAN_REQUIRED"` signal when uncertainty/ambiguity or human pause triggered. */
+  decision?: "HUMAN_REQUIRED";
+  /** True when this session is paused awaiting human intervention/resume. */
+  pausedForHuman?: boolean;
+  /** Specific uncertainty triggers that caused a HUMAN_REQUIRED pause. */
+  uncertaintyTriggers?: UncertaintyTrigger[];
+  /** Grounded evidence lines explaining why human intervention is required. */
+  evidence?: string[];
+  /** Persisted pause record when `pausedForHuman === true`. */
+  pauseRecord?: HumanRequiredPauseRecord;
   matchedDisarmScope?: string;
   safetyGateTriggered?: string | null;
 }
@@ -168,6 +197,16 @@ export interface V2InjectionRequest {
   objectiveProjectState?: ObjectiveProjectState | null;
   /** Override allowed reversible kinds (default `["continue", "verify"]`). */
   allowedKinds?: readonly SuggestionKind[];
+  /** Prior-turn visible dialogue turns for uncertainty / missing completion evidence evaluation. */
+  visibleTurns?: readonly VisibleTurn[];
+  /** Latest assistant response text for uncertainty evaluation. */
+  lastAssistantMessage?: string | null;
+  /** Pending host dialog/question text. */
+  pendingDialog?: string | null;
+  /** Optional structured tool outcomes from the prior turn. */
+  toolOutcomes?: readonly ToolOutcomeSummary[];
+  /** Minimum prediction confidence required for V2 auto-continuation without HUMAN_REQUIRED pause (default 0.72). */
+  minV2Confidence?: number;
 }
 
 export interface PersistedSessionCircuitState {
@@ -187,6 +226,9 @@ export interface V2StatePersistence {
   setConsecutiveAutoTurns?(sessionKey: string, count: number): void;
   getSessionCircuitState?(sessionKey: string): PersistedSessionCircuitState;
   setSessionCircuitState?(sessionKey: string, state: PersistedSessionCircuitState): void;
+  getHumanRequiredPause?(sessionKey: string): HumanRequiredPauseRecord | null;
+  setHumanRequiredPause?(sessionKey: string, record: HumanRequiredPauseRecord): void;
+  clearHumanRequiredPause?(sessionKey: string): boolean;
   loadDisarmedScopes?(): DisarmedScope[];
   runInTransaction?<T>(fn: () => T): T;
 }
@@ -414,7 +456,15 @@ export function createAutoInjectedPayload(params: {
 function deny(
   reason: V2DenialReason,
   detail: string,
-  extra?: { matchedDisarmScope?: string; safetyGateTriggered?: string | null },
+  extra?: {
+    matchedDisarmScope?: string;
+    safetyGateTriggered?: string | null;
+    decision?: "HUMAN_REQUIRED";
+    pausedForHuman?: boolean;
+    uncertaintyTriggers?: UncertaintyTrigger[];
+    evidence?: string[];
+    pauseRecord?: HumanRequiredPauseRecord;
+  },
 ): V2GateDeniedDecision {
   const result: V2GateDeniedDecision = {
     allowed: false,
@@ -427,6 +477,21 @@ function deny(
   }
   if (extra?.safetyGateTriggered !== undefined) {
     result.safetyGateTriggered = extra.safetyGateTriggered;
+  }
+  if (extra?.decision !== undefined) {
+    result.decision = extra.decision;
+  }
+  if (extra?.pausedForHuman !== undefined) {
+    result.pausedForHuman = extra.pausedForHuman;
+  }
+  if (extra?.uncertaintyTriggers !== undefined) {
+    result.uncertaintyTriggers = extra.uncertaintyTriggers;
+  }
+  if (extra?.evidence !== undefined) {
+    result.evidence = extra.evidence;
+  }
+  if (extra?.pauseRecord !== undefined) {
+    result.pauseRecord = extra.pauseRecord;
   }
   return result;
 }
@@ -477,6 +542,7 @@ export class V2GovernanceGate {
   private readonly now: () => Date;
   private readonly admittedTurns = new Set<string>();
   private readonly sessionStates = new Map<string, SessionCircuitState>();
+  private readonly humanPauses = new Map<string, HumanRequiredPauseRecord>();
 
   constructor(options: V2GovernanceGateOptions = {}) {
     this.persistence = options.persistence;
@@ -559,8 +625,9 @@ export class V2GovernanceGate {
   }
 
   /**
-   * Reset consecutive auto-turn counter and duplicate/stagnation breakers ONLY
-   * when authentic human input arrives. Automated wakes MUST NEVER call this.
+   * Reset consecutive auto-turn counter, duplicate/stagnation breakers, AND
+   * any active `HUMAN_REQUIRED` pause state ONLY when authentic human input
+   * arrives. Automated wakes MUST NEVER call this.
    */
   recordHumanTurn(sessionKey: string): void {
     const apply = (): void => {
@@ -569,12 +636,58 @@ export class V2GovernanceGate {
       state.recentSuggestionHashes.clear();
       state.lastProgressFingerprint = null;
       this.persistSessionState(sessionKey, state);
+      this.humanPauses.delete(sessionKey);
+      this.persistence?.clearHumanRequiredPause?.(sessionKey);
     };
     if (this.persistence?.runInTransaction) {
       this.persistence.runInTransaction(apply);
     } else {
       apply();
     }
+  }
+
+  /** Retrieve the active `HUMAN_REQUIRED` pause record for a session, if any. */
+  getHumanRequiredPause(sessionKey: string): HumanRequiredPauseRecord | null {
+    if (this.persistence?.getHumanRequiredPause) {
+      const persisted = this.persistence.getHumanRequiredPause(sessionKey);
+      if (persisted) {
+        this.humanPauses.set(sessionKey, persisted);
+      } else {
+        this.humanPauses.delete(sessionKey);
+      }
+      return persisted;
+    }
+    return this.humanPauses.get(sessionKey) ?? null;
+  }
+
+  /**
+   * Explicitly clear a `HUMAN_REQUIRED` pause after human review/intervention
+   * and reset circuit breakers transactionally so auto-continuation may resume.
+   */
+  resumeFromHumanPause(sessionKey: string): { resumed: boolean; previousPause: HumanRequiredPauseRecord | null } {
+    const apply = (): { resumed: boolean; previousPause: HumanRequiredPauseRecord | null } => {
+      const previousPause = this.getHumanRequiredPause(sessionKey);
+      this.humanPauses.delete(sessionKey);
+      const clearedPersisted = this.persistence?.clearHumanRequiredPause?.(sessionKey) ?? false;
+      const state = this.getOrCreateSessionState(sessionKey);
+      state.consecutiveAutoTurns = 0;
+      state.recentSuggestionHashes.clear();
+      state.lastProgressFingerprint = null;
+      this.persistSessionState(sessionKey, state);
+      return {
+        resumed: previousPause !== null || clearedPersisted,
+        previousPause,
+      };
+    };
+    if (this.persistence?.runInTransaction) {
+      return this.persistence.runInTransaction(apply);
+    }
+    return apply();
+  }
+
+  private persistHumanRequiredPause(sessionKey: string, record: HumanRequiredPauseRecord): void {
+    this.humanPauses.set(sessionKey, record);
+    this.persistence?.setHumanRequiredPause?.(sessionKey, record);
   }
 
   /** Current consecutive auto-injected turn count for a session. */
@@ -699,13 +812,34 @@ export class V2GovernanceGate {
         );
       }
 
+      const sessionKey = buildSessionGateKey(request.agent, request.sessionId);
+
+      // 5b. Sticky HUMAN_REQUIRED pause check: refuse auto-continuation until human resumes/intervenes
+      const activePause = this.getHumanRequiredPause(sessionKey);
+      if (activePause) {
+        return deny(
+          "human_required_paused",
+          `Session "${sessionKey}" is paused awaiting human intervention (${activePause.reason}).`,
+          {
+            decision: "HUMAN_REQUIRED",
+            pausedForHuman: true,
+            uncertaintyTriggers: activePause.triggers as UncertaintyTrigger[],
+            evidence: activePause.evidence,
+            pauseRecord: activePause,
+          },
+        );
+      }
+
       // 6. Decision, confidence, deterministic safety gate, and reversible/within-scope kind check
       const pred = request.prediction;
       if (pred.decision === "HUMAN_REQUIRED") {
         return deny(
           "decision_human_required",
           pred.humanRequiredReason ?? "Prediction requires human confirmation (HUMAN_REQUIRED).",
-          { safetyGateTriggered: pred.safetyGateTriggered ?? null },
+          {
+            decision: "HUMAN_REQUIRED",
+            safetyGateTriggered: pred.safetyGateTriggered ?? null,
+          },
         );
       }
       if (pred.decision !== "SUGGEST") {
@@ -742,6 +876,42 @@ export class V2GovernanceGate {
         );
       }
 
+      // 6b. Uncertainty / missing completion evidence evaluation -> emit HUMAN_REQUIRED and pause!
+      const uncertainty = evaluateTurnUncertainty({
+        lastAssistantMessage: request.lastAssistantMessage,
+        visibleTurns: request.visibleTurns,
+        pendingDialog: request.pendingDialog,
+        toolOutcomes: request.toolOutcomes,
+        prediction: pred,
+        minV2Confidence: request.minV2Confidence,
+      });
+      if (uncertainty.uncertain) {
+        const pauseRecord: HumanRequiredPauseRecord = {
+          agent: request.agent,
+          sessionId: request.sessionId,
+          projectKey: request.projectKey,
+          turnId: request.turnId,
+          reason: uncertainty.reason,
+          triggers: [...uncertainty.triggers],
+          evidence: [...uncertainty.evidence],
+          pausedAt: this.now().toISOString(),
+        };
+        if (this.persistence?.runInTransaction) {
+          this.persistence.runInTransaction(() => {
+            this.persistHumanRequiredPause(sessionKey, pauseRecord);
+          });
+        } else {
+          this.persistHumanRequiredPause(sessionKey, pauseRecord);
+        }
+        return deny("human_required_uncertainty_pause", uncertainty.reason, {
+          decision: "HUMAN_REQUIRED",
+          pausedForHuman: true,
+          uncertaintyTriggers: uncertainty.triggers,
+          evidence: uncertainty.evidence,
+          pauseRecord,
+        });
+      }
+
       // 7. Context budget floor
       const remainingRatio = resolveContextRemainingRatio(request);
       if (remainingRatio !== undefined && remainingRatio < v2.minContextRemainingRatio) {
@@ -751,7 +921,6 @@ export class V2GovernanceGate {
         );
       }
 
-      const sessionKey = buildSessionGateKey(request.agent, request.sessionId);
       const normalizedSuggestionHash = sha256(cleanSuggestion.toLowerCase());
       const progressFingerprint = computeProgressFingerprint({
         repoStateHash: request.repoStateHash,

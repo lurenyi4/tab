@@ -1123,6 +1123,158 @@ export class PredictionStore {
     return res.changes > 0;
   }
 
+  // -------------------------------------------------------------------------
+  // V2 HUMAN_REQUIRED Pause State (transactional pause & human resume)
+  // -------------------------------------------------------------------------
+
+  getHumanRequiredPause(
+    agent: AgentId,
+    sessionId: string,
+  ): {
+    agent: AgentId;
+    sessionId: string;
+    projectKey: string;
+    turnId: string;
+    reason: string;
+    triggers: string[];
+    evidence: string[];
+    pausedAt: string;
+  } | null {
+    const key = `human_pause:${agent}:${sessionId}`;
+    const row = this.db.get<{ payload_json: string }>(
+      "SELECT payload_json FROM v2_state WHERE state_key = ? AND kind = 'human_pause'",
+      [key],
+    );
+    if (!row) return null;
+    const parsed = parseJsonOrUndefined<{
+      agent?: AgentId;
+      sessionId?: string;
+      projectKey?: string;
+      turnId?: string;
+      reason?: string;
+      triggers?: unknown;
+      evidence?: unknown;
+      pausedAt?: string;
+    }>(row.payload_json);
+    if (!parsed || typeof parsed.reason !== "string") return null;
+    return {
+      agent: parsed.agent ?? agent,
+      sessionId: parsed.sessionId ?? sessionId,
+      projectKey: parsed.projectKey ?? "",
+      turnId: parsed.turnId ?? "",
+      reason: parsed.reason,
+      triggers: Array.isArray(parsed.triggers)
+        ? parsed.triggers.filter((t): t is string => typeof t === "string")
+        : [],
+      evidence: Array.isArray(parsed.evidence)
+        ? parsed.evidence.filter((e): e is string => typeof e === "string")
+        : [],
+      pausedAt: parsed.pausedAt ?? new Date().toISOString(),
+    };
+  }
+
+  setHumanRequiredPause(record: {
+    agent: AgentId;
+    sessionId: string;
+    projectKey: string;
+    turnId: string;
+    reason: string;
+    triggers: readonly string[];
+    evidence: readonly string[];
+    pausedAt: string;
+  }): void {
+    const key = `human_pause:${record.agent}:${record.sessionId}`;
+    const payload = {
+      agent: record.agent,
+      sessionId: record.sessionId,
+      projectKey: record.projectKey,
+      turnId: record.turnId,
+      reason: redactSecrets(record.reason),
+      triggers: [...record.triggers],
+      evidence: record.evidence.map((e) => redactSecrets(e)),
+      pausedAt: record.pausedAt,
+    };
+    this.db.transaction(() => {
+      this.db.run(
+        `INSERT OR REPLACE INTO v2_state (state_key, kind, payload_json, updated_at)
+         VALUES (?, 'human_pause', ?, ?)`,
+        [key, JSON.stringify(payload), record.pausedAt],
+      );
+    });
+  }
+
+  clearHumanRequiredPause(agent: AgentId, sessionId: string): boolean {
+    const key = `human_pause:${agent}:${sessionId}`;
+    return this.db.transaction(() => {
+      const res = this.db.run(
+        "DELETE FROM v2_state WHERE state_key = ? AND kind = 'human_pause'",
+        [key],
+      );
+      return res.changes > 0;
+    });
+  }
+
+  listHumanRequiredPauses(): Array<{
+    agent: AgentId;
+    sessionId: string;
+    projectKey: string;
+    turnId: string;
+    reason: string;
+    triggers: string[];
+    evidence: string[];
+    pausedAt: string;
+  }> {
+    const rows = this.db.all<{ payload_json: string }>(
+      "SELECT payload_json FROM v2_state WHERE kind = 'human_pause' ORDER BY updated_at DESC, state_key ASC",
+    );
+    const out: Array<{
+      agent: AgentId;
+      sessionId: string;
+      projectKey: string;
+      turnId: string;
+      reason: string;
+      triggers: string[];
+      evidence: string[];
+      pausedAt: string;
+    }> = [];
+    for (const row of rows) {
+      const parsed = parseJsonOrUndefined<{
+        agent?: AgentId;
+        sessionId?: string;
+        projectKey?: string;
+        turnId?: string;
+        reason?: string;
+        triggers?: unknown;
+        evidence?: unknown;
+        pausedAt?: string;
+      }>(row.payload_json);
+      if (parsed && parsed.agent && parsed.sessionId && typeof parsed.reason === "string") {
+        out.push({
+          agent: parsed.agent,
+          sessionId: parsed.sessionId,
+          projectKey: parsed.projectKey ?? "",
+          turnId: parsed.turnId ?? "",
+          reason: parsed.reason,
+          triggers: Array.isArray(parsed.triggers)
+            ? parsed.triggers.filter((t): t is string => typeof t === "string")
+            : [],
+          evidence: Array.isArray(parsed.evidence)
+            ? parsed.evidence.filter((e): e is string => typeof e === "string")
+            : [],
+          pausedAt: parsed.pausedAt ?? "",
+        });
+      }
+    }
+    return out;
+  }
+
+  clearAllHumanRequiredPauses(): number {
+    return this.db.transaction(() => {
+      const res = this.db.run("DELETE FROM v2_state WHERE kind = 'human_pause'");
+      return res.changes;
+    });
+  }
+
   /** Run a callback inside the underlying SQLite `BEGIN IMMEDIATE` transaction. */
   transaction<T>(fn: () => T): T {
     return this.db.transaction(fn);

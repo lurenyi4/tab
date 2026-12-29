@@ -167,7 +167,7 @@ function splitSessionGateKey(sessionKey: string): { agent: AgentId; sessionId: s
   return { agent, sessionId };
 }
 
-function createPredictionStoreV2Persistence(store: PredictionStore): V2StatePersistence {
+export function createPredictionStoreV2Persistence(store: PredictionStore): V2StatePersistence {
   return {
     admitTurnOnce(sessionKey: string, turnId: string): boolean {
       const parsed = splitSessionGateKey(sessionKey);
@@ -199,6 +199,21 @@ function createPredictionStoreV2Persistence(store: PredictionStore): V2StatePers
       const parsed = splitSessionGateKey(sessionKey);
       if (!parsed) return;
       store.setSessionCircuitState(parsed.agent, parsed.sessionId, state);
+    },
+    getHumanRequiredPause(sessionKey) {
+      const parsed = splitSessionGateKey(sessionKey);
+      if (!parsed) return null;
+      return store.getHumanRequiredPause(parsed.agent, parsed.sessionId);
+    },
+    setHumanRequiredPause(sessionKey, record): void {
+      const parsed = splitSessionGateKey(sessionKey);
+      if (!parsed) return;
+      store.setHumanRequiredPause(record);
+    },
+    clearHumanRequiredPause(sessionKey): boolean {
+      const parsed = splitSessionGateKey(sessionKey);
+      if (!parsed) return false;
+      return store.clearHumanRequiredPause(parsed.agent, parsed.sessionId);
     },
     loadDisarmedScopes(): DisarmedScope[] {
       return store.listDisarmedScopes();
@@ -805,6 +820,9 @@ export class TabOrchestrator {
             hasPendingQuestion: options.hasPendingQuestion,
             contextWindow: options.contextWindow,
             objectiveProjectState,
+            visibleTurns,
+            lastAssistantMessage: options.lastAssistantMessage,
+            pendingDialog: options.pendingDialog,
           });
         }
 
@@ -820,6 +838,11 @@ export class TabOrchestrator {
             mode: "v2_inject",
             prompt: v2Decision.payload.text,
           };
+        } else if (v2Decision && !v2Decision.allowed && v2Decision.pausedForHuman) {
+          // Uncertainty-triggered HUMAN_REQUIRED pause: do NOT auto-continue or blindly deliver.
+          deliveryStatus = "human_required";
+          outcomeStatus = "human_required";
+          stopHookDecision = { mode: "v1_observe" };
         } else {
           // 8b. V1 delivery: write ONLY raw suggestion text to clipboard + enqueue locally
           if (!options.skipClipboard) {
@@ -875,7 +898,13 @@ export class TabOrchestrator {
       }
 
       // 9. Persist PredictionRecord + honest CacheMetrics
-      const normalizedSug = parsed.suggestion ? sanitizeSingleLine(parsed.suggestion, 1000) : null;
+      const v2PausedHumanReason =
+        v2Decision && !v2Decision.allowed && v2Decision.pausedForHuman ? v2Decision.detail : null;
+      const effectiveDecision = v2PausedHumanReason ? "HUMAN_REQUIRED" : parsed.decision;
+      const normalizedSug =
+        effectiveDecision === "SUGGEST" && parsed.suggestion
+          ? sanitizeSingleLine(parsed.suggestion, 1000)
+          : null;
       const record: PredictionRecord = {
         id: predictionId,
         agent: session.agent,
@@ -883,15 +912,15 @@ export class TabOrchestrator {
         projectKey: session.projectKey,
         turnId: session.turnId,
         baseFingerprint: fingerprintBefore ?? undefined,
-        decision: parsed.decision,
+        decision: effectiveDecision,
         suggestion: normalizedSug,
         suggestionSha256: normalizedSug ? sha256(normalizedSug) : null,
-        alternates: parsed.alternates,
-        kind: parsed.kind,
+        alternates: effectiveDecision === "SUGGEST" ? parsed.alternates : undefined,
+        kind: effectiveDecision === "SUGGEST" ? parsed.kind : null,
         confidence: parsed.confidence,
         reasoning: parsed.reasoning,
         category: parsed.category,
-        humanRequiredReason: parsed.humanRequiredReason ?? null,
+        humanRequiredReason: v2PausedHumanReason ?? parsed.humanRequiredReason ?? null,
         safetyGateTriggered: parsed.safetyGateTriggered ?? null,
         model: parsed.model ?? session.model,
         provider: parsed.provider ?? session.provider,

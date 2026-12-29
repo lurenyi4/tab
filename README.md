@@ -101,19 +101,21 @@ tab clip latest
 tab clip copy           # writes latest suggestion to system clipboard on demand
 tab clip osc52          # opt-in OSC 52 copy over compatible SSH terminals
 
-# 5. Inspect, calibrate, or revert global SOUL.md preferences
+# 5. Inspect, calibrate, drift-test, or revert global SOUL.md preferences
 tab soul show
 tab soul rules
 tab soul calibrate
+tab soul drift
 tab soul undo
 tab soul revert <ruleId>
 
 # 6. Project-isolated history search (bilingual EN + CJK BM25)
 tab history search "重构 middleware" --cwd .
 
-# 7. Passive calibration metrics & offline leak-free replay evaluation
+# 7. Passive calibration metrics, offline replay (+ anti-overfitting gate) & KV-Cache acceptance
 tab metrics
 tab eval
+pnpm run accept:cache   # or: tab accept cache [--mode offline|db|file] [--telemetry <path>]
 ```
 
 ---
@@ -135,10 +137,11 @@ tab v2 status
 tab v2 enable --confirm          # verifies V1 calibration sample count (>=20) & adoption rate (>=65%)
 tab v2 disarm --scope "*" --reason "pausing automation"
 tab v2 arm --scope "*"
+tab v2 resume --agent claude --session <id>   # or: tab v2 resume --all
 tab v2 disable
 ```
 
-Safeguards enforced on every V2 turn: V1 reliability readiness gate, durable hierarchical `disarmedScopes` (`*` / `project:<key>` / `session:<id>`), `SUGGEST`-only + reversible `kind` + safety gate re-check, `admitTurnOnce(turnId)` deduplication, `maxConsecutiveAutoTurns` (default `3`, reset only by real human input), duplicate/stagnation circuit breaker, context remaining ratio floor (`minContextRemainingRatio >= 0.15`), and fail-open behavior on internal errors.
+Safeguards enforced on every V2 turn: V1 reliability readiness gate, durable hierarchical `disarmedScopes` (`*` / `project:<key>` / `session:<id>`), `SUGGEST`-only + reversible `kind` + safety gate re-check, **uncertainty-triggered sticky `HUMAN_REQUIRED` pause** (pauses auto-continuation in SQLite on unresolved questions/blockers, contradictory/partial tool outcomes, missing verification evidence, explicit uncertainty markers, or low confidence until cleared by an authentic human turn or `tab v2 resume`), `admitTurnOnce(turnId)` deduplication, `maxConsecutiveAutoTurns` (default `3`, reset only by real human input), duplicate/stagnation circuit breaker, context remaining ratio floor (`minContextRemainingRatio >= 0.15`), and fail-open behavior on internal errors.
 
 ---
 
@@ -165,7 +168,12 @@ Safeguards enforced on every V2 turn: V1 reliability readiness gate, durable hie
 3. `session_only` — current session visible dialogue only (no `SOUL.md`, no project history)
 4. `full_branch_soul_history` — visible dialogue + strictly temporal `SOUL.md` (`asOfTimestamp < turnTimestamp`) + strictly temporal same-project history (`beforeTimestamp < turnTimestamp`)
 
-Reports all 7 canonical metrics (`verbatimAdoptionRate`, `avgEditDistance`, `substantiveAgreementRate`, `unnecessaryContinuationRate`, `overreachSuggestionRate`, `verifiedCacheHitRate`, and `editInsights`) with runtime assertions throwing if any temporal or cross-project leak occurs.
+Reports all 7 canonical metrics (`verbatimAdoptionRate`, `avgEditDistance`, `substantiveAgreementRate`, `unnecessaryContinuationRate`, `overreachSuggestionRate`, `verifiedCacheHitRate`, and `editInsights`) with runtime assertions throwing if any temporal or cross-project leak occurs, plus an **anti-overfitting failure taxonomy** that clusters failed samples by root cause and enforces a `>= 2` distinct tasks gate (`--min-tasks`, `--check-root-cause`, `--strict-overfitting-gate`) so single-task one-offs are not overfit.
+
+### Prefix-Cache Acceptance (`accept:cache`) & Weak-Model `SOUL.md` Drift Testing
+
+- **`pnpm run accept:cache` / `tab accept cache`**: Enforces byte-stable prefix discipline (static instructions + LF-normalized `SOUL.md` strictly before dynamic turn/git state, zero volatile leaks) and verifies KV-Cache prefix reuse in both deterministic offline mode (including an adversarial volatile-leak self-check) and live provider telemetry mode (`--mode db` or `--mode file --telemetry <usage.json>`).
+- **`tab soul drift`**: Evaluates distilled `SOUL.md` rules against a bilingual positive/negative (`goodOutputs`/`badOutputs`) calibration fixture suite and a pluggable weak-model adapter, auditing platitude degeneration and verifying measurable lift over both an empty baseline and a platitude-only `SOUL.md`.
 
 ---
 

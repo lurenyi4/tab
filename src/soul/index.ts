@@ -6,3 +6,4 @@
 export * from "./soul-store.ts";
 export * from "./feedback.ts";
 export * from "./calibrator.ts";
+export * from "./drift-suite.ts";
