@@ -521,7 +521,7 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   formatStopHookOutput(decision: StopHookDecision): StopHookFormattedOutput {
-    if (decision.mode === "v2_inject") {
+    if (decision.mode === "v2_inject" && this.capabilities.supportsV2ContinuationInject) {
       return {
         exitCode: 0,
         stdout: JSON.stringify({

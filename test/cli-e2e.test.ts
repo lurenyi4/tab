@@ -28,13 +28,16 @@ import {
   createPiRuntimeDeps,
   deriveProjectIdentity,
   handleHookWorkerCommand,
+  handleStopHookCommand,
   loadConfig,
   openTabDatabase,
   parseClaudeTranscript,
+  PredictionStore,
   resolveTabPaths,
   runCli,
   saveConfig,
   tabPiExtension,
+  V2GovernanceGate,
   type AgentAdapter,
   type ClipboardRuntimeDeps,
   type PiAgentMessage,
@@ -1080,7 +1083,7 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     );
     assert.equal(v2Disarm.code, 0);
     // Single source of truth: SQLite v2_state only, never writes state/disarm.json sidecar
-    assert.equal(existsSync(paths.disarmPath), false);
+    assert.equal(existsSync(join(paths.stateDir, "disarm.json")), false);
 
     const v2StatusAfter = await invokeCli(["v2", "status", "--json"], { env, cwd: repoDir });
     assert.equal(v2StatusAfter.code, 0);
@@ -2027,5 +2030,299 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
       acknowledged: true,
       reason: "pilot override",
     });
+  });
+
+  it("Pass 3 regression: Antigravity cmdIngest cwd resolution, Codex runtime V2 enforcement, v2 status/arm config unification, and dead disarmPath removal", async () => {
+    const tabHome = makeTempDir("tab-p3-home-");
+    const repoDir = initTempGitRepo("tab-p3-repo-");
+    const foreignRepoDir = initTempGitRepo("tab-p3-foreign-");
+    const agyDataDir = makeTempDir("tab-p3-agy-");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      TAB_HOME: tabHome,
+      ANTIGRAVITY_CLI_DATA_DIR: agyDataDir,
+    };
+    const paths = resolveTabPaths(undefined, env);
+
+    // 0. Dead TabPaths.disarmPath is removed
+    assert.equal("disarmPath" in paths, false, "TabPaths.disarmPath must be removed");
+
+    // 1. Antigravity `cmdIngest` resolves `cwd` from `history.jsonl` (including `file://` URIs)
+    const convCurrent = "agy-conv-current";
+    const convForeign = "agy-conv-foreign";
+    const convNoHistory = "agy-conv-no-history";
+    const makeAgyTranscript = (convId: string, userText: string): string => {
+      const logsDir = join(agyDataDir, "brain", convId, ".system_generated", "logs");
+      mkdirSync(logsDir, { recursive: true });
+      const filePath = join(logsDir, "transcript.jsonl");
+      writeFileSync(
+        filePath,
+        [
+          JSON.stringify({ type: "USER_INPUT", step_index: 1, content: userText, created_at: "2026-12-28T10:00:00.000Z" }),
+          JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, content: "Completed step.", model: "gemini-2.5-pro", created_at: "2026-12-28T10:00:05.000Z" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      return filePath;
+    };
+    makeAgyTranscript(convCurrent, "Run the Antigravity ingest verification tests");
+    makeAgyTranscript(convForeign, "Foreign Antigravity project turn");
+    makeAgyTranscript(convNoHistory, "Unmapped Antigravity turn without history");
+
+    writeFileSync(
+      join(agyDataDir, "history.jsonl"),
+      [
+        JSON.stringify({
+          display: "Run the Antigravity ingest verification tests",
+          workspace: `file://${resolve(repoDir)}`,
+          conversationId: convCurrent,
+          timestamp: Date.now(),
+        }),
+        JSON.stringify({
+          display: "Foreign Antigravity project turn",
+          workspace: `file://${resolve(foreignRepoDir)}`,
+          conversationId: convForeign,
+          timestamp: Date.now(),
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    const agyAdapter = new AntigravityAdapter({ dataDir: agyDataDir, env });
+    const parsedAgy = await agyAdapter.parseTranscript(
+      join(agyDataDir, "brain", convCurrent, ".system_generated", "logs", "transcript.jsonl"),
+    );
+    assert.equal(parsedAgy.cwd, resolve(repoDir));
+
+    const agyIngestRes = await invokeCli(["ingest", "--agent", "antigravity", "--json"], {
+      env,
+      cwd: repoDir,
+      registry: new AdapterRegistry([agyAdapter]),
+    });
+    assert.equal(agyIngestRes.code, 0, agyIngestRes.stderr);
+    const agyIngestJson = JSON.parse(agyIngestRes.stdout) as {
+      filesProcessed: number;
+      turnsInserted: number;
+      warnings: string[];
+    };
+    assert.equal(agyIngestJson.filesProcessed, 1, "Valid Antigravity transcript must be ingested");
+    assert.equal(agyIngestJson.turnsInserted, 2);
+
+    // 2. Codex runtime enforcement of `supportsV2ContinuationInject === false`
+    const cfg = createDefaultConfig();
+    cfg.v2.enabled = true;
+    cfg.v2.v1ReliabilityOverride = { acknowledged: true, reason: "test override" };
+    saveConfig(cfg, paths);
+
+    let spawnedCount = 0;
+    const baseCodex = new CodexAdapter({ env });
+    const fakeCodex: AgentAdapter = Object.assign(
+      Object.create(Object.getPrototypeOf(baseCodex)),
+      baseCodex,
+      {
+        runBranchPrediction: async () => ({
+          rawText: JSON.stringify({
+            decision: "SUGGEST",
+            suggestion: "Run the remaining unit tests",
+            kind: "continue",
+            confidence: 0.95,
+            reasoning: "Tests are next",
+          }),
+          toolCallBlocked: false,
+          stale: false,
+          cacheMetrics: {
+            status: "verified_hit" as const,
+            prefixConsistent: true,
+            inputTokens: 1000,
+            cachedInputTokens: 900,
+            cacheCreationInputTokens: 0,
+            outputTokens: 40,
+            hitRate: 0.9,
+            latencyMs: 50,
+            extraCostUsd: 0,
+          },
+        }),
+      },
+    );
+    const codexRegistry = new AdapterRegistry([fakeCodex]);
+    const codexStopPayload = JSON.stringify({
+      session_id: "codex-v2-test-sess",
+      cwd: repoDir,
+      hook_event_name: "Stop",
+      stop_hook_active: false,
+      last_assistant_message: "Implemented changes.",
+    });
+
+    // 2a. Without --sync, `handleStopHookCommand` MUST stay async_worker even when config.v2.enabled === true
+    const asyncDispatch = await handleStopHookCommand({
+      agent: "codex",
+      stdinText: codexStopPayload,
+      env,
+      paths,
+      config: cfg,
+      registry: codexRegistry,
+      spawnWorker: () => {
+        spawnedCount++;
+      },
+    });
+    assert.equal(asyncDispatch.dispatchedMode, "async_worker");
+    assert.equal(asyncDispatch.stdout, "{}");
+    assert.equal(spawnedCount, 1);
+
+    // 2b. Even with sync: true, TabOrchestrator & Codex MUST fall back to V1 queue/clipboard
+    //     and NEVER emit {"decision":"block"} or record phantom v2_injected digests
+    const dbCodex = openTabDatabase(paths.dbPath);
+    try {
+      const orch = new TabOrchestrator({
+        registry: codexRegistry,
+        db: dbCodex,
+        config: cfg,
+        paths,
+        env,
+        clipboard: new ClipboardManager({ config: { mode: "off" }, db: dbCodex }),
+      });
+      const syncDispatch = await handleStopHookCommand({
+        agent: "codex",
+        sync: true,
+        stdinText: codexStopPayload,
+        env,
+        paths,
+        config: cfg,
+        registry: codexRegistry,
+        orchestrator: orch,
+      });
+      assert.equal(syncDispatch.dispatchedMode, "sync");
+      assert.equal(syncDispatch.stdout, "{}");
+      assert.equal(syncDispatch.orchestratorResult?.stopHookDecision.mode, "v1_observe");
+      assert.equal(syncDispatch.orchestratorResult?.v2Decision, null);
+      assert.equal(syncDispatch.orchestratorResult?.deliveryStatus, "queue_only");
+      assert.ok(syncDispatch.orchestratorResult?.queueItem);
+      const v2Digests = dbCodex.all<{ kind: string }>(
+        "SELECT kind FROM generated_digests WHERE kind = 'v2_injected'",
+      );
+      assert.equal(v2Digests.length, 0, "Codex must never record phantom v2_injected digests");
+    } finally {
+      dbCodex.close();
+    }
+
+    // 3. `tab v2 status` & `tab v2 arm` unify SQLite v2_state and `config.v2.disarmedScopes`
+    const cfgWithDisarms = loadConfig(paths);
+    cfgWithDisarms.v2.disarmedScopes = [
+      {
+        scope: "project:proj_cfg_1",
+        forbidden: true,
+        reason: "Pinned in config.json",
+        createdAt: "2026-12-28T10:00:00.000Z",
+      },
+      {
+        scope: "*",
+        forbidden: true,
+        reason: "Global config kill switch",
+        createdAt: "2026-12-28T10:00:00.000Z",
+      },
+    ];
+    saveConfig(cfgWithDisarms, paths);
+
+    const disarmSqlite = await invokeCli(
+      ["v2", "disarm", "--scope", "session:sess_sql_1", "--reason", "SQLite disarm", "--json"],
+      { env, cwd: repoDir },
+    );
+    assert.equal(disarmSqlite.code, 0, disarmSqlite.stderr);
+
+    // 3a. `tab v2 status` reports effective union + config-pinned breakdown
+    const statusJsonRes = await invokeCli(["v2", "status", "--json"], { env, cwd: repoDir });
+    assert.equal(statusJsonRes.code, 0, statusJsonRes.stderr);
+    const statusPayload = JSON.parse(statusJsonRes.stdout) as {
+      disarmedScopes: Array<{ scope: string }>;
+      persistedDisarmedScopes: Array<{ scope: string }>;
+      configDisarmedScopes: Array<{ scope: string }>;
+    };
+    assert.equal(statusPayload.disarmedScopes.length, 3);
+    assert.equal(statusPayload.persistedDisarmedScopes.length, 1);
+    assert.equal(statusPayload.configDisarmedScopes.length, 2);
+
+    const statusHumanRes = await invokeCli(["v2", "status"], { env, cwd: repoDir });
+    assert.equal(statusHumanRes.code, 0);
+    assert.match(statusHumanRes.stdout, /Active disarm scopes: 3/);
+    assert.match(statusHumanRes.stdout, /2 config-pinned in config\.json/);
+
+    // 3b. `tab v2 arm --scope project:proj_cfg_1` removes project:proj_cfg_1 from config.json,
+    //     but MUST report armed: false + stillDisarmedByConfig: true because "*" remains in config.json
+    const armProjRes = await invokeCli(
+      ["v2", "arm", "--scope", "project:proj_cfg_1", "--json"],
+      { env, cwd: repoDir },
+    );
+    assert.equal(armProjRes.code, 0, armProjRes.stderr);
+    const armProjJson = JSON.parse(armProjRes.stdout) as {
+      armed: boolean;
+      removedFromConfig: boolean;
+      stillDisarmedByConfig?: boolean;
+      blockingConfigScopes?: Array<{ scope: string }>;
+    };
+    assert.equal(armProjJson.armed, false);
+    assert.equal(armProjJson.removedFromConfig, true);
+    assert.equal(armProjJson.stillDisarmedByConfig, true);
+    assert.ok(armProjJson.blockingConfigScopes?.some((s) => s.scope === "*"));
+
+    // 3c. `tab v2 arm --scope "*"` clears "*" from config.json; isDisarmed() is now false for proj_cfg_1
+    const armWildcardRes = await invokeCli(["v2", "arm", "--scope", "*", "--json"], {
+      env,
+      cwd: repoDir,
+    });
+    assert.equal(armWildcardRes.code, 0, armWildcardRes.stderr);
+    const armWildcardJson = JSON.parse(armWildcardRes.stdout) as {
+      armed: boolean;
+      removedFromConfig: boolean;
+    };
+    assert.equal(armWildcardJson.armed, true);
+    assert.equal(armWildcardJson.removedFromConfig, true);
+
+    const dbGateCheck = openTabDatabase(paths.dbPath);
+    try {
+      const predStoreCheck = new PredictionStore(dbGateCheck);
+      const gate = new V2GovernanceGate({
+        persistence: {
+          loadDisarmedScopes: () => predStoreCheck.listDisarmedScopes(),
+        },
+      });
+      const reloadedAfterArm = loadConfig(paths);
+      assert.equal(
+        gate.isDisarmed(
+          { agent: "claude", sessionId: "sess_other", projectKey: "proj_cfg_1" },
+          reloadedAfterArm.v2.disarmedScopes,
+        ).disarmed,
+        false,
+      );
+    } finally {
+      dbGateCheck.close();
+    }
+
+    // 3d. `tab v2 arm --all` clears both SQLite and config.v2.disarmedScopes
+    const cfgAgain = loadConfig(paths);
+    cfgAgain.v2.disarmedScopes = [
+      { scope: "project:proj_cfg_2", forbidden: true, reason: "pin", createdAt: "2026-12-28T10:00:00.000Z" },
+    ];
+    saveConfig(cfgAgain, paths);
+
+    const armAllRes = await invokeCli(["v2", "arm", "--all", "--json"], { env, cwd: repoDir });
+    assert.equal(armAllRes.code, 0, armAllRes.stderr);
+    const armAllJson = JSON.parse(armAllRes.stdout) as {
+      armed: boolean;
+      all: boolean;
+      removedFromConfig: boolean;
+    };
+    assert.equal(armAllJson.armed, true);
+    assert.equal(armAllJson.all, true);
+    assert.equal(armAllJson.removedFromConfig, true);
+
+    const statusEmptyRes = await invokeCli(["v2", "status", "--json"], { env, cwd: repoDir });
+    const statusEmpty = JSON.parse(statusEmptyRes.stdout) as {
+      disarmedScopes: unknown[];
+      configDisarmedScopes: unknown[];
+      persistedDisarmedScopes: unknown[];
+    };
+    assert.equal(statusEmpty.disarmedScopes.length, 0);
+    assert.equal(statusEmpty.configDisarmedScopes.length, 0);
+    assert.equal(statusEmpty.persistedDisarmedScopes.length, 0);
   });
 });

@@ -776,8 +776,13 @@ export class TabOrchestrator {
       let stopHookDecision: StopHookDecision = { mode: "v1_observe" };
 
       if (parsed.decision === "SUGGEST" && parsed.suggestion) {
-        // 8a. Optional V2 opt-in auto-hook injection check (strictly off by default)
-        if (options.syncV2 === true && this.config.v2.enabled === true) {
+        // 8a. Optional V2 opt-in auto-hook injection check (strictly off by default
+        // and disabled for adapters that do not support synchronous V2 continuation inject)
+        if (
+          options.syncV2 === true &&
+          this.config.v2.enabled === true &&
+          adapter.capabilities.supportsV2ContinuationInject === true
+        ) {
           const metrics = this.predictionStore.computeEvaluationMetrics();
           const turnId = session.turnId ?? fingerprintBefore ?? predictionId;
           v2Decision = this.v2Gate.evaluateInjection({

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -669,6 +669,90 @@ test("SoulStore repeated undoLastChange() walks back through distinct revisions 
     // 3rd undo has nothing left to undo
     const u3 = store.undoLastChange();
     assert.equal(u3.undone, false);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SoulStore.withFileLock honors deadline on fresh .reap lockfile, reaps stale .reap lockfile, and serializes DB-backed syncSoulMarkdown", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const stateDir = join(dir, "state");
+  const lockPath = join(stateDir, "soul-state.lock");
+  const reapLockPath = `${lockPath}.reap`;
+  mkdirSync(stateDir, { recursive: true });
+
+  const ev = [
+    { agent: "claude" as const, sessionId: "s_lock_1", messageIndex: 1, projectKey: "p1", timestamp: "2026-12-20T01:00:00.000Z" },
+    { agent: "codex" as const, sessionId: "s_lock_2", messageIndex: 2, projectKey: "p2", timestamp: "2026-12-20T02:00:00.000Z" },
+  ];
+
+  const db = openTabDatabase(dbPath);
+  try {
+    // 1. Stale main lock + FRESH .reap lock -> must NOT busy-loop forever; must honor lockTimeoutMs
+    writeFileSync(lockPath, "stale-main", "utf8");
+    const past = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, past, past);
+    writeFileSync(reapLockPath, "active-reaper", "utf8");
+
+    const standaloneTimed = new SoulStore({ soulPath, lockTimeoutMs: 60, lockStaleMs: 1_000 });
+    const t0 = Date.now();
+    assert.throws(
+      () => standaloneTimed.ensureInitialized(),
+      /Timed out waiting for SoulStore lock/,
+    );
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed >= 40 && elapsed < 2_000, `Expected bounded timeout, got ${elapsed}ms`);
+
+    // 2. Stale main lock + STALE .reap lock -> must reap BOTH and succeed cleanly
+    utimesSync(reapLockPath, past, past);
+    const standaloneReap = new SoulStore({ soulPath, lockTimeoutMs: 1_000, lockStaleMs: 1_000 });
+    const added = standaloneReap.proposeOrApplyRule({
+      id: "rule_reaped",
+      section: "code_quality",
+      appliesWhen: "When adding file locks",
+      judgment: "Always bound lock retries",
+      action: "Suggest bounded deadline checks",
+      evidence: ev,
+      timestamp: "2026-12-20T03:00:00.000Z",
+    });
+    assert.equal(added.applied, true);
+    assert.equal(existsSync(lockPath), false, "Main lock must be released");
+    assert.equal(existsSync(reapLockPath), false, "Stale .reap lock must be cleaned up");
+
+    // 3. DB-backed syncSoulMarkdown() must acquire soul-state.lock before writing SOUL.md
+    writeFileSync(lockPath, "held-by-other-process", "utf8");
+    const dbBackedTimed = new SoulStore({ soulPath, db, lockTimeoutMs: 60, lockStaleMs: 15_000 });
+    assert.throws(
+      () =>
+        dbBackedTimed.proposeOrApplyRule({
+          id: "rule_db_locked",
+          section: "testing_verification",
+          appliesWhen: "When syncing markdown",
+          judgment: "Serialize SOUL.md writes",
+          action: "Suggest lock-protected writes",
+          evidence: ev,
+          timestamp: "2026-12-20T04:00:00.000Z",
+        }),
+      /Timed out waiting for SoulStore lock/,
+    );
+    rmSync(lockPath, { force: true });
+
+    // Once lock is released, DB-backed sync succeeds and renders SOUL.md cleanly
+    const dbBackedOk = new SoulStore({ soulPath, db, lockTimeoutMs: 1_000, lockStaleMs: 15_000 });
+    const okRes = dbBackedOk.proposeOrApplyRule({
+      id: "rule_db_unlocked",
+      section: "testing_verification",
+      appliesWhen: "When lock is released",
+      judgment: "Write latest committed snapshot",
+      action: "Suggest verifying SOUL.md",
+      evidence: ev,
+      timestamp: "2026-12-20T05:00:00.000Z",
+    });
+    assert.equal(okRes.applied, true);
+    assert.equal(existsSync(lockPath), false);
+    const md = readFileSync(soulPath, "utf8");
+    assert.ok(md.includes("rule_db_unlocked"));
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });

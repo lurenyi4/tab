@@ -30,7 +30,6 @@ export interface TabPaths {
   stateDir: string;
   clipboardOwnerPath: string;
   latestSuggestionPath: string;
-  disarmPath: string;
   locksDir: string;
 }
 
@@ -85,7 +84,6 @@ export function resolveTabPaths(
     stateDir,
     clipboardOwnerPath: join(stateDir, "clipboard-owner.json"),
     latestSuggestionPath: join(stateDir, "latest.json"),
-    disarmPath: join(stateDir, "disarm.json"),
     locksDir: join(stateDir, "locks"),
   };
 }

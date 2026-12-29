@@ -897,6 +897,7 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       force: { type: "boolean", default: false },
       scope: { type: "string" },
       reason: { type: "string" },
+      all: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -917,6 +918,15 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       metrics.substantiveAgreementRate,
     );
     const persistedScopes = predictionStore.listDisarmedScopes();
+    const configScopes = config.v2.disarmedScopes ?? [];
+    const effectiveScopeMap = new Map<string, DisarmedScope>();
+    for (const entry of configScopes) {
+      effectiveScopeMap.set(entry.scope, entry);
+    }
+    for (const entry of persistedScopes) {
+      effectiveScopeMap.set(entry.scope, entry);
+    }
+    const effectiveDisarmedScopes = [...effectiveScopeMap.values()];
 
     if (action === "status") {
       const status = {
@@ -932,19 +942,25 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
             metrics.totalObserved >= config.v2.minV1CalibrationSamples &&
             observedAdoptionRate >= config.v2.minV1AdoptionRate,
         },
-        disarmedScopes: persistedScopes,
+        disarmedScopes: effectiveDisarmedScopes,
+        persistedDisarmedScopes: persistedScopes,
+        configDisarmedScopes: configScopes,
       };
 
       if (values.json) {
         printJson(io, status);
       } else {
+        const configNote =
+          configScopes.length > 0
+            ? ` (${configScopes.length} config-pinned in config.json: ${configScopes.map((s) => s.scope).join(", ")})`
+            : "";
         writeOut(
           io,
           [
             `V2 Auto-Continuation: ${status.enabled ? "ENABLED" : "DISABLED (default)"}`,
             `  V1 Readiness: ${status.v1Readiness.ready ? "READY" : "NOT READY"} (samples=${status.v1Readiness.observedSamples}/${status.v1Readiness.requiredSamples}, adoption=${(observedAdoptionRate * 100).toFixed(1)}%/${(config.v2.minV1AdoptionRate * 100).toFixed(1)}%)`,
             `  Caps: maxConsecutiveAutoTurns=${status.maxConsecutiveAutoTurns}, minContextRemainingRatio=${status.minContextRemainingRatio}`,
-            `  Active disarm scopes: ${status.disarmedScopes.length}`,
+            `  Active disarm scopes: ${status.disarmedScopes.length}${configNote}`,
             "",
           ].join("\n"),
         );
@@ -1097,13 +1113,70 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
     }
 
     if (action === "arm") {
+      if (values.all) {
+        for (const persisted of persistedScopes) {
+          predictionStore.removeDisarmedScope(persisted.scope);
+        }
+        const removedFromConfig = configScopes.length > 0;
+        if (removedFromConfig) {
+          config.v2.disarmedScopes = [];
+          saveConfig(config, paths);
+        }
+        if (values.json) {
+          printJson(io, { armed: true, scope: "*", all: true, removedFromConfig });
+        } else {
+          writeOut(
+            io,
+            removedFromConfig
+              ? "Removed all disarm entries from SQLite state and config.json.\n"
+              : "Removed all disarm entries.\n",
+          );
+        }
+        return 0;
+      }
+
       const scope = (values.scope ?? "*").trim() || "*";
       predictionStore.removeDisarmedScope(scope);
 
+      const remainingConfigScopes = configScopes.filter((entry) => entry.scope.trim() !== scope);
+      const removedFromConfig = remainingConfigScopes.length !== configScopes.length;
+      if (removedFromConfig) {
+        config.v2.disarmedScopes = remainingConfigScopes;
+        saveConfig(config, paths);
+      }
+
+      // Check whether a broader config-pinned scope (e.g. "*") still keeps this scope disarmed.
+      const blockingConfigScopes = remainingConfigScopes.filter(
+        (entry) =>
+          entry.forbidden !== false &&
+          (entry.scope.trim() === "*" || entry.scope.trim() === scope),
+      );
+      if (blockingConfigScopes.length > 0) {
+        const warning = `Scope "${scope}" remains disarmed by config.json (${blockingConfigScopes.map((s) => s.scope).join(", ")}). Run \`tab v2 arm --scope "*"\` or \`tab v2 arm --all\` to clear it.`;
+        if (values.json) {
+          printJson(io, {
+            armed: false,
+            scope,
+            removedFromConfig,
+            stillDisarmedByConfig: true,
+            blockingConfigScopes,
+            warning,
+          });
+        } else {
+          writeErr(io, `Warning: ${warning}\n`);
+        }
+        return 0;
+      }
+
       if (values.json) {
-        printJson(io, { armed: true, scope });
+        printJson(io, { armed: true, scope, removedFromConfig });
       } else {
-        writeOut(io, `Removed disarm entry for scope "${scope}".\n`);
+        writeOut(
+          io,
+          removedFromConfig
+            ? `Removed disarm entry for scope "${scope}" (including config.json).\n`
+            : `Removed disarm entry for scope "${scope}".\n`,
+        );
       }
       return 0;
     }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -1294,15 +1294,16 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
     const ownerFile = join(tmpDir, "clipboard-owner.json");
     try {
       let mgrFastRef: ClipboardManager | null = null;
+      let fastWritePromise: Promise<unknown> | null = null;
       const slowDeps = makeMockDeps({
         platform: "linux",
         env: { DISPLAY: ":0" },
         commands: ["xclip"],
         isOwnerProcessAlive: () => true,
         onRun: (_cmd, _args, opts) => {
-          // Simulate a newer process writing seq=2 while seq=1 is executing xclip
+          // Simulate a newer process attempting seq=2 while seq=1 is executing xclip
           if (opts?.input === "older-seq-1" && mgrFastRef) {
-            void mgrFastRef.writeSuggestion({
+            fastWritePromise = mgrFastRef.writeSuggestion({
               text: "newer-seq-2",
               predictionId: "p-2",
               predictionTimestampMs: 2000,
@@ -1330,6 +1331,9 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
         predictionTimestampMs: 1000,
         predictionSequence: 1,
       });
+      if (fastWritePromise) {
+        await fastWritePromise;
+      }
 
       // Persisted ownership MUST retain seq=2 (not overwritten by seq=1)
       assert.equal(mgrFast.getLastOwnership()?.predictionSequence, 2);
@@ -1349,6 +1353,112 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
       assert.equal(existsSync(ownerFile), true);
       fileMgr.reset();
       assert.equal(existsSync(ownerFile), false);
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("P2 regression: ClipboardManager.writeSuggestion serializes concurrent OS writes + ownership persistence and reaps stale lock/.reap files", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tab-clip-serial-"));
+    const db = openTabDatabase(join(tmpDir, "tab.db"));
+    const lockPath = join(tmpDir, "clipboard.lock");
+    const reapLockPath = `${lockPath}.reap`;
+    try {
+      const trace: string[] = [];
+      const makeAsyncDeps = (label: string, delayMs: number): ClipboardRuntimeDeps => ({
+        platform: "linux",
+        env: { DISPLAY: ":0" },
+        hasCommand: (cmd) => cmd === "xclip",
+        runCommand: async () => {
+          trace.push(`enter-${label}`);
+          await new Promise((r) => setTimeout(r, delayMs));
+          trace.push(`exit-${label}`);
+          return { ok: true, exitCode: 0, stdout: "", pid: label === "1" ? 11111 : 22222 };
+        },
+        isOwnerProcessAlive: () => true,
+      });
+
+      const mgr1 = new ClipboardManager({
+        deps: makeAsyncDeps("1", 40),
+        config: { mode: "always" },
+        db,
+        lockPath,
+      });
+      const mgr2 = new ClipboardManager({
+        deps: makeAsyncDeps("2", 10),
+        config: { mode: "always" },
+        db,
+        lockPath,
+      });
+
+      const [res1, res2] = await Promise.all([
+        mgr1.writeSuggestion({
+          text: "first suggestion",
+          predictionId: "p-1",
+          predictionTimestampMs: 1000,
+          predictionSequence: 1,
+        }),
+        mgr2.writeSuggestion({
+          text: "second suggestion",
+          predictionId: "p-2",
+          predictionTimestampMs: 2000,
+          predictionSequence: 2,
+        }),
+      ]);
+
+      assert.equal(res1.status, "written");
+      assert.equal(res2.status, "written");
+      // Strictly non-overlapping critical sections
+      assert.deepEqual(trace, ["enter-1", "exit-1", "enter-2", "exit-2"]);
+      assert.equal(mgr1.getLastOwnership()?.predictionSequence, 2);
+      assert.equal(existsSync(lockPath), false);
+
+      // Stale main lock + stale .reap lock are reaped cleanly
+      writeFileSync(lockPath, "stale", "utf8");
+      writeFileSync(reapLockPath, "stale-reap", "utf8");
+      const past = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, past, past);
+      utimesSync(reapLockPath, past, past);
+
+      const mgrReap = new ClipboardManager({
+        deps: makeAsyncDeps("3", 5),
+        config: { mode: "always" },
+        db,
+        lockPath,
+        lockStaleMs: 1_000,
+        lockTimeoutMs: 1_000,
+      });
+      const res3 = await mgrReap.writeSuggestion({
+        text: "third suggestion",
+        predictionId: "p-3",
+        predictionTimestampMs: 3000,
+        predictionSequence: 3,
+      });
+      assert.equal(res3.status, "written");
+      assert.equal(existsSync(lockPath), false);
+      assert.equal(existsSync(reapLockPath), false);
+
+      // Live lock timeout fails gracefully (never throws)
+      writeFileSync(lockPath, "live-lock", "utf8");
+      const mgrTimeout = new ClipboardManager({
+        deps: makeAsyncDeps("4", 5),
+        config: { mode: "always" },
+        db,
+        lockPath,
+        lockTimeoutMs: 50,
+        lockStaleMs: 15_000,
+      });
+      const resTimeout = await mgrTimeout.writeSuggestion({
+        text: "fourth suggestion",
+        predictionId: "p-4",
+        predictionTimestampMs: 4000,
+        predictionSequence: 4,
+      });
+      assert.equal(resTimeout.status, "failed");
+      assert.equal(resTimeout.queuedOnly, true);
+      assert.match(resTimeout.reason ?? "", /Timed out waiting for ClipboardManager lock/);
+      rmSync(lockPath, { force: true });
     } finally {
       db.close();
       rmSync(tmpDir, { recursive: true, force: true });

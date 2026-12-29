@@ -436,6 +436,10 @@ export interface SoulStoreOptions {
   soulPath?: string;
   /** Optional SQLite database for durable `soul_revisions` audit log. */
   db?: TabDatabase;
+  /** Optional lock acquisition timeout in ms (default 5000). */
+  lockTimeoutMs?: number;
+  /** Optional stale lockfile TTL in ms (default 15000). */
+  lockStaleMs?: number;
 }
 
 export class SoulStore {
@@ -444,6 +448,8 @@ export class SoulStore {
   private readonly db?: TabDatabase;
   private readonly fileRevisionsPath: string;
   private readonly lockPath: string;
+  private readonly lockTimeoutMs: number;
+  private readonly lockStaleMs: number;
 
   constructor(options: SoulStoreOptions = {}) {
     const defaultPaths = resolveTabPaths();
@@ -453,12 +459,14 @@ export class SoulStore {
     this.fileRevisionsPath = join(baseDir, "state", "soul-revisions.json");
     this.lockPath = join(baseDir, "state", "soul-state.lock");
     this.db = options.db;
+    this.lockTimeoutMs = options.lockTimeoutMs ?? 5_000;
+    this.lockStaleMs = options.lockStaleMs ?? 15_000;
   }
 
   private withFileLock<T>(fn: () => T): T {
     mkdirSync(dirname(this.lockPath), { recursive: true, mode: 0o700 });
-    const deadline = Date.now() + 5_000;
-    const staleMs = 15_000;
+    const deadline = Date.now() + this.lockTimeoutMs;
+    const staleMs = this.lockStaleMs;
     let fd: number | null = null;
 
     while (fd === null) {
@@ -467,6 +475,8 @@ export class SoulStore {
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | undefined)?.code;
         if (code !== "EEXIST") throw err;
+
+        let shouldRetryImmediately = false;
         try {
           const st = statSync(this.lockPath);
           if (Date.now() - st.mtimeMs > staleMs) {
@@ -475,10 +485,30 @@ export class SoulStore {
             const reapLockPath = `${this.lockPath}.reap`;
             let reapFd: number | null = null;
             try {
-              reapFd = openSync(reapLockPath, "wx", 0o600);
-              const rechecked = statSync(this.lockPath);
-              if (Date.now() - rechecked.mtimeMs > staleMs) {
-                unlinkSync(this.lockPath);
+              try {
+                reapFd = openSync(reapLockPath, "wx", 0o600);
+              } catch (reapErr) {
+                const reapCode = (reapErr as NodeJS.ErrnoException | undefined)?.code;
+                if (reapCode === "EEXIST") {
+                  // Reap a stale `.reap` lockfile left behind by a crashed reaper.
+                  try {
+                    const reapSt = statSync(reapLockPath);
+                    if (Date.now() - reapSt.mtimeMs > staleMs) {
+                      unlinkSync(reapLockPath);
+                      reapFd = openSync(reapLockPath, "wx", 0o600);
+                    }
+                  } catch {
+                    // Another process is actively reaping or already removed reapLockPath
+                  }
+                }
+              }
+
+              if (reapFd !== null) {
+                const rechecked = statSync(this.lockPath);
+                if (Date.now() - rechecked.mtimeMs > staleMs) {
+                  unlinkSync(this.lockPath);
+                  shouldRetryImmediately = true;
+                }
               }
             } catch {
               // Another process is reaping or the lock was already released
@@ -496,13 +526,19 @@ export class SoulStore {
                 }
               }
             }
-            continue;
           }
-        } catch {
-          continue;
+        } catch (statErr) {
+          const statCode = (statErr as NodeJS.ErrnoException | undefined)?.code;
+          if (statCode === "ENOENT") {
+            shouldRetryImmediately = true;
+          }
         }
+
         if (Date.now() >= deadline) {
           throw new Error(`Timed out waiting for SoulStore lock at ${this.lockPath}`);
+        }
+        if (shouldRetryImmediately) {
+          continue;
         }
         const sleepUntil = Date.now() + 10;
         while (Date.now() < sleepUntil) {
@@ -608,14 +644,24 @@ export class SoulStore {
   }
 
   private syncSoulMarkdown(state?: PersistedSoulState): void {
-    // When backed by SQLite, always render from the latest committed DB snapshot
-    // after COMMIT so SOUL.md never reflects rolled-back or stale uncommitted state.
-    const committed = this.db ? this.readState() : (state ?? this.readState());
-    const existingMd = existsSync(this.soulPath)
-      ? readFileSync(this.soulPath, "utf8")
-      : null;
-    const rendered = renderFullSoulMarkdown(existingMd, committed.rules, committed.revision);
-    writeFileAtomic(this.soulPath, rendered, 0o600);
+    const writeMarkdown = (): void => {
+      // When backed by SQLite, always render from the latest committed DB snapshot
+      // inside the file lock so concurrent processes cannot overwrite SOUL.md out of order
+      // or clobber manual user edits outside markers.
+      const committed = this.db ? this.readState() : (state ?? this.readState());
+      const existingMd = existsSync(this.soulPath)
+        ? readFileSync(this.soulPath, "utf8")
+        : null;
+      const rendered = renderFullSoulMarkdown(existingMd, committed.rules, committed.revision);
+      writeFileAtomic(this.soulPath, rendered, 0o600);
+    };
+
+    if (this.db) {
+      this.withFileLock(writeMarkdown);
+    } else {
+      // Standalone file-backed mutations already hold `this.withFileLock` via `runSerialized`.
+      writeMarkdown();
+    }
   }
 
   private appendRevision(entry: Omit<SoulRevisionEntry, "revision">): number {

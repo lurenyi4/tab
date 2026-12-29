@@ -724,10 +724,7 @@ describe("CodexAdapter — Rollout parsing (.jsonl & .jsonl.zst), Stop hook, and
       prompt: "Run the remaining integration tests",
     });
     assert.equal(v2Out.exitCode, 0);
-    assert.deepEqual(JSON.parse(v2Out.stdout), {
-      decision: "block",
-      reason: "Run the remaining integration tests",
-    });
+    assert.equal(v2Out.stdout, "{}");
 
     // Seed sibling hooks in hooks.json before install
     const hooksPath = join(codexHome, "hooks.json");

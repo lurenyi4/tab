@@ -13,7 +13,8 @@
  * - Never throws unhandled errors or disrupts the host coding agent
  */
 
-import { readFileSync, unlinkSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { dirname } from "node:path";
 import {
   DEFAULT_CLIPBOARD_CONFIG,
   writeFileAtomic,
@@ -99,6 +100,12 @@ export interface ClipboardManagerOptions {
   db?: TabDatabase;
   /** Optional fallback path to persist `clipboard-owner.json` (`0600`, atomic write) when `db` is absent. */
   ownerStatePath?: string;
+  /** Optional lockfile path to serialize concurrent OS clipboard writes + ownership persistence. */
+  lockPath?: string;
+  /** Optional lock acquisition timeout in ms (default 5000). */
+  lockTimeoutMs?: number;
+  /** Optional stale lockfile TTL in ms (default 15000). */
+  lockStaleMs?: number;
 }
 
 function parseOwnerStateObject(parsed: unknown): ClipboardOwnershipState | null {
@@ -143,12 +150,20 @@ function saveOwnerState(filePath: string, state: ClipboardOwnershipState): void 
   }
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export class ClipboardManager {
   private readonly config: ClipboardConfig;
   private readonly deps: ClipboardRuntimeDeps;
   private readonly db?: TabDatabase;
   private readonly ownerStatePath?: string;
+  private readonly lockPath?: string;
+  private readonly lockTimeoutMs: number;
+  private readonly lockStaleMs: number;
   private lastOwnership: ClipboardOwnershipState | null;
+  private writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: ClipboardManagerOptions = {}) {
     this.config = {
@@ -158,7 +173,124 @@ export class ClipboardManager {
     this.deps = options.deps ?? createDefaultClipboardDeps();
     this.db = options.db;
     this.ownerStatePath = options.ownerStatePath;
+    this.lockPath =
+      options.lockPath ??
+      (options.ownerStatePath
+        ? `${options.ownerStatePath}.lock`
+        : options.db && options.db.path !== ":memory:"
+          ? `${options.db.path}.clipboard.lock`
+          : undefined);
+    this.lockTimeoutMs = options.lockTimeoutMs ?? 5_000;
+    this.lockStaleMs = options.lockStaleMs ?? 15_000;
     this.lastOwnership = this.loadPersistedOwnership();
+  }
+
+  private async withAsyncFileLock<T>(fn: () => Promise<T>): Promise<T> {
+    if (!this.lockPath) {
+      return await fn();
+    }
+
+    mkdirSync(dirname(this.lockPath), { recursive: true, mode: 0o700 });
+    const deadline = Date.now() + this.lockTimeoutMs;
+    const staleMs = this.lockStaleMs;
+    let fd: number | null = null;
+
+    while (fd === null) {
+      try {
+        fd = openSync(this.lockPath, "wx", 0o600);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== "EEXIST") throw err;
+
+        let shouldRetryImmediately = false;
+        try {
+          const st = statSync(this.lockPath);
+          if (Date.now() - st.mtimeMs > staleMs) {
+            const reapLockPath = `${this.lockPath}.reap`;
+            let reapFd: number | null = null;
+            try {
+              try {
+                reapFd = openSync(reapLockPath, "wx", 0o600);
+              } catch (reapErr) {
+                const reapCode = (reapErr as NodeJS.ErrnoException | undefined)?.code;
+                if (reapCode === "EEXIST") {
+                  try {
+                    const reapSt = statSync(reapLockPath);
+                    if (Date.now() - reapSt.mtimeMs > staleMs) {
+                      unlinkSync(reapLockPath);
+                      reapFd = openSync(reapLockPath, "wx", 0o600);
+                    }
+                  } catch {
+                    // Another process is actively reaping or already removed reapLockPath
+                  }
+                }
+              }
+
+              if (reapFd !== null) {
+                const rechecked = statSync(this.lockPath);
+                if (Date.now() - rechecked.mtimeMs > staleMs) {
+                  unlinkSync(this.lockPath);
+                  shouldRetryImmediately = true;
+                }
+              }
+            } catch {
+              // Another process is reaping or the lock was already released
+            } finally {
+              if (reapFd !== null) {
+                try {
+                  closeSync(reapFd);
+                } catch {
+                  // Ignore close error
+                }
+                try {
+                  unlinkSync(reapLockPath);
+                } catch {
+                  // Ignore unlink error
+                }
+              }
+            }
+          }
+        } catch (statErr) {
+          const statCode = (statErr as NodeJS.ErrnoException | undefined)?.code;
+          if (statCode === "ENOENT") {
+            shouldRetryImmediately = true;
+          }
+        }
+
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for ClipboardManager lock at ${this.lockPath}`);
+        }
+        if (shouldRetryImmediately) {
+          continue;
+        }
+        await delay(10);
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+      try {
+        unlinkSync(this.lockPath);
+      } catch {
+        // Ignore unlink error
+      }
+    }
+  }
+
+  private runSerializedWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const run = (): Promise<T> => this.withAsyncFileLock(fn);
+    const next = this.writeQueue.then(run, run);
+    this.writeQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   private loadPersistedOwnership(): ClipboardOwnershipState | null {
@@ -348,6 +480,22 @@ export class ClipboardManager {
    * NEVER throws unhandled errors.
    */
   async writeSuggestion(request: ClipboardWriteRequest): Promise<ClipboardDeliveryResult> {
+    try {
+      return await this.runSerializedWrite(async () => this.writeSuggestionSerialized(request));
+    } catch (err) {
+      return {
+        status: "failed",
+        clipboardStatus: "failed",
+        backend: "none",
+        reason: err instanceof Error ? err.message : String(err),
+        queuedOnly: true,
+      };
+    }
+  }
+
+  private async writeSuggestionSerialized(
+    request: ClipboardWriteRequest,
+  ): Promise<ClipboardDeliveryResult> {
     try {
       const manual = request.manual === true;
       // Reload ownership state on every write so concurrent processes see the latest owner.
