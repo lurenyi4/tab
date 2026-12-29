@@ -184,27 +184,27 @@ function createPredictionStoreV2Persistence(store: PredictionStore): V2StatePers
       if (!parsed) return 0;
       return store.getConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
     },
-    setConsecutiveAutoTurns(sessionKey: string, count: number): void {
+    getSessionCircuitState(sessionKey: string) {
+      const parsed = splitSessionGateKey(sessionKey);
+      if (!parsed) {
+        return {
+          consecutiveAutoTurns: 0,
+          recentSuggestionHashes: [],
+          lastProgressFingerprint: null,
+        };
+      }
+      return store.getSessionCircuitState(parsed.agent, parsed.sessionId);
+    },
+    setSessionCircuitState(sessionKey, state): void {
       const parsed = splitSessionGateKey(sessionKey);
       if (!parsed) return;
-      if (count <= 0) {
-        store.resetConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
-        return;
-      }
-      const current = store.getConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
-      if (count > current) {
-        for (let i = current; i < count; i++) {
-          store.incrementConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
-        }
-      } else if (count < current) {
-        store.resetConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
-        for (let i = 0; i < count; i++) {
-          store.incrementConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
-        }
-      }
+      store.setSessionCircuitState(parsed.agent, parsed.sessionId, state);
     },
     loadDisarmedScopes(): DisarmedScope[] {
       return store.listDisarmedScopes();
+    },
+    runInTransaction<T>(fn: () => T): T {
+      return store.transaction(fn);
     },
   };
 }
@@ -263,7 +263,6 @@ export class TabOrchestrator {
   private readonly now: () => Date;
   private readonly activeSlots = new Map<string, SessionSlot>();
   private generationCounter = 0;
-  private predictionSequenceCounter = 0;
 
   constructor(options: TabOrchestratorOptions) {
     this.registry = options.registry;
@@ -289,6 +288,7 @@ export class TabOrchestrator {
       options.clipboard ??
       new ClipboardManager({
         config: this.config.clipboard,
+        db: this.db,
         ownerStatePath: this.paths.clipboardOwnerPath,
       });
     this.v2Gate =
@@ -319,6 +319,11 @@ export class TabOrchestrator {
       existing.controller.abort();
     }
     this.activeSlots.delete(key);
+    try {
+      this.predictionStore.supersedeSessionLease(agent, sessionId);
+    } catch {
+      // Best-effort if DB is already closed
+    }
   }
 
   /** Handle a normalized host `StopEventContext` end-to-end. */
@@ -398,7 +403,7 @@ export class TabOrchestrator {
       return this.makeSkippedResult("tab_disabled");
     }
 
-    // Acquire single-slot latest-wins per-session AbortController.
+    // Acquire single-slot latest-wins per-session AbortController + cross-process SQLite lease.
     const slotKey = buildSessionGateKey(sessionInput.agent, sessionInput.sessionId);
     const prevSlot = this.activeSlots.get(slotKey);
     if (prevSlot && !prevSlot.controller.signal.aborted) {
@@ -407,6 +412,15 @@ export class TabOrchestrator {
     const generation = ++this.generationCounter;
     const controller = new AbortController();
     this.activeSlots.set(slotKey, { generation, controller });
+
+    const startedMs = this.now().getTime();
+    const leaseTtlMs = Math.max(this.config.prediction.timeoutMs + 15_000, 30_000);
+    const sessionLease = this.predictionStore.acquireSessionLease(
+      sessionInput.agent,
+      sessionInput.sessionId,
+      leaseTtlMs,
+      { nowMs: startedMs },
+    );
 
     const onExternalAbort = (): void => {
       if (!controller.signal.aborted) {
@@ -423,12 +437,19 @@ export class TabOrchestrator {
 
     const isLatestSlot = (): boolean => {
       const current = this.activeSlots.get(slotKey);
-      return current !== undefined && current.generation === generation;
+      if (current === undefined || current.generation !== generation) {
+        return false;
+      }
+      return this.predictionStore.isSessionLeaseCurrent(
+        sessionInput.agent,
+        sessionInput.sessionId,
+        sessionLease.leaseToken,
+        this.now().getTime(),
+      );
     };
 
     const session: SessionRef = { ...sessionInput };
-    const startedMs = this.now().getTime();
-    const predictionSequence = ++this.predictionSequenceCounter;
+    const predictionSequence = this.predictionStore.nextPredictionSequence();
 
     try {
       // 1. Freeze pre-prediction session fingerprint & content-free clipboard state
@@ -630,23 +651,21 @@ export class TabOrchestrator {
           ? Math.max(0, options.contextWindow.maxTokens - options.contextWindow.usedTokens)
           : undefined;
 
-      const dialogueReview = extractVisibleDialogue(visibleTurns, {
-        remainingContextTokens,
-        recentTurnsLimit: this.config.prediction.visibleTurnsLimit,
-      });
-
       const objectiveProjectState: ObjectiveProjectState | null = this.config.prediction
         .includeGitState
         ? collectObjectiveProjectState(session.cwd)
         : null;
 
       // 4. Build KV-Cache-friendly Form A suffix
+      // Pass `visibleTurns` directly so native-fork branches apply COMPACT_NATIVE_BRANCH_DIALOGUE_TOKENS (768).
       const suffix = buildPredictionSuffix({
         soulPack: soulPackResult.text || null,
         soulMaxTokens: this.config.prediction.soulMaxTokens,
         projectHistorySnippets,
         projectKey: session.projectKey,
-        dialogueReview,
+        visibleTurns,
+        visibleTurnsLimit: this.config.prediction.visibleTurnsLimit,
+        remainingContextTokens,
         nativeBranchHasFullContext: adapter.capabilities.supportsNativeFork,
         objectiveProjectState,
         pendingDialog: options.pendingDialog,
@@ -757,8 +776,13 @@ export class TabOrchestrator {
       let stopHookDecision: StopHookDecision = { mode: "v1_observe" };
 
       if (parsed.decision === "SUGGEST" && parsed.suggestion) {
-        // 8a. Optional V2 opt-in auto-hook injection check (strictly off by default)
-        if (options.syncV2 === true && this.config.v2.enabled === true) {
+        // 8a. Optional V2 opt-in auto-hook injection check (strictly off by default
+        // and disabled for adapters that do not support synchronous V2 continuation inject)
+        if (
+          options.syncV2 === true &&
+          this.config.v2.enabled === true &&
+          adapter.capabilities.supportsV2ContinuationInject === true
+        ) {
           const metrics = this.predictionStore.computeEvaluationMetrics();
           const turnId = session.turnId ?? fingerprintBefore ?? predictionId;
           v2Decision = this.v2Gate.evaluateInjection({
@@ -771,9 +795,9 @@ export class TabOrchestrator {
             predictionId,
             prediction: parsed,
             evaluationMetrics: metrics,
-            v1ReliabilityOverride: options.v1ReliabilityOverride,
+            v1ReliabilityOverride:
+              options.v1ReliabilityOverride ?? this.config.v2.v1ReliabilityOverride,
             extraDisarmedScopes: options.extraDisarmedScopes,
-            disarmPath: this.paths.disarmPath,
             sessionMutated: false,
             stopHookActive: options.stopHookActive,
             hasBackgroundWork: options.hasBackgroundWork,
@@ -897,6 +921,15 @@ export class TabOrchestrator {
       const current = this.activeSlots.get(slotKey);
       if (current && current.generation === generation) {
         this.activeSlots.delete(slotKey);
+      }
+      try {
+        this.predictionStore.releaseSessionLease(
+          sessionInput.agent,
+          sessionInput.sessionId,
+          sessionLease.leaseToken,
+        );
+      } catch {
+        // Best-effort lease release on shutdown
       }
     }
   }
@@ -1044,7 +1077,7 @@ export async function bootstrapDefaultPiRuntime(
   ensureTabHome(paths);
   const config = loadConfig(paths);
   const db = openTabDatabase(paths.dbPath);
-  const registry = createDefaultAdapterRegistry({ env });
+  const registry = createDefaultAdapterRegistry({ env, config });
   const orchestrator = new TabOrchestrator({
     registry,
     db,

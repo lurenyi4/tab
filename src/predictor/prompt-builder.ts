@@ -19,6 +19,7 @@ import {
   redactSecrets,
   sha256,
   truncateHead,
+  truncateTail,
   type ObjectiveProjectState,
   type VisibleTurn,
 } from "../core/index.ts";
@@ -367,7 +368,10 @@ export function buildPredictionSuffix(input: BuildPredictionSuffixInput): BuiltP
     const targetBodyChars = block.body.length - excess;
 
     if (targetBodyChars >= 120) {
-      const trunc = truncateHead(block.body, targetBodyChars);
+      const trunc =
+        block.name === "sessionDialogue"
+          ? truncateTail(block.body, targetBodyChars)
+          : truncateHead(block.body, targetBodyChars);
       block.body = trunc.text;
       block.truncated = true;
       truncatedSections.add(block.name);

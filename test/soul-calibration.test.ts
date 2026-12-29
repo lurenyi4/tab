@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -450,6 +450,309 @@ test("SoulStore reconstructs historical rule versions via soul_revisions without
       includeManualNotes: false,
     });
     assert.ok(packJul.text.includes("FUTURE_2026_UPDATED_JUDGMENT"));
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("calibrateFromHistory uses immutable calibration keys (zero duplicate evidence or redundant soul_revisions when new calibrations arrive)", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const db = openTabDatabase(dbPath);
+  try {
+    const historyStore = new HistoryStore(db);
+    const predictionStore = new PredictionStore(db);
+    const soulStore = new SoulStore({ soulPath, db });
+    const calibrator = new SoulCalibrator({
+      soulStore,
+      historyStore,
+      predictionStore,
+      minEvidenceCount: 2,
+    });
+
+    // Seed 2 overreach calibrations
+    for (let i = 1; i <= 2; i += 1) {
+      predictionStore.savePrediction(
+        makePred(`pred_ov_${i}`, `sess_ov_${i}`, "push to main", `2026-12-20T0${i}:00:00.000Z`, `proj_${i}`),
+      );
+      predictionStore.saveCalibration({
+        id: `cal_ov_${i}`,
+        predictionId: `pred_ov_${i}`,
+        agent: "claude",
+        sessionId: `sess_ov_${i}`,
+        projectKey: `proj_${i}`,
+        predictedDecision: "SUGGEST",
+        predictedText: "push to main",
+        actualUserText: "do not push yet, just run tests",
+        classification: "different_input",
+        editDistance: 0.7,
+        rawEditDistance: 20,
+        substantiveAgreement: false,
+        unnecessaryContinuation: false,
+        overreach: true,
+        editInsight: "scope_or_boundary_pushback: user restricted scope",
+        category: "human_decision_required",
+        recordedAt: `2026-12-20T0${i}:05:00.000Z`,
+      });
+    }
+
+    const firstPass = calibrator.calibrateFromHistory();
+    assert.equal(firstPass.promotedRules.length, 1);
+    const ruleAfterFirst = soulStore.getRule("rule_confirm_before_risky_boundary");
+    assert.ok(ruleAfterFirst);
+    assert.equal(ruleAfterFirst.evidence.length, 2);
+
+    const revCountAfterFirst = db.get<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM soul_revisions WHERE rule_id = ?",
+      ["rule_confirm_before_risky_boundary"],
+    )?.cnt ?? 0;
+
+    // Insert a NEW unrelated calibration (shifts descending order indices!)
+    predictionStore.savePrediction(
+      makePred("pred_unrel", "sess_unrel", "check lint", "2026-12-21T10:00:00.000Z", "proj_3"),
+    );
+    predictionStore.saveCalibration({
+      id: "cal_unrel",
+      predictionId: "pred_unrel",
+      agent: "codex",
+      sessionId: "sess_unrel",
+      projectKey: "proj_3",
+      predictedDecision: "SUGGEST",
+      predictedText: "check lint",
+      actualUserText: "check lint",
+      classification: "adopted_verbatim",
+      editDistance: 0,
+      rawEditDistance: 0,
+      substantiveAgreement: true,
+      unnecessaryContinuation: false,
+      overreach: false,
+      editInsight: null,
+      category: "testing_verification",
+      recordedAt: "2026-12-21T10:01:00.000Z",
+    });
+
+    // Re-running calibrateFromHistory MUST be idempotent: 0 duplicate evidence refs, 0 redundant soul_revisions
+    const secondPass = calibrator.calibrateFromHistory();
+    assert.equal(secondPass.promotedRules.length, 0);
+    const ruleAfterSecond = soulStore.getRule("rule_confirm_before_risky_boundary");
+    assert.ok(ruleAfterSecond);
+    assert.equal(ruleAfterSecond.evidence.length, 2, "Evidence array must not grow with duplicate refs");
+    const revCountAfterSecond = db.get<{ cnt: number }>(
+      "SELECT COUNT(*) AS cnt FROM soul_revisions WHERE rule_id = ?",
+      ["rule_confirm_before_risky_boundary"],
+    )?.cnt ?? 0;
+    assert.equal(revCountAfterSecond, revCountAfterFirst, "No redundant soul_revisions should be appended");
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SoulStore SQLite transactional state preserves concurrent rules and manual SOUL.md notes across independent instances", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const db1 = openTabDatabase(dbPath);
+  const db2 = openTabDatabase(dbPath);
+  try {
+    const storeA = new SoulStore({ soulPath, db: db1 });
+    const storeB = new SoulStore({ soulPath, db: db2 });
+
+    // User adds manual notes outside managed markers
+    writeFileSync(
+      soulPath,
+      [
+        "# My Personal SOUL Notes",
+        "Always keep manual notes intact outside markers.",
+        "",
+        "<!-- TAB:SOUL:START -->",
+        "<!-- TAB:SOUL:END -->",
+        "",
+        "## Footer Notes",
+        "Manual footer preserved.",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const ev = (id: string) => [
+      { agent: "claude" as const, sessionId: `s_${id}_1`, messageIndex: 1, projectKey: "p1", timestamp: "2026-12-20T01:00:00.000Z" },
+      { agent: "codex" as const, sessionId: `s_${id}_2`, messageIndex: 2, projectKey: "p2", timestamp: "2026-12-20T02:00:00.000Z" },
+    ];
+
+    // Interleaved mutations from two separate SoulStore instances sharing SQLite
+    storeA.proposeOrApplyRule({
+      id: "rule_a",
+      section: "testing_verification",
+      appliesWhen: "After editing backend",
+      judgment: "Run unit tests first",
+      action: "Suggest unit tests",
+      evidence: ev("a"),
+      timestamp: "2026-12-20T03:00:00.000Z",
+    });
+    storeB.proposeOrApplyRule({
+      id: "rule_b",
+      section: "code_quality",
+      appliesWhen: "Before refactoring",
+      judgment: "Keep diffs minimal",
+      action: "Suggest minimal diff",
+      evidence: ev("b"),
+      timestamp: "2026-12-20T04:00:00.000Z",
+    });
+
+    // Both rules must exist in both instances without lost updates
+    assert.ok(storeA.getRule("rule_a"));
+    assert.ok(storeA.getRule("rule_b"));
+    assert.ok(storeB.getRule("rule_a"));
+    assert.ok(storeB.getRule("rule_b"));
+
+    // Revert rule_b via storeA, then undo via storeB
+    assert.equal(storeA.revertRule("rule_b", "2026-12-20T05:00:00.000Z").applied, true);
+    assert.equal(storeB.getRule("rule_b"), null);
+    const undone = storeB.undoLastChange();
+    assert.equal(undone.undone, true);
+    assert.ok(storeA.getRule("rule_b"));
+
+    // Manual notes outside markers MUST be preserved in SOUL.md
+    const rendered = readFileSync(soulPath, "utf8");
+    assert.ok(rendered.includes("Always keep manual notes intact outside markers."));
+    assert.ok(rendered.includes("Manual footer preserved."));
+    assert.ok(rendered.includes("Run unit tests first"));
+    assert.ok(rendered.includes("Keep diffs minimal"));
+  } finally {
+    db1.close();
+    db2.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SoulStore repeated undoLastChange() walks back through distinct revisions instead of repeating the same revision", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const db = openTabDatabase(dbPath);
+  try {
+    const store = new SoulStore({ soulPath, db });
+    const ev = (id: string) => [
+      { agent: "claude" as const, sessionId: `s_${id}_1`, messageIndex: 1, projectKey: "p1", timestamp: "2026-12-20T01:00:00.000Z" },
+      { agent: "codex" as const, sessionId: `s_${id}_2`, messageIndex: 2, projectKey: "p2", timestamp: "2026-12-20T02:00:00.000Z" },
+    ];
+
+    store.proposeOrApplyRule({
+      id: "rule_first",
+      section: "testing_verification",
+      appliesWhen: "After editing backend",
+      judgment: "Run unit tests first",
+      action: "Suggest unit tests",
+      evidence: ev("1"),
+      timestamp: "2026-12-20T03:00:00.000Z",
+    });
+    store.proposeOrApplyRule({
+      id: "rule_second",
+      section: "code_quality",
+      appliesWhen: "Before refactoring",
+      judgment: "Keep diffs minimal",
+      action: "Suggest minimal diff",
+      evidence: ev("2"),
+      timestamp: "2026-12-20T04:00:00.000Z",
+    });
+
+    assert.equal(store.listRules().length, 2);
+
+    // 1st undo removes rule_second
+    const u1 = store.undoLastChange();
+    assert.equal(u1.undone, true);
+    assert.equal(store.getRule("rule_second"), null);
+    assert.ok(store.getRule("rule_first"));
+
+    // 2nd undo removes rule_first (does NOT repeat undo of rev 2)
+    const u2 = store.undoLastChange();
+    assert.equal(u2.undone, true);
+    assert.equal(store.getRule("rule_first"), null);
+    assert.equal(store.listRules().length, 0);
+
+    // 3rd undo has nothing left to undo
+    const u3 = store.undoLastChange();
+    assert.equal(u3.undone, false);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SoulStore.withFileLock honors deadline on fresh .reap lockfile, reaps stale .reap lockfile, and serializes DB-backed syncSoulMarkdown", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const stateDir = join(dir, "state");
+  const lockPath = join(stateDir, "soul-state.lock");
+  const reapLockPath = `${lockPath}.reap`;
+  mkdirSync(stateDir, { recursive: true });
+
+  const ev = [
+    { agent: "claude" as const, sessionId: "s_lock_1", messageIndex: 1, projectKey: "p1", timestamp: "2026-12-20T01:00:00.000Z" },
+    { agent: "codex" as const, sessionId: "s_lock_2", messageIndex: 2, projectKey: "p2", timestamp: "2026-12-20T02:00:00.000Z" },
+  ];
+
+  const db = openTabDatabase(dbPath);
+  try {
+    // 1. Stale main lock + FRESH .reap lock -> must NOT busy-loop forever; must honor lockTimeoutMs
+    writeFileSync(lockPath, "stale-main", "utf8");
+    const past = new Date(Date.now() - 60_000);
+    utimesSync(lockPath, past, past);
+    writeFileSync(reapLockPath, "active-reaper", "utf8");
+
+    const standaloneTimed = new SoulStore({ soulPath, lockTimeoutMs: 60, lockStaleMs: 1_000 });
+    const t0 = Date.now();
+    assert.throws(
+      () => standaloneTimed.ensureInitialized(),
+      /Timed out waiting for SoulStore lock/,
+    );
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed >= 40 && elapsed < 2_000, `Expected bounded timeout, got ${elapsed}ms`);
+
+    // 2. Stale main lock + STALE .reap lock -> must reap BOTH and succeed cleanly
+    utimesSync(reapLockPath, past, past);
+    const standaloneReap = new SoulStore({ soulPath, lockTimeoutMs: 1_000, lockStaleMs: 1_000 });
+    const added = standaloneReap.proposeOrApplyRule({
+      id: "rule_reaped",
+      section: "code_quality",
+      appliesWhen: "When adding file locks",
+      judgment: "Always bound lock retries",
+      action: "Suggest bounded deadline checks",
+      evidence: ev,
+      timestamp: "2026-12-20T03:00:00.000Z",
+    });
+    assert.equal(added.applied, true);
+    assert.equal(existsSync(lockPath), false, "Main lock must be released");
+    assert.equal(existsSync(reapLockPath), false, "Stale .reap lock must be cleaned up");
+
+    // 3. DB-backed syncSoulMarkdown() must acquire soul-state.lock before writing SOUL.md
+    writeFileSync(lockPath, "held-by-other-process", "utf8");
+    const dbBackedTimed = new SoulStore({ soulPath, db, lockTimeoutMs: 60, lockStaleMs: 15_000 });
+    assert.throws(
+      () =>
+        dbBackedTimed.proposeOrApplyRule({
+          id: "rule_db_locked",
+          section: "testing_verification",
+          appliesWhen: "When syncing markdown",
+          judgment: "Serialize SOUL.md writes",
+          action: "Suggest lock-protected writes",
+          evidence: ev,
+          timestamp: "2026-12-20T04:00:00.000Z",
+        }),
+      /Timed out waiting for SoulStore lock/,
+    );
+    rmSync(lockPath, { force: true });
+
+    // Once lock is released, DB-backed sync succeeds and renders SOUL.md cleanly
+    const dbBackedOk = new SoulStore({ soulPath, db, lockTimeoutMs: 1_000, lockStaleMs: 15_000 });
+    const okRes = dbBackedOk.proposeOrApplyRule({
+      id: "rule_db_unlocked",
+      section: "testing_verification",
+      appliesWhen: "When lock is released",
+      judgment: "Write latest committed snapshot",
+      action: "Suggest verifying SOUL.md",
+      evidence: ev,
+      timestamp: "2026-12-20T05:00:00.000Z",
+    });
+    assert.equal(okRes.applied, true);
+    assert.equal(existsSync(lockPath), false);
+    const md = readFileSync(soulPath, "utf8");
+    assert.ok(md.includes("rule_db_unlocked"));
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });

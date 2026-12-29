@@ -28,6 +28,7 @@ import {
   createDefaultAdapterRegistry,
   type AdapterRegistry,
 } from "../adapters/registry.ts";
+import { isPredictionBranchProcess } from "../adapters/types.ts";
 import {
   ClipboardManager,
   createDefaultClipboardDeps,
@@ -139,15 +140,6 @@ function resolveDefaultTabBinPath(io: CliIo): string {
   return fileURLToPath(import.meta.url);
 }
 
-function syncDisarmFile(paths: TabPaths, scopes: readonly DisarmedScope[]): void {
-  ensureTabHome(paths);
-  writeFileAtomic(
-    paths.disarmPath,
-    `${JSON.stringify({ version: 1, disarmedScopes: scopes }, null, 2)}\n`,
-    0o600,
-  );
-}
-
 async function cmdInit(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
   const { values } = parseArgs({
     args,
@@ -215,7 +207,7 @@ async function cmdDoctor(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
   const cwd = resolve(values.cwd ?? io.cwd ?? process.cwd());
   const paths = resolveTabPaths(undefined, env);
   const config = loadConfig(paths);
-  const registry = io.registry ?? createDefaultAdapterRegistry({ env });
+  const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
 
   const adapters = await registry.doctorAll(cwd);
 
@@ -310,7 +302,9 @@ async function cmdInstallOrUninstall(
     return 1;
   }
 
-  const registry = io.registry ?? createDefaultAdapterRegistry({ env });
+  const paths = resolveTabPaths(undefined, env);
+  const config = loadConfig(paths);
+  const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
   const targets =
     target === "all"
       ? registry.list()
@@ -327,13 +321,14 @@ async function cmdInstallOrUninstall(
   const projectCwd = resolve(values.cwd ?? io.cwd ?? process.cwd());
   const tabBinPath = resolveDefaultTabBinPath(io);
   const dryRun = Boolean(values["dry-run"]);
+  const syncStop = config.v2.enabled === true;
 
   const plans = [];
   for (const adapter of targets) {
     if (mode === "install") {
       const plan = dryRun
-        ? await adapter.planInstall({ tabBinPath, scope, projectCwd })
-        : await adapter.install({ tabBinPath, scope, projectCwd });
+        ? await adapter.planInstall({ tabBinPath, scope, projectCwd, syncStop })
+        : await adapter.install({ tabBinPath, scope, projectCwd, syncStop });
       plans.push(plan);
     } else {
       const plan = await adapter.uninstall({ scope, projectCwd });
@@ -376,11 +371,12 @@ async function cmdIngest(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
 
   const paths = resolveTabPaths(undefined, env);
   ensureTabHome(paths);
+  const config = loadConfig(paths);
   const cwd = resolve(values.cwd ?? io.cwd ?? process.cwd());
   const identity = deriveProjectIdentity(cwd);
   const limit = values.limit ? Math.max(1, Number.parseInt(values.limit, 10) || 20) : 20;
 
-  const registry = io.registry ?? createDefaultAdapterRegistry({ env });
+  const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
   if (values.agent && !registry.has(values.agent)) {
     writeErr(io, `Unknown agent "${values.agent}".\n`);
     return 1;
@@ -418,7 +414,19 @@ async function cmdIngest(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
       for (const filePath of files) {
         try {
           const parsed = await adapter.parseTranscript(filePath);
+          if (!values.file && (!parsed.cwd || !parsed.cwd.trim())) {
+            warnings.push(
+              `${adapter.id}:${filePath}: skipped discovered transcript with missing cwd (expected=${identity.projectKey})`,
+            );
+            continue;
+          }
           const sessionIdentity = parsed.cwd ? deriveProjectIdentity(parsed.cwd) : identity;
+          if (!values.file && sessionIdentity.projectKey !== identity.projectKey) {
+            warnings.push(
+              `${adapter.id}:${filePath}: skipped foreign project transcript (projectKey=${sessionIdentity.projectKey}, expected=${identity.projectKey})`,
+            );
+            continue;
+          }
           const res = historyStore.ingestVisibleTurns(
             {
               agent: adapter.id,
@@ -665,6 +673,7 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
         new ClipboardManager({
           config: config.clipboard,
           deps: createDefaultClipboardDeps(env),
+          db,
           ownerStatePath: paths.clipboardOwnerPath,
         });
       const result = await clipboard.writeManual(item.text, {
@@ -788,17 +797,7 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
   try {
     const predictionStore = new PredictionStore(db);
     const metrics = predictionStore.computeEvaluationMetrics({ agent, projectKey });
-    const recentTelemetry = predictionStore.getRecentCacheTelemetry({ agent, projectKey, limit: 100 });
-
-    const cacheBreakdown = {
-      verified_hit: 0,
-      verified_miss: 0,
-      expired_or_compacted: 0,
-      unverified: 0,
-    };
-    for (const row of recentTelemetry) {
-      cacheBreakdown[row.status] += 1;
-    }
+    const cacheBreakdown = predictionStore.getCacheTelemetryBreakdown({ agent, projectKey });
 
     const payload = {
       filter: { agent: agent ?? "all", projectKey: projectKey ?? "all" },
@@ -898,6 +897,7 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       force: { type: "boolean", default: false },
       scope: { type: "string" },
       reason: { type: "string" },
+      all: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -918,6 +918,15 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       metrics.substantiveAgreementRate,
     );
     const persistedScopes = predictionStore.listDisarmedScopes();
+    const configScopes = config.v2.disarmedScopes ?? [];
+    const effectiveScopeMap = new Map<string, DisarmedScope>();
+    for (const entry of configScopes) {
+      effectiveScopeMap.set(entry.scope, entry);
+    }
+    for (const entry of persistedScopes) {
+      effectiveScopeMap.set(entry.scope, entry);
+    }
+    const effectiveDisarmedScopes = [...effectiveScopeMap.values()];
 
     if (action === "status") {
       const status = {
@@ -933,19 +942,25 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
             metrics.totalObserved >= config.v2.minV1CalibrationSamples &&
             observedAdoptionRate >= config.v2.minV1AdoptionRate,
         },
-        disarmedScopes: [...config.v2.disarmedScopes, ...persistedScopes],
+        disarmedScopes: effectiveDisarmedScopes,
+        persistedDisarmedScopes: persistedScopes,
+        configDisarmedScopes: configScopes,
       };
 
       if (values.json) {
         printJson(io, status);
       } else {
+        const configNote =
+          configScopes.length > 0
+            ? ` (${configScopes.length} config-pinned in config.json: ${configScopes.map((s) => s.scope).join(", ")})`
+            : "";
         writeOut(
           io,
           [
             `V2 Auto-Continuation: ${status.enabled ? "ENABLED" : "DISABLED (default)"}`,
             `  V1 Readiness: ${status.v1Readiness.ready ? "READY" : "NOT READY"} (samples=${status.v1Readiness.observedSamples}/${status.v1Readiness.requiredSamples}, adoption=${(observedAdoptionRate * 100).toFixed(1)}%/${(config.v2.minV1AdoptionRate * 100).toFixed(1)}%)`,
             `  Caps: maxConsecutiveAutoTurns=${status.maxConsecutiveAutoTurns}, minContextRemainingRatio=${status.minContextRemainingRatio}`,
-            `  Active disarm scopes: ${status.disarmedScopes.length}`,
+            `  Active disarm scopes: ${status.disarmedScopes.length}${configNote}`,
             "",
           ].join("\n"),
         );
@@ -988,13 +1003,52 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         return 1;
       }
 
+      const syncInstalledClaudeHooks = async (syncStop: boolean): Promise<string[]> => {
+        const syncedFiles: string[] = [];
+        const cwd = resolve(io.cwd ?? process.cwd());
+        const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
+        const claudeAdapter = registry.get("claude");
+        if (!claudeAdapter) return syncedFiles;
+
+        const status = await claudeAdapter.detect(cwd);
+        if (!status.installed || status.hookFiles.length === 0) return syncedFiles;
+
+        const tabBinPath = resolveDefaultTabBinPath(io);
+        const projectSettingsPath = resolve(cwd, ".claude", "settings.json");
+        for (const hookFile of status.hookFiles) {
+          const isProjectScope = resolve(hookFile) === projectSettingsPath;
+          const plan = await claudeAdapter.install({
+            tabBinPath,
+            scope: isProjectScope ? "project" : "user",
+            ...(isProjectScope ? { projectCwd: cwd } : {}),
+            syncStop,
+          });
+          for (const change of plan.changes) {
+            syncedFiles.push(change.filePath);
+          }
+        }
+        return syncedFiles;
+      };
+
+      const forced = Boolean(values.force && (!samplesReady || !adoptionReady));
       config.v2.enabled = true;
+      if (forced && values.reason?.trim()) {
+        config.v2.v1ReliabilityOverride = {
+          acknowledged: true,
+          reason: values.reason.trim(),
+        };
+      } else {
+        delete config.v2.v1ReliabilityOverride;
+      }
       saveConfig(config, paths);
+      const syncedHooks = await syncInstalledClaudeHooks(true);
 
       const res = {
         enabled: true,
-        forced: Boolean(values.force && (!samplesReady || !adoptionReady)),
-        reason: values.reason ?? undefined,
+        forced,
+        reason: values.reason?.trim() || undefined,
+        v1ReliabilityOverride: config.v2.v1ReliabilityOverride ?? undefined,
+        syncedHooks,
       };
       if (values.json) {
         printJson(io, res);
@@ -1007,8 +1061,33 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
     if (action === "disable") {
       config.v2.enabled = false;
       saveConfig(config, paths);
+
+      const syncedHooks: string[] = [];
+      const cwd = resolve(io.cwd ?? process.cwd());
+      const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
+      const claudeAdapter = registry.get("claude");
+      if (claudeAdapter) {
+        const status = await claudeAdapter.detect(cwd);
+        if (status.installed && status.hookFiles.length > 0) {
+          const tabBinPath = resolveDefaultTabBinPath(io);
+          const projectSettingsPath = resolve(cwd, ".claude", "settings.json");
+          for (const hookFile of status.hookFiles) {
+            const isProjectScope = resolve(hookFile) === projectSettingsPath;
+            const plan = await claudeAdapter.install({
+              tabBinPath,
+              scope: isProjectScope ? "project" : "user",
+              ...(isProjectScope ? { projectCwd: cwd } : {}),
+              syncStop: false,
+            });
+            for (const change of plan.changes) {
+              syncedHooks.push(change.filePath);
+            }
+          }
+        }
+      }
+
       if (values.json) {
-        printJson(io, { enabled: false });
+        printJson(io, { enabled: false, syncedHooks });
       } else {
         writeOut(io, "V2 auto-continuation DISABLED (back to V1 clipboard-only mode).\n");
       }
@@ -1024,11 +1103,6 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         createdAt: new Date().toISOString(),
       };
       predictionStore.upsertDisarmedScope(entry);
-      const nextConfigScopes = config.v2.disarmedScopes.filter((s) => s.scope !== scope);
-      nextConfigScopes.push(entry);
-      config.v2.disarmedScopes = nextConfigScopes;
-      saveConfig(config, paths);
-      syncDisarmFile(paths, predictionStore.listDisarmedScopes());
 
       if (values.json) {
         printJson(io, { disarmed: true, entry });
@@ -1039,16 +1113,70 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
     }
 
     if (action === "arm") {
+      if (values.all) {
+        for (const persisted of persistedScopes) {
+          predictionStore.removeDisarmedScope(persisted.scope);
+        }
+        const removedFromConfig = configScopes.length > 0;
+        if (removedFromConfig) {
+          config.v2.disarmedScopes = [];
+          saveConfig(config, paths);
+        }
+        if (values.json) {
+          printJson(io, { armed: true, scope: "*", all: true, removedFromConfig });
+        } else {
+          writeOut(
+            io,
+            removedFromConfig
+              ? "Removed all disarm entries from SQLite state and config.json.\n"
+              : "Removed all disarm entries.\n",
+          );
+        }
+        return 0;
+      }
+
       const scope = (values.scope ?? "*").trim() || "*";
       predictionStore.removeDisarmedScope(scope);
-      config.v2.disarmedScopes = config.v2.disarmedScopes.filter((s) => s.scope !== scope);
-      saveConfig(config, paths);
-      syncDisarmFile(paths, predictionStore.listDisarmedScopes());
+
+      const remainingConfigScopes = configScopes.filter((entry) => entry.scope.trim() !== scope);
+      const removedFromConfig = remainingConfigScopes.length !== configScopes.length;
+      if (removedFromConfig) {
+        config.v2.disarmedScopes = remainingConfigScopes;
+        saveConfig(config, paths);
+      }
+
+      // Check whether a broader config-pinned scope (e.g. "*") still keeps this scope disarmed.
+      const blockingConfigScopes = remainingConfigScopes.filter(
+        (entry) =>
+          entry.forbidden !== false &&
+          (entry.scope.trim() === "*" || entry.scope.trim() === scope),
+      );
+      if (blockingConfigScopes.length > 0) {
+        const warning = `Scope "${scope}" remains disarmed by config.json (${blockingConfigScopes.map((s) => s.scope).join(", ")}). Run \`tab v2 arm --scope "*"\` or \`tab v2 arm --all\` to clear it.`;
+        if (values.json) {
+          printJson(io, {
+            armed: false,
+            scope,
+            removedFromConfig,
+            stillDisarmedByConfig: true,
+            blockingConfigScopes,
+            warning,
+          });
+        } else {
+          writeErr(io, `Warning: ${warning}\n`);
+        }
+        return 0;
+      }
 
       if (values.json) {
-        printJson(io, { armed: true, scope });
+        printJson(io, { armed: true, scope, removedFromConfig });
       } else {
-        writeOut(io, `Removed disarm entry for scope "${scope}".\n`);
+        writeOut(
+          io,
+          removedFromConfig
+            ? `Removed disarm entry for scope "${scope}" (including config.json).\n`
+            : `Removed disarm entry for scope "${scope}".\n`,
+        );
       }
       return 0;
     }
@@ -1060,15 +1188,68 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
   }
 }
 
-async function cmdHook(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
-  const { values, positionals } = parseArgs({
-    args,
-    options: {
-      sync: { type: "boolean", default: false },
-      "payload-file": { type: "string" },
-    },
-    allowPositionals: true,
+function emitFailClosedPreToolDeny(io: CliIo, agentHint?: string): number {
+  if (agentHint === "claude") {
+    writeOut(
+      io,
+      `${JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason:
+            "tab prediction branch is read-only; blocked tool execution (fail-closed guard).",
+        },
+      })}\n`,
+    );
+    return 0;
+  }
+  writeOut(
+    io,
+    `${JSON.stringify({
+      decision: "deny",
+      reason: "tab prediction branch is read-only; blocked tool execution (fail-closed guard).",
+    })}\n`,
+  );
+  return 0;
+}
+
+function isPreToolGuardInvocation(args: readonly string[]): boolean {
+  return args.some((arg) => {
+    const lower = arg.toLowerCase();
+    return lower === "pre-tool-guard" || lower === "pretool-guard";
   });
+}
+
+async function cmdHook(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const inPredictionBranch = (() => {
+    try {
+      return isPredictionBranchProcess(env);
+    } catch {
+      return false;
+    }
+  })();
+
+  let values: { sync?: boolean; "payload-file"?: string };
+  let positionals: string[];
+  try {
+    const parsed = parseArgs({
+      args,
+      options: {
+        sync: { type: "boolean", default: false },
+        "payload-file": { type: "string" },
+      },
+      allowPositionals: true,
+    });
+    values = parsed.values;
+    positionals = parsed.positionals;
+  } catch {
+    if (inPredictionBranch && isPreToolGuardInvocation(args)) {
+      const agentHint = args.find((a) => isAgentId(a.toLowerCase()))?.toLowerCase();
+      return emitFailClosedPreToolDeny(io, agentHint);
+    }
+    writeOut(io, "{}\n");
+    return 0;
+  }
 
   // Normalize all supported hook calling conventions:
   // 1. `tab hook stop <agent>` | `tab hook pre-tool-guard <agent>` | `tab hook worker <agent> --payload-file <f>`
@@ -1092,6 +1273,9 @@ async function cmdHook(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   }
 
   if (!isAgentId(agentStr)) {
+    if (action === "pre-tool-guard" && inPredictionBranch) {
+      return emitFailClosedPreToolDeny(io);
+    }
     // Fail-safe for host hook callers: always exit 0 with `{}`
     writeOut(io, "{}\n");
     return 0;

@@ -13,7 +13,8 @@
  * - Never throws unhandled errors or disrupts the host coding agent
  */
 
-import { readFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { dirname } from "node:path";
 import {
   DEFAULT_CLIPBOARD_CONFIG,
   writeFileAtomic,
@@ -21,6 +22,7 @@ import {
   type ClipboardConfig,
   type ClipboardWriteStatus,
 } from "../core/index.ts";
+import type { TabDatabase } from "../storage/db.ts";
 import {
   createDefaultClipboardDeps,
   detectClipboardBackend,
@@ -94,36 +96,47 @@ export interface ClipboardDeliveryResult {
 export interface ClipboardManagerOptions {
   config?: Partial<ClipboardConfig>;
   deps?: ClipboardRuntimeDeps;
-  /** Optional path to persist `clipboard-owner.json` (`0600`, atomic write). */
+  /** Optional SQLite database for transactional cross-process ownership metadata. */
+  db?: TabDatabase;
+  /** Optional fallback path to persist `clipboard-owner.json` (`0600`, atomic write) when `db` is absent. */
   ownerStatePath?: string;
+  /** Optional lockfile path to serialize concurrent OS clipboard writes + ownership persistence. */
+  lockPath?: string;
+  /** Optional lock acquisition timeout in ms (default 5000). */
+  lockTimeoutMs?: number;
+  /** Optional stale lockfile TTL in ms (default 15000). */
+  lockStaleMs?: number;
+}
+
+function parseOwnerStateObject(parsed: unknown): ClipboardOwnershipState | null {
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (
+    typeof rec.backend !== "string" ||
+    typeof rec.writtenAtMs !== "number" ||
+    typeof rec.predictionTimestampMs !== "number"
+  ) {
+    return null;
+  }
+  const state: ClipboardOwnershipState = {
+    backend: rec.backend as ClipboardBackend,
+    token: typeof rec.token === "string" ? rec.token : null,
+    writtenAtMs: rec.writtenAtMs,
+    predictionTimestampMs: rec.predictionTimestampMs,
+    predictionSequence:
+      typeof rec.predictionSequence === "number" ? rec.predictionSequence : null,
+  };
+  if (typeof rec.ownerPid === "number") state.ownerPid = rec.ownerPid;
+  if (typeof rec.predictionId === "string") state.predictionId = rec.predictionId;
+  return state;
 }
 
 function loadOwnerState(filePath: string): ClipboardOwnershipState | null {
   try {
     const raw = readFileSync(filePath, "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return null;
-    }
-    const rec = parsed as Record<string, unknown>;
-    if (
-      typeof rec.backend !== "string" ||
-      typeof rec.writtenAtMs !== "number" ||
-      typeof rec.predictionTimestampMs !== "number"
-    ) {
-      return null;
-    }
-    const state: ClipboardOwnershipState = {
-      backend: rec.backend as ClipboardBackend,
-      token: typeof rec.token === "string" ? rec.token : null,
-      writtenAtMs: rec.writtenAtMs,
-      predictionTimestampMs: rec.predictionTimestampMs,
-      predictionSequence:
-        typeof rec.predictionSequence === "number" ? rec.predictionSequence : null,
-    };
-    if (typeof rec.ownerPid === "number") state.ownerPid = rec.ownerPid;
-    if (typeof rec.predictionId === "string") state.predictionId = rec.predictionId;
-    return state;
+    return parseOwnerStateObject(JSON.parse(raw));
   } catch {
     return null;
   }
@@ -137,11 +150,20 @@ function saveOwnerState(filePath: string, state: ClipboardOwnershipState): void 
   }
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export class ClipboardManager {
   private readonly config: ClipboardConfig;
   private readonly deps: ClipboardRuntimeDeps;
+  private readonly db?: TabDatabase;
   private readonly ownerStatePath?: string;
+  private readonly lockPath?: string;
+  private readonly lockTimeoutMs: number;
+  private readonly lockStaleMs: number;
   private lastOwnership: ClipboardOwnershipState | null;
+  private writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: ClipboardManagerOptions = {}) {
     this.config = {
@@ -149,8 +171,224 @@ export class ClipboardManager {
       ...options.config,
     };
     this.deps = options.deps ?? createDefaultClipboardDeps();
+    this.db = options.db;
     this.ownerStatePath = options.ownerStatePath;
-    this.lastOwnership = options.ownerStatePath ? loadOwnerState(options.ownerStatePath) : null;
+    this.lockPath =
+      options.lockPath ??
+      (options.ownerStatePath
+        ? `${options.ownerStatePath}.lock`
+        : options.db && options.db.path !== ":memory:"
+          ? `${options.db.path}.clipboard.lock`
+          : undefined);
+    this.lockTimeoutMs = options.lockTimeoutMs ?? 5_000;
+    this.lockStaleMs = options.lockStaleMs ?? 15_000;
+    this.lastOwnership = this.loadPersistedOwnership();
+  }
+
+  private async withAsyncFileLock<T>(fn: () => Promise<T>): Promise<T> {
+    if (!this.lockPath) {
+      return await fn();
+    }
+
+    mkdirSync(dirname(this.lockPath), { recursive: true, mode: 0o700 });
+    const deadline = Date.now() + this.lockTimeoutMs;
+    const staleMs = this.lockStaleMs;
+    let fd: number | null = null;
+
+    while (fd === null) {
+      try {
+        fd = openSync(this.lockPath, "wx", 0o600);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== "EEXIST") throw err;
+
+        let shouldRetryImmediately = false;
+        try {
+          const st = statSync(this.lockPath);
+          if (Date.now() - st.mtimeMs > staleMs) {
+            const reapLockPath = `${this.lockPath}.reap`;
+            let reapFd: number | null = null;
+            try {
+              try {
+                reapFd = openSync(reapLockPath, "wx", 0o600);
+              } catch (reapErr) {
+                const reapCode = (reapErr as NodeJS.ErrnoException | undefined)?.code;
+                if (reapCode === "EEXIST") {
+                  try {
+                    const reapSt = statSync(reapLockPath);
+                    if (Date.now() - reapSt.mtimeMs > staleMs) {
+                      unlinkSync(reapLockPath);
+                      reapFd = openSync(reapLockPath, "wx", 0o600);
+                    }
+                  } catch {
+                    // Another process is actively reaping or already removed reapLockPath
+                  }
+                }
+              }
+
+              if (reapFd !== null) {
+                const rechecked = statSync(this.lockPath);
+                if (Date.now() - rechecked.mtimeMs > staleMs) {
+                  unlinkSync(this.lockPath);
+                  shouldRetryImmediately = true;
+                }
+              }
+            } catch {
+              // Another process is reaping or the lock was already released
+            } finally {
+              if (reapFd !== null) {
+                try {
+                  closeSync(reapFd);
+                } catch {
+                  // Ignore close error
+                }
+                try {
+                  unlinkSync(reapLockPath);
+                } catch {
+                  // Ignore unlink error
+                }
+              }
+            }
+          }
+        } catch (statErr) {
+          const statCode = (statErr as NodeJS.ErrnoException | undefined)?.code;
+          if (statCode === "ENOENT") {
+            shouldRetryImmediately = true;
+          }
+        }
+
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for ClipboardManager lock at ${this.lockPath}`);
+        }
+        if (shouldRetryImmediately) {
+          continue;
+        }
+        await delay(10);
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+      try {
+        unlinkSync(this.lockPath);
+      } catch {
+        // Ignore unlink error
+      }
+    }
+  }
+
+  private runSerializedWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const run = (): Promise<T> => this.withAsyncFileLock(fn);
+    const next = this.writeQueue.then(run, run);
+    this.writeQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private loadPersistedOwnership(): ClipboardOwnershipState | null {
+    if (this.db) {
+      try {
+        const row = this.db.get<{ state_json: string }>(
+          "SELECT state_json FROM clipboard_owner WHERE id = 1",
+        );
+        if (row) {
+          return parseOwnerStateObject(JSON.parse(row.state_json));
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    }
+    if (this.ownerStatePath) {
+      return loadOwnerState(this.ownerStatePath);
+    }
+    return this.lastOwnership ?? null;
+  }
+
+  private isExistingNewer(
+    existing: ClipboardOwnershipState | null,
+    incoming: ClipboardOwnershipState,
+  ): boolean {
+    if (!existing) return false;
+    if (
+      existing.predictionSequence !== null &&
+      incoming.predictionSequence !== null
+    ) {
+      if (existing.predictionSequence > incoming.predictionSequence) {
+        return true;
+      }
+      if (
+        existing.predictionSequence === incoming.predictionSequence &&
+        existing.writtenAtMs > incoming.writtenAtMs
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (existing.predictionTimestampMs > incoming.predictionTimestampMs) {
+      return true;
+    }
+    if (
+      existing.predictionTimestampMs === incoming.predictionTimestampMs &&
+      existing.writtenAtMs > incoming.writtenAtMs
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private persistOwnership(state: ClipboardOwnershipState): void {
+    if (this.db) {
+      try {
+        this.db.transaction(() => {
+          const row = this.db!.get<{ state_json: string }>(
+            "SELECT state_json FROM clipboard_owner WHERE id = 1",
+          );
+          const existing = row ? parseOwnerStateObject(JSON.parse(row.state_json)) : null;
+          if (this.isExistingNewer(existing, state)) {
+            this.lastOwnership = existing;
+            return;
+          }
+          this.db!.run(
+            `INSERT OR REPLACE INTO clipboard_owner (id, state_json, updated_at)
+             VALUES (1, ?, ?)`,
+            [JSON.stringify(state), new Date(state.writtenAtMs).toISOString()],
+          );
+          this.lastOwnership = state;
+        });
+      } catch {
+        // Non-fatal: never disrupt host agent if DB write fails.
+      }
+      return;
+    }
+    if (this.ownerStatePath) {
+      const existing = loadOwnerState(this.ownerStatePath);
+      if (this.isExistingNewer(existing, state)) {
+        this.lastOwnership = existing;
+        return;
+      }
+      this.lastOwnership = state;
+      saveOwnerState(this.ownerStatePath, state);
+      return;
+    }
+    if (!this.isExistingNewer(this.lastOwnership, state)) {
+      this.lastOwnership = state;
+    }
+  }
+
+  private refreshOwnership(): ClipboardOwnershipState | null {
+    if (this.db || this.ownerStatePath) {
+      this.lastOwnership = this.loadPersistedOwnership();
+    }
+    return this.lastOwnership;
   }
 
   private now(): number {
@@ -159,12 +397,27 @@ export class ClipboardManager {
 
   /** Inspect last recorded write-only ownership metadata (never contains clipboard text). */
   getLastOwnership(): ClipboardOwnershipState | null {
-    return this.lastOwnership ? { ...this.lastOwnership } : null;
+    const current = this.refreshOwnership();
+    return current ? { ...current } : null;
   }
 
-  /** Clear in-memory ownership tracking (useful in tests or after explicit reset). */
+  /** Clear ownership tracking (useful in tests or after explicit reset). */
   reset(): void {
     this.lastOwnership = null;
+    if (this.db) {
+      try {
+        this.db.run("DELETE FROM clipboard_owner WHERE id = 1");
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+    if (this.ownerStatePath) {
+      try {
+        unlinkSync(this.ownerStatePath);
+      } catch {
+        // Ignore missing file or cleanup failure
+      }
+    }
   }
 
   /**
@@ -228,7 +481,25 @@ export class ClipboardManager {
    */
   async writeSuggestion(request: ClipboardWriteRequest): Promise<ClipboardDeliveryResult> {
     try {
+      return await this.runSerializedWrite(async () => this.writeSuggestionSerialized(request));
+    } catch (err) {
+      return {
+        status: "failed",
+        clipboardStatus: "failed",
+        backend: "none",
+        reason: err instanceof Error ? err.message : String(err),
+        queuedOnly: true,
+      };
+    }
+  }
+
+  private async writeSuggestionSerialized(
+    request: ClipboardWriteRequest,
+  ): Promise<ClipboardDeliveryResult> {
+    try {
       const manual = request.manual === true;
+      // Reload ownership state on every write so concurrent processes see the latest owner.
+      this.refreshOwnership();
 
       // 0. Disabled mode (manual `tab clip` still permitted)
       if (!manual && this.config.mode === "off") {
@@ -331,10 +602,18 @@ export class ClipboardManager {
 
           if (
             !detected.supportsChangeToken &&
-            this.lastOwnership.backend === detected.backend &&
-            this.lastOwnership.ownerPid !== undefined &&
-            this.deps.isOwnerProcessAlive
+            this.lastOwnership.backend === detected.backend
           ) {
+            if (this.lastOwnership.ownerPid === undefined || !this.deps.isOwnerProcessAlive) {
+              return {
+                status: "skipped_user_owns_clipboard",
+                clipboardStatus: "skipped_user_owns_clipboard",
+                backend: detected.backend,
+                reason:
+                  "Cannot verify Linux clipboard ownership (ownerPid missing); failing closed to preserve user clipboard",
+                queuedOnly: true,
+              };
+            }
             const stillOwned = this.deps.isOwnerProcessAlive(
               this.lastOwnership.ownerPid,
               detected.backend,
@@ -387,10 +666,7 @@ export class ClipboardManager {
         nextOwnership.predictionId = request.predictionId;
       }
 
-      this.lastOwnership = nextOwnership;
-      if (this.ownerStatePath) {
-        saveOwnerState(this.ownerStatePath, nextOwnership);
-      }
+      this.persistOwnership(nextOwnership);
 
       const result: ClipboardDeliveryResult = {
         status: "written",

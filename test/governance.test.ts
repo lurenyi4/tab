@@ -214,33 +214,23 @@ describe("governance/v2-gate: V2 opt-in auto-hook injection governance", () => {
       false,
     );
 
-    // Durable disk `disarm.json` checked on every admission
-    const tmpDir = mkdtempSync(join(tmpdir(), "tab-gov-test-"));
-    try {
-      const disarmPath = join(tmpDir, "disarm.json");
-      writeFileSync(
-        disarmPath,
-        JSON.stringify({
-          disarmedScopes: [
-            {
-              scope: "project:proj1234567890ab",
-              forbidden: true,
-              reason: "Disarmed via CLI",
-              createdAt: "2026-12-26T00:05:00Z",
-            },
-          ],
-        }),
-        "utf8",
-      );
-
-      const gate = new V2GovernanceGate();
-      const decision = gate.evaluateInjection(makeRequest({ disarmPath }));
-      assert.equal(decision.allowed, false);
-      assert.equal(decision.reason, "scope_disarmed");
-      assert.equal(decision.matchedDisarmScope, "project:proj1234567890ab");
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
+    // Durable persisted disarm scopes via V2StatePersistence (SQLite v2_state single source of truth)
+    const persistedGate = new V2GovernanceGate({
+      persistence: {
+        loadDisarmedScopes: () => [
+          {
+            scope: "project:proj1234567890ab",
+            forbidden: true,
+            reason: "Disarmed via SQLite v2_state",
+            createdAt: "2026-12-26T00:05:00Z",
+          },
+        ],
+      },
+    });
+    const decision = persistedGate.evaluateInjection(makeRequest());
+    assert.equal(decision.allowed, false);
+    assert.equal(decision.reason, "scope_disarmed");
+    assert.equal(decision.matchedDisarmScope, "project:proj1234567890ab");
   });
 
   it("allows ONLY safe reversible SUGGEST decisions (blocks ABSTAIN, HUMAN_REQUIRED, gated actions, redirect/answer)", () => {
@@ -540,17 +530,17 @@ describe("governance/v2-gate: V2 opt-in auto-hook injection governance", () => {
     assert.equal(errRes.reason, "gate_error_fail_open");
     assert.equal(errRes.failOpenToHostStop, true);
 
-    const tmpDir = mkdtempSync(join(tmpdir(), "tab-gov-corrupt-"));
-    try {
-      const corruptDisarm = join(tmpDir, "disarm.json");
-      writeFileSync(corruptDisarm, "{not valid json", "utf8");
-      const corruptRes = gate.evaluateInjection(makeRequest({ disarmPath: corruptDisarm }));
-      assert.equal(corruptRes.allowed, false);
-      assert.equal(corruptRes.reason, "gate_error_fail_open");
-      assert.equal(corruptRes.failOpenToHostStop, true);
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
-    }
+    const throwingDisarmGate = new V2GovernanceGate({
+      persistence: {
+        loadDisarmedScopes() {
+          throw new Error("corrupt v2_state disarm row");
+        },
+      },
+    });
+    const corruptRes = throwingDisarmGate.evaluateInjection(makeRequest());
+    assert.equal(corruptRes.allowed, false);
+    assert.equal(corruptRes.reason, "gate_error_fail_open");
+    assert.equal(corruptRes.failOpenToHostStop, true);
   });
 
   it("tags allowed V2 injected text with ai_auto_injected provenance and SHA-256 digest excluded from preference learning", () => {
@@ -672,5 +662,55 @@ describe("governance/v2-gate: V2 opt-in auto-hook injection governance", () => {
       ).allowed,
       true,
     );
+  });
+
+  it("P1/P2 regression: isDisarmed() honors config.v2.disarmedScopes even with SQLite persistence wired and serializes evaluateInjection via runInTransaction", () => {
+    let txCalls = 0;
+    const gate = new V2GovernanceGate({
+      persistence: {
+        loadDisarmedScopes: () => [],
+        runInTransaction<T>(fn: () => T): T {
+          txCalls += 1;
+          return fn();
+        },
+      },
+    });
+
+    // Manual kill-switch in config.v2.disarmedScopes MUST still disarm when SQLite returns []
+    const configKillSwitch: DisarmedScope[] = [
+      {
+        scope: "*",
+        forbidden: true,
+        reason: "Manual config kill switch",
+        createdAt: "2026-12-29T00:00:00.000Z",
+      },
+    ];
+    const check = gate.isDisarmed(
+      { agent: "claude", sessionId: "s1", projectKey: "p1" },
+      configKillSwitch,
+    );
+    assert.equal(check.disarmed, true);
+    assert.equal(check.matchedScope, "*");
+
+    const denied = gate.evaluateInjection(
+      makeRequest({
+        config: makeEnabledConfig({ disarmedScopes: configKillSwitch }),
+        turnId: "turn-killswitch-1",
+      }),
+    );
+    assert.equal(denied.allowed, false);
+    if (!denied.allowed) {
+      assert.equal(denied.reason, "scope_disarmed");
+    }
+
+    // Allowed injection executes read-check-admit-write inside runInTransaction
+    const allowed = gate.evaluateInjection(
+      makeRequest({
+        config: makeEnabledConfig({ disarmedScopes: [] }),
+        turnId: "turn-tx-1",
+      }),
+    );
+    assert.equal(allowed.allowed, true);
+    assert.equal(txCalls, 1);
   });
 });

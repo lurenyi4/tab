@@ -17,7 +17,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { writeFileAtomic } from "../../core/index.ts";
+import { quotePosixShellArg, writeFileAtomic } from "../../core/index.ts";
 import type { HookInstallOptions, HookInstallPlan } from "../types.ts";
 import { getClaudeConfigDir } from "./transcript.ts";
 
@@ -50,17 +50,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function quoteShellArg(value: string): string {
-  if (/^[A-Za-z0-9_./:@+-]+$/.test(value)) return value;
-  return JSON.stringify(value);
-}
-
 /** Build the command line invoking `tab` for a Claude Code hook event. */
 export function buildClaudeHookCommand(tabBinPath: string, args: readonly string[]): string {
   const trimmed = tabBinPath.trim();
   const base = /\.(?:m?js|cjs|ts)$/i.test(trimmed)
-    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed)}`
-    : quoteShellArg(trimmed);
+    ? `node --disable-warning=ExperimentalWarning ${quotePosixShellArg(trimmed)}`
+    : quotePosixShellArg(trimmed);
   return `${base} ${args.join(" ")}`;
 }
 
@@ -194,13 +189,14 @@ function buildDesiredSettings(
   const next: Record<string, unknown> = structuredClone(existing);
   const existingHooks = isRecord(next.hooks) ? { ...next.hooks } : {};
 
-  // 1. Stop hook (V1 non-blocking `async: true` by default)
+  // 1. Stop hook (V1 non-blocking `async: true` by default; synchronous when V2 enabled)
+  const syncStop = options.syncStop ?? installerOptions.syncStop ?? false;
   const stopCommand = buildClaudeHookCommand(options.tabBinPath, CLAUDE_STOP_HOOK_ARGS);
   const stopHandler: ClaudeHookHandler = {
     type: "command",
     command: stopCommand,
     timeout: 10,
-    ...(installerOptions.syncStop ? {} : { async: true }),
+    ...(syncStop ? {} : { async: true }),
   };
   const siblingStopGroups = stripTabHandlersFromEventList(existingHooks.Stop, "stop");
   existingHooks.Stop = [...siblingStopGroups, { hooks: [stopHandler] }];

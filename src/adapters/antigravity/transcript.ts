@@ -18,6 +18,7 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { deriveProjectIdentity, type SessionRef, type VisibleTurn } from "../../core/index.ts";
 import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
 
@@ -48,6 +49,81 @@ export interface AntigravityTranscriptDiscoveryOptions {
   limit?: number;
   dataDir?: string;
   env?: NodeJS.ProcessEnv;
+}
+
+export interface AntigravityTranscriptParseOptions extends TranscriptParseOptions {
+  dataDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+function normalizeAntigravityWorkspacePath(raw: unknown): string | undefined {
+  const str = asNonEmptyString(raw);
+  if (!str) return undefined;
+  if (/^file:\/\//i.test(str)) {
+    try {
+      return resolve(fileURLToPath(str));
+    } catch {
+      return undefined;
+    }
+  }
+  return resolve(str);
+}
+
+function inferDataDirFromTranscriptPath(transcriptPath: string): string | undefined {
+  // Expected layout: <dataDir>/brain/<conversation-uuid>/.system_generated/logs/transcript[_full].jsonl
+  const abs = resolve(transcriptPath);
+  const logsDir = dirname(abs);
+  const sysGenDir = dirname(logsDir);
+  if (basename(logsDir) === "logs" && basename(sysGenDir) === ".system_generated") {
+    const convDir = dirname(sysGenDir);
+    const brainDir = dirname(convDir);
+    if (basename(brainDir) === "brain") {
+      return dirname(brainDir);
+    }
+  }
+  return undefined;
+}
+
+async function lookupWorkspaceForConversationInHistory(
+  conversationId: string,
+  candidateHistoryPaths: readonly string[],
+): Promise<string | undefined> {
+  const seen = new Set<string>();
+  for (const rawPath of candidateHistoryPaths) {
+    const historyPath = resolve(rawPath);
+    if (seen.has(historyPath)) continue;
+    seen.add(historyPath);
+    if (!existsSync(historyPath)) continue;
+
+    let content: string;
+    try {
+      content = await readFile(historyPath, "utf8");
+    } catch {
+      continue;
+    }
+
+    let matchedWorkspace: string | undefined;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!isRecord(parsed)) continue;
+      if (asNonEmptyString(parsed.conversationId) !== conversationId) continue;
+      const ws = normalizeAntigravityWorkspacePath(parsed.workspace);
+      if (ws) {
+        matchedWorkspace = ws;
+      }
+    }
+    if (matchedWorkspace) {
+      return matchedWorkspace;
+    }
+  }
+  return undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -158,6 +234,7 @@ export function parseAntigravityTranscriptContent(
 
   const allEntries: ParsedEntry[] = [];
   let totalRecordsParsed = 0;
+  let cwd: string | undefined;
   let model: string | undefined;
   let lastStepIndex: number | undefined;
   let lastRecordId: string | undefined;
@@ -181,6 +258,17 @@ export function parseAntigravityTranscriptContent(
     }
 
     totalRecordsParsed++;
+    if (!cwd) {
+      const firstWorkspacePath = Array.isArray(parsed.workspacePaths)
+        ? parsed.workspacePaths[0]
+        : undefined;
+      cwd =
+        normalizeAntigravityWorkspacePath(parsed.cwd) ??
+        normalizeAntigravityWorkspacePath(parsed.workspace) ??
+        normalizeAntigravityWorkspacePath(parsed.workspacePath) ??
+        normalizeAntigravityWorkspacePath(parsed.workspace_path) ??
+        normalizeAntigravityWorkspacePath(firstWorkspacePath);
+    }
     const recType = asNonEmptyString(parsed.type);
     const stepIndex = asFiniteNumber(parsed.step_index) ?? i;
     const timestamp = asNonEmptyString(parsed.created_at);
@@ -284,6 +372,7 @@ export function parseAntigravityTranscriptContent(
   return {
     agent: "antigravity",
     sessionId,
+    ...(cwd ? { cwd } : {}),
     ...(model ? { model } : {}),
     turns,
     lastAssistantReply,
@@ -302,12 +391,34 @@ export function parseAntigravityTranscriptContent(
  */
 export async function parseAntigravityTranscript(
   transcriptPath: string,
-  options: TranscriptParseOptions = {},
+  options: AntigravityTranscriptParseOptions = {},
 ): Promise<AntigravityTranscriptParseResult> {
   const resolvedFile = resolveAntigravityTranscriptFile(transcriptPath);
   const sessionId = inferConversationIdFromTranscriptPath(resolvedFile);
   const content = await readFile(resolvedFile, "utf8");
-  return parseAntigravityTranscriptContent(content, sessionId, options);
+  const result = parseAntigravityTranscriptContent(content, sessionId, options);
+
+  if (!result.cwd) {
+    const candidateHistoryPaths: string[] = [];
+    if (options.dataDir?.trim()) {
+      candidateHistoryPaths.push(join(resolve(options.dataDir.trim()), "history.jsonl"));
+    }
+    const inferredDataDir = inferDataDirFromTranscriptPath(resolvedFile);
+    if (inferredDataDir) {
+      candidateHistoryPaths.push(join(inferredDataDir, "history.jsonl"));
+    }
+    candidateHistoryPaths.push(join(getAntigravityCliDataDir(options.env), "history.jsonl"));
+
+    const historyWorkspace = await lookupWorkspaceForConversationInHistory(
+      sessionId,
+      candidateHistoryPaths,
+    );
+    if (historyWorkspace) {
+      result.cwd = historyWorkspace;
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -344,7 +455,7 @@ export async function parseAntigravityHistoryJsonl(
     const text = asNonEmptyString(parsed.display);
     if (!text) continue;
 
-    const workspace = asNonEmptyString(parsed.workspace);
+    const workspace = normalizeAntigravityWorkspacePath(parsed.workspace);
     if (targetProjectKey) {
       if (!workspace) continue;
       if (deriveProjectIdentity(workspace).projectKey !== targetProjectKey) continue;
@@ -384,15 +495,19 @@ export async function discoverAntigravityTranscripts(
   let allowedConvIds: Set<string> | undefined;
   if (options.projectRoot) {
     const historyPath = join(dataDir, "history.jsonl");
-    if (existsSync(historyPath)) {
-      const historyEntries = await parseAntigravityHistoryJsonl(historyPath, {
-        projectRoot: options.projectRoot,
-      });
-      allowedConvIds = new Set(
-        historyEntries
-          .map((e) => e.conversationId)
-          .filter((id): id is string => typeof id === "string" && id.length > 0),
-      );
+    if (!existsSync(historyPath)) {
+      return [];
+    }
+    const historyEntries = await parseAntigravityHistoryJsonl(historyPath, {
+      projectRoot: options.projectRoot,
+    });
+    allowedConvIds = new Set(
+      historyEntries
+        .map((e) => e.conversationId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    );
+    if (allowedConvIds.size === 0) {
+      return [];
     }
   }
 
@@ -406,7 +521,7 @@ export async function discoverAntigravityTranscripts(
   const candidates: Array<{ filePath: string; mtimeMs: number }> = [];
   for (const entry of dirs) {
     if (!entry.isDirectory()) continue;
-    if (allowedConvIds && allowedConvIds.size > 0 && !allowedConvIds.has(entry.name)) {
+    if (allowedConvIds && !allowedConvIds.has(entry.name)) {
       continue;
     }
     const logsDir = join(brainDir, entry.name, ".system_generated", "logs");

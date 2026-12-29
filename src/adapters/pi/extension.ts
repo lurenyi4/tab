@@ -1132,7 +1132,9 @@ export default function tabPiExtension(
     }
     if (!activeV2Gate) return undefined;
 
+    abortActivePrediction();
     const mutationController = new AbortController();
+    activeMutationController = mutationController;
     const handle: PiLivePredictionHandle = {
       brand: PI_LIVE_HANDLE_BRAND,
       ctx,
@@ -1151,6 +1153,9 @@ export default function tabPiExtension(
 
     try {
       const decision = await activeV2Gate(rawEvent, ctx, handle);
+      if (mutationController.signal.aborted) {
+        return undefined;
+      }
       if (!decision.approved || !decision.prompt || !decision.prompt.trim()) {
         return undefined;
       }
@@ -1170,6 +1175,10 @@ export default function tabPiExtension(
     } catch {
       // Fail open on V2 gate error so Pi settles normally.
       return undefined;
+    } finally {
+      if (activeMutationController === mutationController) {
+        activeMutationController = null;
+      }
     }
   });
 

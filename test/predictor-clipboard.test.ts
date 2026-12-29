@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -37,10 +37,12 @@ import {
   WINDOWS_SET_CLIPBOARD_PS,
   detectClipboardBackend,
   encodeOsc52,
+  isLinuxProcOwnerAlive,
   type ClipboardRuntimeDeps,
   type CommandExecOptions,
   type CommandExecResult,
 } from "../src/clipboard/index.ts";
+import { openTabDatabase } from "../src/storage/index.ts";
 
 function makeTurn(
   turnIndex: number,
@@ -859,39 +861,84 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
     assert.equal(w2.status, "skipped_user_owns_clipboard");
     assert.equal(w2.queuedOnly, true);
 
-    // 2. X11 xclip with stdio: ignore_outputs (never hangs!)
+    // 2. X11 xclip in detached foreground mode (`-quiet`) with stdio: ignore_outputs & ownerPid guard
+    let xclipOwnerAlive = true;
     const xclip = makeMockDeps({
       platform: "linux",
       env: { DISPLAY: ":0" },
       commands: ["xclip", "xsel"],
       onRun: (cmd, args, opts) => {
         assert.equal(cmd, "xclip");
-        assert.deepEqual(args, ["-selection", "clipboard", "-i"]);
+        assert.deepEqual(args, ["-selection", "clipboard", "-i", "-quiet"]);
         assert.equal(opts?.stdio, "ignore_outputs");
-        return { ok: true, exitCode: 0, stdout: "" };
+        assert.equal(opts?.detached, true);
+        return { ok: true, exitCode: 0, stdout: "", pid: 55101 };
+      },
+      isOwnerProcessAlive: (pid, expected) => {
+        assert.equal(pid, 55101);
+        assert.equal(expected, "xclip");
+        return xclipOwnerAlive;
       },
     });
-    const xclipMgr = new ClipboardManager({ deps: xclip.deps, config: { mode: "always" } });
-    const x1 = await xclipMgr.writeSuggestion({ text: "X11 xclip prompt", predictionTimestampMs: 100 });
+    const xclipMgr = new ClipboardManager({ deps: xclip.deps, config: { mode: "guard" } });
+    const x1 = await xclipMgr.writeSuggestion({ text: "X11 xclip prompt 1", predictionTimestampMs: 100 });
     assert.equal(x1.status, "written");
     assert.equal(x1.backend, "xclip");
+    assert.equal(x1.ownershipToken, "linux:xclip:55101");
 
-    // 3. X11 xsel fallback when xclip unavailable
+    // Still owned -> subsequent guard-mode write succeeds
+    const x1b = await xclipMgr.writeSuggestion({ text: "X11 xclip prompt 2", predictionTimestampMs: 150 });
+    assert.equal(x1b.status, "written");
+
+    // Another X11 app claims clipboard -> xclip owner PID exits -> guard mode skips!
+    xclipOwnerAlive = false;
+    const x2 = await xclipMgr.writeSuggestion({ text: "X11 xclip prompt 3", predictionTimestampMs: 200 });
+    assert.equal(x2.status, "skipped_user_owns_clipboard");
+    assert.equal(x2.queuedOnly, true);
+
+    // Missing ownerPid in guard mode MUST fail closed to skipped_user_owns_clipboard
+    const xclipNoPid = makeMockDeps({
+      platform: "linux",
+      env: { DISPLAY: ":0" },
+      commands: ["xclip"],
+      onRun: () => ({ ok: true, exitCode: 0, stdout: "" }),
+    });
+    const xclipNoPidMgr = new ClipboardManager({ deps: xclipNoPid.deps, config: { mode: "guard" } });
+    const xnp1 = await xclipNoPidMgr.writeSuggestion({ text: "X11 no-pid 1", predictionTimestampMs: 100 });
+    assert.equal(xnp1.status, "written");
+    const xnp2 = await xclipNoPidMgr.writeSuggestion({ text: "X11 no-pid 2", predictionTimestampMs: 200 });
+    assert.equal(xnp2.status, "skipped_user_owns_clipboard");
+    assert.equal(xnp2.queuedOnly, true);
+
+    // 3. X11 xsel fallback when xclip unavailable (detached `--nodetach` + guard mode)
+    let xselOwnerAlive = true;
     const xsel = makeMockDeps({
       platform: "linux",
       env: { DISPLAY: ":0" },
       commands: ["xsel"],
       onRun: (cmd, args, opts) => {
         assert.equal(cmd, "xsel");
-        assert.deepEqual(args, ["--clipboard", "--input"]);
+        assert.deepEqual(args, ["--clipboard", "--input", "--nodetach"]);
         assert.equal(opts?.stdio, "ignore_outputs");
-        return { ok: true, exitCode: 0, stdout: "" };
+        assert.equal(opts?.detached, true);
+        return { ok: true, exitCode: 0, stdout: "", pid: 55202 };
+      },
+      isOwnerProcessAlive: (pid, expected) => {
+        assert.equal(pid, 55202);
+        assert.equal(expected, "xsel");
+        return xselOwnerAlive;
       },
     });
-    const xselMgr = new ClipboardManager({ deps: xsel.deps, config: { mode: "always" } });
-    const xs1 = await xselMgr.writeSuggestion({ text: "X11 xsel prompt", predictionTimestampMs: 100 });
+    const xselMgr = new ClipboardManager({ deps: xsel.deps, config: { mode: "guard" } });
+    const xs1 = await xselMgr.writeSuggestion({ text: "X11 xsel prompt 1", predictionTimestampMs: 100 });
     assert.equal(xs1.status, "written");
     assert.equal(xs1.backend, "xsel");
+    assert.equal(xs1.ownershipToken, "linux:xsel:55202");
+
+    xselOwnerAlive = false;
+    const xs2 = await xselMgr.writeSuggestion({ text: "X11 xsel prompt 2", predictionTimestampMs: 200 });
+    assert.equal(xs2.status, "skipped_user_owns_clipboard");
+    assert.equal(xs2.queuedOnly, true);
   });
 
   it("SSH / headless environments gracefully fall back to fallback_queue without executing clipboard commands", async () => {
@@ -1142,5 +1189,279 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
     assert.equal(parsed.suggestion, "Run pnpm test and then check git status");
     assert.ok(!parsed.reasoning.includes("sk-ant-api03-abcdefghijklmnopqrstuv"));
     assert.ok(parsed.rawResponse && !parsed.rawResponse.includes("sk-ant-api03-abcdefghijklmnopqrstuv"));
+
+    // Over-budget trimming uses truncateTail on sessionDialogue, preserving the final assistant question and staticInstructionHash
+    const baselineHash = computeStaticInstructionHash();
+    const tightTurns: VisibleTurn[] = [
+      makeTurn(0, "user", "Refactor the payment pipeline"),
+      makeTurn(
+        1,
+        "assistant",
+        `${"Earlier verbose analysis ".repeat(400)} FINAL_QUESTION: Should I deploy the staged migration now?`,
+      ),
+    ];
+    const tightSuffix = buildPredictionSuffix({
+      visibleTurns: tightTurns,
+      maxContextChars: 4200,
+    });
+    assert.equal(tightSuffix.staticInstructionHash, baselineHash);
+    assert.ok(
+      tightSuffix.prompt.includes("FINAL_QUESTION: Should I deploy the staged migration now?"),
+      "truncateTail on sessionDialogue must preserve the final assistant question",
+    );
+  });
+
+  it("SQLite-backed ClipboardManager reloads shared ownership across independent instances", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tab-clip-sqlite-"));
+    const db = openTabDatabase(join(tmpDir, "tab.sqlite"));
+    try {
+      let macCount = 20;
+      const macDeps = makeMockDeps({
+        platform: "darwin",
+        commands: ["pbcopy", "osascript"],
+        onRun: (cmd) => {
+          if (cmd === "osascript") return { ok: true, exitCode: 0, stdout: `${macCount}\n` };
+          macCount += 1;
+          return { ok: true, exitCode: 0, stdout: "" };
+        },
+      });
+
+      const mgr1 = new ClipboardManager({ deps: macDeps.deps, config: { mode: "guard" }, db });
+      const mgr2 = new ClipboardManager({ deps: macDeps.deps, config: { mode: "guard" }, db });
+
+      const w1 = await mgr1.writeSuggestion({ text: "Suggestion 1", predictionTimestampMs: 1000 });
+      assert.equal(w1.status, "written");
+      assert.equal(w1.ownershipToken, "macos:21");
+      assert.equal(mgr2.getLastOwnership()?.token, "macos:21");
+
+      // User copies something externally -> macCount advances to 22 -> mgr2 must refuse overwrite in guard mode
+      macCount = 22;
+      const before = await mgr2.captureClipboardState();
+      const w2 = await mgr2.writeSuggestion({
+        text: "Suggestion 2",
+        predictionTimestampMs: 2000,
+        stateBefore: before,
+      });
+      assert.equal(w2.status, "skipped_user_owns_clipboard");
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("P1/P2 regression: Linux zombie/EACCES/empty-cmdline fail closed, persistOwnership does not clobber newer sequence, and reset() unlinks ownerStatePath", async () => {
+    // 1. Linux procfs owner PID liveness checks
+    assert.equal(
+      isLinuxProcOwnerAlive(1234, "xclip", (p) =>
+        p.endsWith("/stat") ? "1234 (xclip) S 1 1234 1234 0 -1" : "xclip\0-selection\0clipboard\0",
+      ),
+      true,
+    );
+    // Zombie process (state Z) -> MUST return false
+    assert.equal(
+      isLinuxProcOwnerAlive(1234, "xclip", (p) =>
+        p.endsWith("/stat") ? "1234 (xclip) Z 1 1234 1234 0 -1" : "",
+      ),
+      false,
+    );
+    // Empty cmdline -> MUST return false
+    assert.equal(
+      isLinuxProcOwnerAlive(1234, "xclip", (p) =>
+        p.endsWith("/stat") ? "1234 (xclip) S 1 1234 1234 0 -1" : "",
+      ),
+      false,
+    );
+    // EACCES / unreadable procfs -> MUST fail closed to false
+    assert.equal(
+      isLinuxProcOwnerAlive(1234, "xclip", () => {
+        const err = new Error("EACCES: permission denied") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      }),
+      false,
+    );
+    // Reused PID running unrelated binary -> MUST return false
+    assert.equal(
+      isLinuxProcOwnerAlive(1234, "xclip", (p) =>
+        p.endsWith("/stat") ? "1234 (python3) S 1 1234 1234 0 -1" : "/usr/bin/python3\0app.py\0",
+      ),
+      false,
+    );
+
+    // 2. Concurrent post-write persistOwnership does NOT clobber newer sequence & reset() unlinks ownerStatePath
+    const tmpDir = mkdtempSync(join(tmpdir(), "tab-clip-race-"));
+    const db = openTabDatabase(join(tmpDir, "tab.db"));
+    const ownerFile = join(tmpDir, "clipboard-owner.json");
+    try {
+      let mgrFastRef: ClipboardManager | null = null;
+      let fastWritePromise: Promise<unknown> | null = null;
+      const slowDeps = makeMockDeps({
+        platform: "linux",
+        env: { DISPLAY: ":0" },
+        commands: ["xclip"],
+        isOwnerProcessAlive: () => true,
+        onRun: (_cmd, _args, opts) => {
+          // Simulate a newer process attempting seq=2 while seq=1 is executing xclip
+          if (opts?.input === "older-seq-1" && mgrFastRef) {
+            fastWritePromise = mgrFastRef.writeSuggestion({
+              text: "newer-seq-2",
+              predictionId: "p-2",
+              predictionTimestampMs: 2000,
+              predictionSequence: 2,
+            });
+          }
+          return { ok: true, exitCode: 0, stdout: "", pid: 77777 };
+        },
+      });
+      const fastDeps = makeMockDeps({
+        platform: "linux",
+        env: { DISPLAY: ":0" },
+        commands: ["xclip"],
+        isOwnerProcessAlive: () => true,
+        onRun: () => ({ ok: true, exitCode: 0, stdout: "", pid: 88888 }),
+      });
+
+      const mgrSlow = new ClipboardManager({ deps: slowDeps.deps, config: { mode: "always" }, db });
+      const mgrFast = new ClipboardManager({ deps: fastDeps.deps, config: { mode: "always" }, db });
+      mgrFastRef = mgrFast;
+
+      await mgrSlow.writeSuggestion({
+        text: "older-seq-1",
+        predictionId: "p-1",
+        predictionTimestampMs: 1000,
+        predictionSequence: 1,
+      });
+      if (fastWritePromise) {
+        await fastWritePromise;
+      }
+
+      // Persisted ownership MUST retain seq=2 (not overwritten by seq=1)
+      assert.equal(mgrFast.getLastOwnership()?.predictionSequence, 2);
+      assert.equal(mgrFast.getLastOwnership()?.predictionId, "p-2");
+
+      // File-fallback mode reset() unlinks ownerStatePath
+      const fileMgr = new ClipboardManager({
+        deps: fastDeps.deps,
+        config: { mode: "always" },
+        ownerStatePath: ownerFile,
+      });
+      await fileMgr.writeSuggestion({
+        text: "file-backed",
+        predictionTimestampMs: 3000,
+        predictionSequence: 3,
+      });
+      assert.equal(existsSync(ownerFile), true);
+      fileMgr.reset();
+      assert.equal(existsSync(ownerFile), false);
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("P2 regression: ClipboardManager.writeSuggestion serializes concurrent OS writes + ownership persistence and reaps stale lock/.reap files", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "tab-clip-serial-"));
+    const db = openTabDatabase(join(tmpDir, "tab.db"));
+    const lockPath = join(tmpDir, "clipboard.lock");
+    const reapLockPath = `${lockPath}.reap`;
+    try {
+      const trace: string[] = [];
+      const makeAsyncDeps = (label: string, delayMs: number): ClipboardRuntimeDeps => ({
+        platform: "linux",
+        env: { DISPLAY: ":0" },
+        hasCommand: (cmd) => cmd === "xclip",
+        runCommand: async () => {
+          trace.push(`enter-${label}`);
+          await new Promise((r) => setTimeout(r, delayMs));
+          trace.push(`exit-${label}`);
+          return { ok: true, exitCode: 0, stdout: "", pid: label === "1" ? 11111 : 22222 };
+        },
+        isOwnerProcessAlive: () => true,
+      });
+
+      const mgr1 = new ClipboardManager({
+        deps: makeAsyncDeps("1", 40),
+        config: { mode: "always" },
+        db,
+        lockPath,
+      });
+      const mgr2 = new ClipboardManager({
+        deps: makeAsyncDeps("2", 10),
+        config: { mode: "always" },
+        db,
+        lockPath,
+      });
+
+      const [res1, res2] = await Promise.all([
+        mgr1.writeSuggestion({
+          text: "first suggestion",
+          predictionId: "p-1",
+          predictionTimestampMs: 1000,
+          predictionSequence: 1,
+        }),
+        mgr2.writeSuggestion({
+          text: "second suggestion",
+          predictionId: "p-2",
+          predictionTimestampMs: 2000,
+          predictionSequence: 2,
+        }),
+      ]);
+
+      assert.equal(res1.status, "written");
+      assert.equal(res2.status, "written");
+      // Strictly non-overlapping critical sections
+      assert.deepEqual(trace, ["enter-1", "exit-1", "enter-2", "exit-2"]);
+      assert.equal(mgr1.getLastOwnership()?.predictionSequence, 2);
+      assert.equal(existsSync(lockPath), false);
+
+      // Stale main lock + stale .reap lock are reaped cleanly
+      writeFileSync(lockPath, "stale", "utf8");
+      writeFileSync(reapLockPath, "stale-reap", "utf8");
+      const past = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, past, past);
+      utimesSync(reapLockPath, past, past);
+
+      const mgrReap = new ClipboardManager({
+        deps: makeAsyncDeps("3", 5),
+        config: { mode: "always" },
+        db,
+        lockPath,
+        lockStaleMs: 1_000,
+        lockTimeoutMs: 1_000,
+      });
+      const res3 = await mgrReap.writeSuggestion({
+        text: "third suggestion",
+        predictionId: "p-3",
+        predictionTimestampMs: 3000,
+        predictionSequence: 3,
+      });
+      assert.equal(res3.status, "written");
+      assert.equal(existsSync(lockPath), false);
+      assert.equal(existsSync(reapLockPath), false);
+
+      // Live lock timeout fails gracefully (never throws)
+      writeFileSync(lockPath, "live-lock", "utf8");
+      const mgrTimeout = new ClipboardManager({
+        deps: makeAsyncDeps("4", 5),
+        config: { mode: "always" },
+        db,
+        lockPath,
+        lockTimeoutMs: 50,
+        lockStaleMs: 15_000,
+      });
+      const resTimeout = await mgrTimeout.writeSuggestion({
+        text: "fourth suggestion",
+        predictionId: "p-4",
+        predictionTimestampMs: 4000,
+        predictionSequence: 4,
+      });
+      assert.equal(resTimeout.status, "failed");
+      assert.equal(resTimeout.queuedOnly, true);
+      assert.match(resTimeout.reason ?? "", /Timed out waiting for ClipboardManager lock/);
+      rmSync(lockPath, { force: true });
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -554,6 +554,30 @@ export async function parseClaudeTranscript(
   return parseClaudeTranscriptContent(content, fallbackSessionId, options);
 }
 
+async function peekClaudeTranscriptCwd(filePath: string): Promise<string | null> {
+  try {
+    const raw = await readFile(filePath, "utf8");
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!isRecord(parsed)) continue;
+      if (typeof parsed.cwd === "string" && parsed.cwd.trim().length > 0) {
+        return parsed.cwd;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Discover top-level `*.jsonl` session transcripts under `~/.claude/projects/<project>/`.
  * Never descends recursively into `<session-id>/subagents/` or `memory/`.
@@ -567,9 +591,6 @@ export async function discoverClaudeTranscripts(
 
   const targetProjectKey = options.projectRoot
     ? deriveProjectIdentity(options.projectRoot).projectKey
-    : undefined;
-  const encodedTargetDir = options.projectRoot
-    ? encodeClaudeProjectDir(deriveProjectIdentity(options.projectRoot).projectRoot)
     : undefined;
 
   const candidates: Array<{ filePath: string; mtimeMs: number }> = [];
@@ -597,18 +618,13 @@ export async function discoverClaudeTranscripts(
       try {
         const st = statSync(fullPath);
         if (targetProjectKey) {
-          // Fast-path directory match; otherwise inspect record `cwd` cheaply.
-          const dirMatches =
-            encodedTargetDir !== undefined &&
-            (dirEntry.name === encodedTargetDir || dirEntry.name.startsWith(encodedTargetDir.slice(0, 200)));
-          if (!dirMatches) {
-            const raw = await readFile(fullPath, "utf8");
-            const firstCwdMatch = /"cwd"\s*:\s*"([^"]+)"/.exec(raw.slice(0, 16_384));
-            if (!firstCwdMatch?.[1]) continue;
-            const parsedCwd = JSON.parse(`"${firstCwdMatch[1]}"`) as string;
-            if (deriveProjectIdentity(parsedCwd).projectKey !== targetProjectKey) {
-              continue;
-            }
+          // Never short-circuit on directory-name prefix alone (sibling projects like
+          // `-work-app` and `-work-app-secret` collide). Always verify JSON-parsed `cwd`
+          // fail-closed against `targetProjectKey`.
+          const parsedCwd = await peekClaudeTranscriptCwd(fullPath);
+          if (!parsedCwd) continue;
+          if (deriveProjectIdentity(parsedCwd).projectKey !== targetProjectKey) {
+            continue;
           }
         }
         candidates.push({ filePath: fullPath, mtimeMs: st.mtimeMs });

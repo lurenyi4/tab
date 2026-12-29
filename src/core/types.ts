@@ -408,6 +408,11 @@ export interface V2GovernanceConfig {
   disarmedScopes: DisarmedScope[];
   allowedProjects?: string[];
   allowedAgents?: AgentId[];
+  /** Explicit documented override persisted when `tab v2 enable --force --reason` is used. */
+  v1ReliabilityOverride?: {
+    acknowledged: true;
+    reason: string;
+  } | null;
 }
 
 export interface ClipboardConfig {

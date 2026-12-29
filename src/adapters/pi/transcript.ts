@@ -441,10 +441,9 @@ export async function discoverPiTranscripts(
   for (const item of found) {
     if (targetProjectKey) {
       const fileCwd = peekPiSessionCwd(item.path);
-      if (fileCwd) {
-        const key = deriveProjectIdentity(fileCwd).projectKey;
-        if (key !== targetProjectKey) continue;
-      }
+      if (!fileCwd) continue;
+      const key = deriveProjectIdentity(fileCwd).projectKey;
+      if (key !== targetProjectKey) continue;
     }
     results.push(item.path);
     if (results.length >= limit) break;

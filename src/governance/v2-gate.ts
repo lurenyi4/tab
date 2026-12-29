@@ -21,7 +21,6 @@
  *     so V2 injected text is ALWAYS excluded from preference distillation.
  */
 
-import { readFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import {
   DEFAULT_PREDICTION_CONFIG,
@@ -147,10 +146,8 @@ export interface V2InjectionRequest {
   evaluationMetrics?: EvaluationMetrics | null;
   /** Explicit documented override to bypass V1 calibration readiness check. */
   v1ReliabilityOverride?: V1ReliabilityOverride | null;
-  /** Additional runtime/disk disarm scopes merged with `config.v2.disarmedScopes`. */
+  /** Additional runtime disarm scopes for in-memory evaluation or tests. */
   extraDisarmedScopes?: readonly DisarmedScope[];
-  /** Optional path to durable `disarm.json` checked on every admission. */
-  disarmPath?: string;
   /** Host runtime precedence signals. */
   humanInputPending?: boolean;
   aborted?: boolean;
@@ -173,16 +170,25 @@ export interface V2InjectionRequest {
   allowedKinds?: readonly SuggestionKind[];
 }
 
+export interface PersistedSessionCircuitState {
+  consecutiveAutoTurns: number;
+  recentSuggestionHashes: string[];
+  lastProgressFingerprint: string | null;
+}
+
 /**
- * Optional persistence hook so Wave 4 can wire `V2GovernanceGate` directly to
- * Wave 3A's SQLite `admitted_turns` / `v2_state` tables.
+ * Optional persistence hook wiring `V2GovernanceGate` directly to SQLite
+ * `admitted_turns` and `v2_state` tables.
  */
 export interface V2StatePersistence {
   admitTurnOnce?(sessionKey: string, turnId: string): boolean;
   hasAdmittedTurn?(sessionKey: string, turnId: string): boolean;
   getConsecutiveAutoTurns?(sessionKey: string): number;
   setConsecutiveAutoTurns?(sessionKey: string, count: number): void;
+  getSessionCircuitState?(sessionKey: string): PersistedSessionCircuitState;
+  setSessionCircuitState?(sessionKey: string, state: PersistedSessionCircuitState): void;
   loadDisarmedScopes?(): DisarmedScope[];
+  runInTransaction?<T>(fn: () => T): T;
 }
 
 export interface V2GovernanceGateOptions {
@@ -236,54 +242,6 @@ export function computeProgressFingerprint(params: {
 
   if (parts.length === 0) return null;
   return sha256(parts.join("|"));
-}
-
-/**
- * Load durable `DisarmedScope[]` entries from a JSON file on disk (e.g., `~/.tab/state/disarm.json`).
- * Returns `[]` if missing; throws only on callers who want to inspect parse failure (gate catches and fails open).
- */
-export function loadPersistedDisarmScopes(disarmPath: string): DisarmedScope[] {
-  let raw: string;
-  try {
-    raw = readFileSync(disarmPath, "utf8");
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === "ENOENT") return [];
-    throw err;
-  }
-  const parsed: unknown = JSON.parse(raw);
-  const items: unknown[] = Array.isArray(parsed)
-    ? parsed
-    : typeof parsed === "object" &&
-        parsed !== null &&
-        Array.isArray((parsed as Record<string, unknown>).disarmedScopes)
-      ? ((parsed as Record<string, unknown>).disarmedScopes as unknown[])
-      : [];
-
-  const result: DisarmedScope[] = [];
-  for (const item of items) {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.scope !== "string" || !rec.scope.trim()) continue;
-    if (typeof rec.forbidden !== "boolean") continue;
-    const entry: DisarmedScope = {
-      scope: rec.scope.trim(),
-      forbidden: rec.forbidden,
-      createdAt:
-        typeof rec.createdAt === "string" && rec.createdAt.trim()
-          ? rec.createdAt
-          : "1970-01-01T00:00:00.000Z",
-    };
-    if (Array.isArray(rec.workKeys)) {
-      const keys = rec.workKeys.filter((k): k is string => typeof k === "string" && k.length > 0);
-      if (keys.length > 0) entry.workKeys = keys;
-    }
-    if (typeof rec.reason === "string" && rec.reason.trim()) {
-      entry.reason = rec.reason.trim();
-    }
-    result.push(entry);
-  }
-  return result;
 }
 
 function isPathInsideOrEqual(childPath: string, parentPath: string): boolean {
@@ -526,6 +484,17 @@ export class V2GovernanceGate {
   }
 
   private getOrCreateSessionState(sessionKey: string): SessionCircuitState {
+    if (this.persistence?.getSessionCircuitState) {
+      const persisted = this.persistence.getSessionCircuitState(sessionKey);
+      const state: SessionCircuitState = {
+        consecutiveAutoTurns: Math.max(0, persisted.consecutiveAutoTurns),
+        recentSuggestionHashes: new Set(persisted.recentSuggestionHashes),
+        lastProgressFingerprint: persisted.lastProgressFingerprint ?? null,
+      };
+      this.sessionStates.set(sessionKey, state);
+      return state;
+    }
+
     let state = this.sessionStates.get(sessionKey);
     if (!state) {
       const persistedCount = this.persistence?.getConsecutiveAutoTurns?.(sessionKey) ?? 0;
@@ -537,6 +506,18 @@ export class V2GovernanceGate {
       this.sessionStates.set(sessionKey, state);
     }
     return state;
+  }
+
+  private persistSessionState(sessionKey: string, state: SessionCircuitState): void {
+    if (this.persistence?.setSessionCircuitState) {
+      this.persistence.setSessionCircuitState(sessionKey, {
+        consecutiveAutoTurns: state.consecutiveAutoTurns,
+        recentSuggestionHashes: [...state.recentSuggestionHashes],
+        lastProgressFingerprint: state.lastProgressFingerprint,
+      });
+      return;
+    }
+    this.persistence?.setConsecutiveAutoTurns?.(sessionKey, state.consecutiveAutoTurns);
   }
 
   /**
@@ -582,11 +563,18 @@ export class V2GovernanceGate {
    * when authentic human input arrives. Automated wakes MUST NEVER call this.
    */
   recordHumanTurn(sessionKey: string): void {
-    const state = this.getOrCreateSessionState(sessionKey);
-    state.consecutiveAutoTurns = 0;
-    state.recentSuggestionHashes.clear();
-    state.lastProgressFingerprint = null;
-    this.persistence?.setConsecutiveAutoTurns?.(sessionKey, 0);
+    const apply = (): void => {
+      const state = this.getOrCreateSessionState(sessionKey);
+      state.consecutiveAutoTurns = 0;
+      state.recentSuggestionHashes.clear();
+      state.lastProgressFingerprint = null;
+      this.persistSessionState(sessionKey, state);
+    };
+    if (this.persistence?.runInTransaction) {
+      this.persistence.runInTransaction(apply);
+    } else {
+      apply();
+    }
   }
 
   /** Current consecutive auto-injected turn count for a session. */
@@ -594,22 +582,22 @@ export class V2GovernanceGate {
     return this.getOrCreateSessionState(sessionKey).consecutiveAutoTurns;
   }
 
-  /** Evaluate combined config + persisted + extra disarm scopes for a target session. */
+  /**
+   * Evaluate disarm scopes for a target session.
+   * Always unions manually configured `configScopes`, SQLite persisted disarm scopes,
+   * and any explicit runtime `extraScopes` so `config.v2.disarmedScopes` remains an
+   * effective kill-switch alongside SQLite disarms.
+   */
   isDisarmed(
     target: DisarmTarget,
     configScopes: readonly DisarmedScope[] = [],
     extraScopes: readonly DisarmedScope[] = [],
-    disarmPath?: string,
   ): DisarmCheckResult {
-    const merged: DisarmedScope[] = [...configScopes];
-    if (this.persistence?.loadDisarmedScopes) {
-      merged.push(...this.persistence.loadDisarmedScopes());
-    }
-    if (disarmPath) {
-      merged.push(...loadPersistedDisarmScopes(disarmPath));
-    }
-    merged.push(...extraScopes);
-    return evaluateDisarmScopes(merged, target);
+    const persistedScopes = this.persistence?.loadDisarmedScopes
+      ? this.persistence.loadDisarmedScopes()
+      : [];
+    const scopes: DisarmedScope[] = [...configScopes, ...persistedScopes, ...extraScopes];
+    return evaluateDisarmScopes(scopes, target);
   }
 
   /**
@@ -702,7 +690,6 @@ export class V2GovernanceGate {
         },
         v2.disarmedScopes,
         request.extraDisarmedScopes ?? [],
-        request.disarmPath,
       );
       if (disarmCheck.disarmed) {
         return deny(
@@ -765,58 +752,81 @@ export class V2GovernanceGate {
       }
 
       const sessionKey = buildSessionGateKey(request.agent, request.sessionId);
-      const sessionState = this.getOrCreateSessionState(sessionKey);
-
-      // 8. Max consecutive auto turns cap (default 3)
-      if (sessionState.consecutiveAutoTurns >= v2.maxConsecutiveAutoTurns) {
-        return deny(
-          "max_consecutive_auto_turns",
-          `Reached maxConsecutiveAutoTurns cap (${v2.maxConsecutiveAutoTurns}); waiting for real human input.`,
-        );
-      }
-
-      // 9. Duplicate suggestion & no-progress/stagnation circuit breaker
       const normalizedSuggestionHash = sha256(cleanSuggestion.toLowerCase());
-      if (sessionState.recentSuggestionHashes.has(normalizedSuggestionHash)) {
-        return deny(
-          "duplicate_suggestion_circuit_breaker",
-          "Duplicate auto-injected suggestion detected without intervening human input.",
-        );
-      }
-
       const progressFingerprint = computeProgressFingerprint({
         repoStateHash: request.repoStateHash,
         turnStateHash: request.turnStateHash,
         objectiveProjectState: request.objectiveProjectState,
       });
-      if (
-        progressFingerprint !== null &&
-        sessionState.lastProgressFingerprint !== null &&
-        progressFingerprint === sessionState.lastProgressFingerprint
-      ) {
-        return deny(
-          "no_progress_circuit_breaker",
-          "No repository or turn progress detected since previous auto-injected turn.",
-        );
-      }
 
-      // 10. Exactly-once `admitOnce(turnId)` deduplication
-      if (!this.admitOnce(request.turnId, sessionKey)) {
-        return deny(
-          "duplicate_turn_admission",
-          `Turn "${request.turnId}" was already admitted for session "${sessionKey}".`,
-        );
-      }
+      const runCriticalSection = ():
+        | { denied: V2GateDeniedDecision }
+        | { denied: null; nextCount: number } => {
+        const sessionState = this.getOrCreateSessionState(sessionKey);
 
-      // All safeguards passed: increment consecutive counter, record circuit-breaker state,
-      // and tag payload with `ai_auto_injected` provenance + SHA-256 digest.
-      const nextCount = sessionState.consecutiveAutoTurns + 1;
-      sessionState.consecutiveAutoTurns = nextCount;
-      sessionState.recentSuggestionHashes.add(normalizedSuggestionHash);
-      if (progressFingerprint !== null) {
-        sessionState.lastProgressFingerprint = progressFingerprint;
+        // 8. Max consecutive auto turns cap (default 3)
+        if (sessionState.consecutiveAutoTurns >= v2.maxConsecutiveAutoTurns) {
+          return {
+            denied: deny(
+              "max_consecutive_auto_turns",
+              `Reached maxConsecutiveAutoTurns cap (${v2.maxConsecutiveAutoTurns}); waiting for real human input.`,
+            ),
+          };
+        }
+
+        // 9. Duplicate suggestion & no-progress/stagnation circuit breaker
+        if (sessionState.recentSuggestionHashes.has(normalizedSuggestionHash)) {
+          return {
+            denied: deny(
+              "duplicate_suggestion_circuit_breaker",
+              "Duplicate auto-injected suggestion detected without intervening human input.",
+            ),
+          };
+        }
+
+        if (
+          progressFingerprint !== null &&
+          sessionState.lastProgressFingerprint !== null &&
+          progressFingerprint === sessionState.lastProgressFingerprint
+        ) {
+          return {
+            denied: deny(
+              "no_progress_circuit_breaker",
+              "No repository or turn progress detected since previous auto-injected turn.",
+            ),
+          };
+        }
+
+        // 10. Exactly-once `admitOnce(turnId)` deduplication
+        if (!this.admitOnce(request.turnId, sessionKey)) {
+          return {
+            denied: deny(
+              "duplicate_turn_admission",
+              `Turn "${request.turnId}" was already admitted for session "${sessionKey}".`,
+            ),
+          };
+        }
+
+        // All safeguards passed: increment consecutive counter, record circuit-breaker state,
+        // and tag payload with `ai_auto_injected` provenance + SHA-256 digest.
+        const nextCount = sessionState.consecutiveAutoTurns + 1;
+        sessionState.consecutiveAutoTurns = nextCount;
+        sessionState.recentSuggestionHashes.add(normalizedSuggestionHash);
+        if (progressFingerprint !== null) {
+          sessionState.lastProgressFingerprint = progressFingerprint;
+        }
+        this.persistSessionState(sessionKey, sessionState);
+        return { denied: null, nextCount };
+      };
+
+      const criticalResult = this.persistence?.runInTransaction
+        ? this.persistence.runInTransaction(runCriticalSection)
+        : runCriticalSection();
+
+      if (criticalResult.denied) {
+        return criticalResult.denied;
       }
-      this.persistence?.setConsecutiveAutoTurns?.(sessionKey, nextCount);
+      const { nextCount } = criticalResult;
 
       const payload = createAutoInjectedPayload({
         text: cleanSuggestion,
