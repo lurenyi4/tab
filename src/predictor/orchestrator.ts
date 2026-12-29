@@ -167,7 +167,7 @@ function splitSessionGateKey(sessionKey: string): { agent: AgentId; sessionId: s
   return { agent, sessionId };
 }
 
-function createPredictionStoreV2Persistence(store: PredictionStore): V2StatePersistence {
+export function createPredictionStoreV2Persistence(store: PredictionStore): V2StatePersistence {
   return {
     admitTurnOnce(sessionKey: string, turnId: string): boolean {
       const parsed = splitSessionGateKey(sessionKey);
@@ -199,6 +199,21 @@ function createPredictionStoreV2Persistence(store: PredictionStore): V2StatePers
       const parsed = splitSessionGateKey(sessionKey);
       if (!parsed) return;
       store.setSessionCircuitState(parsed.agent, parsed.sessionId, state);
+    },
+    getHumanRequiredPause(sessionKey) {
+      const parsed = splitSessionGateKey(sessionKey);
+      if (!parsed) return null;
+      return store.getHumanRequiredPause(parsed.agent, parsed.sessionId);
+    },
+    setHumanRequiredPause(sessionKey, record): void {
+      const parsed = splitSessionGateKey(sessionKey);
+      if (!parsed) return;
+      store.setHumanRequiredPause(record);
+    },
+    clearHumanRequiredPause(sessionKey): boolean {
+      const parsed = splitSessionGateKey(sessionKey);
+      if (!parsed) return false;
+      return store.clearHumanRequiredPause(parsed.agent, parsed.sessionId);
     },
     loadDisarmedScopes(): DisarmedScope[] {
       return store.listDisarmedScopes();
@@ -262,6 +277,7 @@ export class TabOrchestrator {
   private readonly env: NodeJS.ProcessEnv;
   private readonly now: () => Date;
   private readonly activeSlots = new Map<string, SessionSlot>();
+  private readonly sessionPrefixHashes = new Map<string, string>();
   private generationCounter = 0;
 
   constructor(options: TabOrchestratorOptions) {
@@ -561,6 +577,8 @@ export class TabOrchestrator {
       } else if (options.lastUserInput?.trim()) {
         // Handle hosts that supply lastUserInput directly without a flushed transcript file.
         if (!isV2InjectedText(options.lastUserInput)) {
+          const trimmedInput = options.lastUserInput.trim();
+          const sourceMessageId = `hook-user:${sha256(trimmedInput).slice(0, 16)}`;
           const pendingPred = this.predictionStore.findPendingPredictionForNextTurn(
             session.agent,
             session.sessionId,
@@ -571,19 +589,39 @@ export class TabOrchestrator {
               sessionId: session.sessionId,
               projectKey: session.projectKey,
               projectRoot: session.projectRoot,
-              sourceMessageId: `hook-user:${session.turnId ?? sha256(options.lastUserInput).slice(0, 12)}`,
+              sourceMessageId,
               messageIndex: visibleTurns.length,
-              text: options.lastUserInput,
+              text: trimmedInput,
               timestamp: this.now().toISOString(),
             });
             if (
+              calibrationOutcome.ingested &&
               calibrationOutcome.resolvedProvenance !== "ai_auto_injected" &&
               calibrationOutcome.resolvedProvenance !== "system_synthetic"
             ) {
               this.v2Gate.recordHumanTurn(slotKey);
             }
           } else {
-            this.v2Gate.recordHumanTurn(slotKey);
+            const ingestCheck = this.historyStore.ingestMessage({
+              agent: session.agent,
+              sessionId: session.sessionId,
+              projectKey: session.projectKey,
+              projectRoot: session.projectRoot,
+              sourceMessageId,
+              messageIndex: visibleTurns.length,
+              role: "user",
+              text: trimmedInput,
+              provenance: "human_direct",
+              timestamp: this.now().toISOString(),
+            });
+            if (
+              ingestCheck.inserted &&
+              ingestCheck.message &&
+              ingestCheck.message.provenance !== "ai_auto_injected" &&
+              ingestCheck.message.provenance !== "system_synthetic"
+            ) {
+              this.v2Gate.recordHumanTurn(slotKey);
+            }
           }
         }
       }
@@ -672,6 +710,13 @@ export class TabOrchestrator {
         maxContextChars: this.config.prediction.maxContextChars,
       });
 
+      const previousPrefixHash = this.sessionPrefixHashes.get(slotKey);
+      const prefixHashConsistent =
+        previousPrefixHash === undefined || previousPrefixHash === suffix.cacheablePrefixHash;
+      const clientPrefixConsistent =
+        suffix.volatilePrefixViolations.length === 0 && prefixHashConsistent;
+      this.sessionPrefixHashes.set(slotKey, suffix.cacheablePrefixHash);
+
       // 5. Execute Form A ephemeral branch prediction on host's active model/provider/auth
       let response: BranchPredictionResponse;
       try {
@@ -716,9 +761,18 @@ export class TabOrchestrator {
       const predictionId = randomUUID();
       const createdAt = this.now().toISOString();
 
+      const effectiveCacheMetrics: CacheMetrics = {
+        ...response.cacheMetrics,
+        prefixConsistent: response.cacheMetrics.prefixConsistent && clientPrefixConsistent,
+      };
+      const responseWithPrefixMetrics: BranchPredictionResponse = {
+        ...response,
+        cacheMetrics: effectiveCacheMetrics,
+      };
+
       if (isStale) {
         const staleParsed = parseBranchPredictionResponse(
-          { ...response, stale: true },
+          { ...responseWithPrefixMetrics, stale: true },
           { confidenceThreshold: this.config.prediction.confidenceThreshold },
         );
         const staleRecord: PredictionRecord = {
@@ -740,7 +794,7 @@ export class TabOrchestrator {
           safetyGateTriggered: null,
           model: staleParsed.model ?? session.model,
           provider: staleParsed.provider ?? session.provider,
-          cacheMetrics: response.cacheMetrics,
+          cacheMetrics: effectiveCacheMetrics,
           stale: true,
           deliveryStatus: "stale",
           createdAt,
@@ -758,13 +812,13 @@ export class TabOrchestrator {
           v2Decision: null,
           stopHookDecision: { mode: "v1_observe" },
           calibrationOutcome,
-          cacheMetrics: response.cacheMetrics,
+          cacheMetrics: effectiveCacheMetrics,
           stale: true,
         };
       }
 
       // 7. Strict output parsing & deterministic safety gate
-      const parsed = parseBranchPredictionResponse(response, {
+      const parsed = parseBranchPredictionResponse(responseWithPrefixMetrics, {
         confidenceThreshold: this.config.prediction.confidenceThreshold,
       });
 
@@ -805,6 +859,9 @@ export class TabOrchestrator {
             hasPendingQuestion: options.hasPendingQuestion,
             contextWindow: options.contextWindow,
             objectiveProjectState,
+            visibleTurns,
+            lastAssistantMessage: options.lastAssistantMessage,
+            pendingDialog: options.pendingDialog,
           });
         }
 
@@ -820,6 +877,11 @@ export class TabOrchestrator {
             mode: "v2_inject",
             prompt: v2Decision.payload.text,
           };
+        } else if (v2Decision && !v2Decision.allowed && v2Decision.pausedForHuman) {
+          // Uncertainty-triggered HUMAN_REQUIRED pause: do NOT auto-continue or blindly deliver.
+          deliveryStatus = "human_required";
+          outcomeStatus = "human_required";
+          stopHookDecision = { mode: "v1_observe" };
         } else {
           // 8b. V1 delivery: write ONLY raw suggestion text to clipboard + enqueue locally
           if (!options.skipClipboard) {
@@ -867,6 +929,59 @@ export class TabOrchestrator {
           }
         }
       } else if (parsed.decision === "HUMAN_REQUIRED") {
+        // Persist sticky V2 human_pause on ALL HUMAN_REQUIRED paths (model-emitted or safety-gate)
+        // whenever V2 is enabled, so subsequent turns cannot bypass the pause until human input or `tab v2 resume`.
+        if (this.config.v2.enabled === true) {
+          const turnId = session.turnId ?? fingerprintBefore ?? predictionId;
+          if (
+            options.syncV2 === true &&
+            adapter.capabilities.supportsV2ContinuationInject === true
+          ) {
+            const metrics = this.predictionStore.computeEvaluationMetrics();
+            v2Decision = this.v2Gate.evaluateInjection({
+              config: this.config,
+              agent: session.agent,
+              sessionId: session.sessionId,
+              projectKey: session.projectKey,
+              projectRoot: session.projectRoot,
+              turnId,
+              predictionId,
+              prediction: parsed,
+              evaluationMetrics: metrics,
+              v1ReliabilityOverride:
+                options.v1ReliabilityOverride ?? this.config.v2.v1ReliabilityOverride,
+              extraDisarmedScopes: options.extraDisarmedScopes,
+              sessionMutated: false,
+              stopHookActive: options.stopHookActive,
+              hasBackgroundWork: options.hasBackgroundWork,
+              isSubagent: options.isSubagent,
+              hasPendingQuestion: options.hasPendingQuestion,
+              contextWindow: options.contextWindow,
+              objectiveProjectState,
+              visibleTurns,
+              lastAssistantMessage: options.lastAssistantMessage,
+              pendingDialog: options.pendingDialog,
+            });
+          }
+          if (!(v2Decision && !v2Decision.allowed && v2Decision.pausedForHuman)) {
+            this.v2Gate.activateHumanRequiredPause(slotKey, {
+              agent: session.agent,
+              sessionId: session.sessionId,
+              projectKey: session.projectKey,
+              turnId,
+              reason:
+                parsed.humanRequiredReason ??
+                "Prediction requires human confirmation (HUMAN_REQUIRED).",
+              triggers: [
+                parsed.safetyGateTriggered
+                  ? `safety_gate:${parsed.safetyGateTriggered}`
+                  : "model_human_required",
+              ],
+              evidence: parsed.reasoning?.trim() ? [parsed.reasoning.trim()] : [],
+              pausedAt: createdAt,
+            });
+          }
+        }
         deliveryStatus = "human_required";
         outcomeStatus = "human_required";
       } else {
@@ -875,7 +990,25 @@ export class TabOrchestrator {
       }
 
       // 9. Persist PredictionRecord + honest CacheMetrics
-      const normalizedSug = parsed.suggestion ? sanitizeSingleLine(parsed.suggestion, 1000) : null;
+      const v2PausedHumanReason =
+        v2Decision && !v2Decision.allowed && v2Decision.pausedForHuman ? v2Decision.detail : null;
+      const effectiveDecision = v2PausedHumanReason ? "HUMAN_REQUIRED" : parsed.decision;
+      const effectiveHumanRequiredReason =
+        v2PausedHumanReason ?? parsed.humanRequiredReason ?? null;
+      const effectivePrediction: ParsedPrediction = v2PausedHumanReason
+        ? {
+            ...parsed,
+            decision: "HUMAN_REQUIRED",
+            suggestion: null,
+            alternates: undefined,
+            kind: null,
+            humanRequiredReason: effectiveHumanRequiredReason,
+          }
+        : parsed;
+      const normalizedSug =
+        effectiveDecision === "SUGGEST" && parsed.suggestion
+          ? sanitizeSingleLine(parsed.suggestion, 1000)
+          : null;
       const record: PredictionRecord = {
         id: predictionId,
         agent: session.agent,
@@ -883,15 +1016,15 @@ export class TabOrchestrator {
         projectKey: session.projectKey,
         turnId: session.turnId,
         baseFingerprint: fingerprintBefore ?? undefined,
-        decision: parsed.decision,
+        decision: effectiveDecision,
         suggestion: normalizedSug,
         suggestionSha256: normalizedSug ? sha256(normalizedSug) : null,
-        alternates: parsed.alternates,
-        kind: parsed.kind,
+        alternates: effectiveDecision === "SUGGEST" ? parsed.alternates : undefined,
+        kind: effectiveDecision === "SUGGEST" ? parsed.kind : null,
         confidence: parsed.confidence,
         reasoning: parsed.reasoning,
         category: parsed.category,
-        humanRequiredReason: parsed.humanRequiredReason ?? null,
+        humanRequiredReason: effectiveHumanRequiredReason,
         safetyGateTriggered: parsed.safetyGateTriggered ?? null,
         model: parsed.model ?? session.model,
         provider: parsed.provider ?? session.provider,
@@ -906,7 +1039,7 @@ export class TabOrchestrator {
         outcomeStatus,
         deliveryStatus,
         session,
-        prediction: parsed,
+        prediction: effectivePrediction,
         record,
         queueItem,
         clipboardResult,

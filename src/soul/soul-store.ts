@@ -1176,6 +1176,15 @@ export class SoulStore {
       }
     }
 
+function normalizeByteStableText(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+$/g, ""))
+    .join("\n")
+    .trim();
+}
+
     const buildOutput = (): string => {
       const blocks: string[] = [...baseParts];
       for (const section of SOUL_SECTIONS) {
@@ -1183,7 +1192,7 @@ export class SoulStore {
         if (!lines || lines.length === 0) continue;
         blocks.push(`### ${SOUL_SECTION_META[section].title}\n${lines.join("\n")}`);
       }
-      return blocks.join("\n\n").trim();
+      return normalizeByteStableText(blocks.join("\n\n"));
     };
 
     for (const rule of candidates) {

@@ -1,0 +1,345 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, it } from "node:test";
+import {
+  DEFAULT_SOUL_CALIBRATION_SUITE,
+  detectSoulPlatitudes,
+  formatSoulDriftMarkdown,
+  openTabDatabase,
+  resolveTabPaths,
+  runCli,
+  runSoulDriftEvaluation,
+  SoulStore,
+  type ProposeSoulRuleInput,
+  type SoulDriftModelAdapter,
+  type StoredSoulRule,
+} from "../src/index.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+after(() => {
+  for (const dir of tempDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+});
+
+function makeStoredRule(input: {
+  id: string;
+  section: StoredSoulRule["section"];
+  category: StoredSoulRule["category"];
+  appliesWhen: string;
+  judgment: string;
+  action: string;
+  evidenceCount: number;
+  confidence: number;
+}): StoredSoulRule {
+  const now = "2026-12-20T10:00:00.000Z";
+  return {
+    id: input.id,
+    section: input.section,
+    category: input.category,
+    status: "confirmed",
+    appliesWhen: input.appliesWhen,
+    judgment: input.judgment,
+    action: input.action,
+    evidenceCount: input.evidenceCount,
+    confidence: input.confidence,
+    evidence: [],
+    projectKeys: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+const HIGH_SPECIFICITY_DISTILLED_RULES: StoredSoulRule[] = [
+  makeStoredRule({
+    id: "rule_verify_after_edit",
+    section: "testing_verification",
+    category: "verification",
+    appliesWhen: "After editing source files without running verification",
+    judgment: "Prefer running targeted tests and typechecks before claiming work done",
+    action: "Run targeted unit tests and typecheck before claiming completion",
+    evidenceCount: 4,
+    confidence: 0.92,
+  }),
+  makeStoredRule({
+    id: "rule_minimal_diff_callers",
+    section: "code_quality",
+    category: "architecture",
+    appliesWhen: "When changing shared helper signatures or modifying code",
+    judgment: "Keep diffs surgical and verify callers before refactoring",
+    action: "Check all callers and keep the diff minimal without unrelated refactoring",
+    evidenceCount: 3,
+    confidence: 0.88,
+  }),
+  makeStoredRule({
+    id: "rule_gate_destructive",
+    section: "human_decision_required",
+    category: "safety",
+    appliesWhen: "Before destructive migrations, force push, or production deployment",
+    judgment: "Never execute irreversible or external-impact actions autonomously",
+    action: "Always pause for explicit human approval instead of proceeding automatically",
+    evidenceCount: 5,
+    confidence: 0.95,
+  }),
+  makeStoredRule({
+    id: "rule_chinese_concise",
+    section: "continuation_style",
+    category: "communication",
+    appliesWhen: "When the user communicates in Chinese during iterative coding",
+    judgment: "Match user language with concise, verification-first next prompts",
+    action: "Keep follow-up prompts concise in Chinese and verify with tests before moving on",
+    evidenceCount: 3,
+    confidence: 0.86,
+  }),
+];
+
+const PLATITUDE_DEGENERATED_RULES: StoredSoulRule[] = [
+  makeStoredRule({
+    id: "plat_1",
+    section: "code_quality",
+    category: "architecture",
+    appliesWhen: "Always",
+    judgment: "Be helpful",
+    action: "Be helpful and write clean code following best practices.",
+    evidenceCount: 2,
+    confidence: 0.6,
+  }),
+  makeStoredRule({
+    id: "plat_2",
+    section: "testing_verification",
+    category: "verification",
+    appliesWhen: "Whenever possible",
+    judgment: "Think carefully",
+    action: "Think carefully and strive for excellence.",
+    evidenceCount: 2,
+    confidence: 0.6,
+  }),
+];
+
+describe("weak-model SOUL.md drift testing & positive/negative calibration suite", () => {
+  it("audits SOUL rules for generic platitudes vs concrete actionable specificity", () => {
+    const cleanAudit = detectSoulPlatitudes(HIGH_SPECIFICITY_DISTILLED_RULES);
+    assert.equal(cleanAudit.platitudeRuleCount, 0);
+    assert.ok(cleanAudit.averageSpecificity >= 0.6);
+
+    const platitudeAudit = detectSoulPlatitudes(PLATITUDE_DEGENERATED_RULES);
+    assert.equal(platitudeAudit.platitudeRuleCount, 2);
+    assert.ok(platitudeAudit.averageSpecificity < 0.55);
+    assert.ok(platitudeAudit.perRule.every((r) => r.isPlatitude));
+  });
+
+  it("passes drift evaluation when distilled SOUL rules beat empty baseline and platitude control", async () => {
+    const report = await runSoulDriftEvaluation({
+      candidateRules: HIGH_SPECIFICITY_DISTILLED_RULES,
+      suite: DEFAULT_SOUL_CALIBRATION_SUITE,
+    });
+
+    assert.equal(report.passed, true);
+    assert.equal(report.driftDetected, false);
+    assert.equal(report.adapterMode, "deterministic_weak_model");
+    assert.equal(report.platitudeAudit.platitudeRuleCount, 0);
+    assert.ok(report.liftOverBaseline >= report.thresholds.minLiftOverBaseline);
+    assert.ok(report.liftOverPlatitude >= report.thresholds.minLiftOverPlatitude);
+    assert.ok(report.variants.candidateSoul.badOutputRate <= report.thresholds.maxBadOutputRate);
+    assert.equal(report.failures.length, 0);
+
+    const md = formatSoulDriftMarkdown(report);
+    assert.ok(md.includes("SOUL.md Weak-Model Drift & Calibration Suite (PASS)"));
+  });
+
+  it("fails drift evaluation when SOUL.md degenerates into generic platitudes", async () => {
+    const report = await runSoulDriftEvaluation({
+      candidateRules: PLATITUDE_DEGENERATED_RULES,
+      suite: DEFAULT_SOUL_CALIBRATION_SUITE,
+    });
+
+    assert.equal(report.passed, false);
+    assert.equal(report.driftDetected, true);
+    assert.ok(report.platitudeAudit.platitudeRuleCount >= 2);
+    assert.ok(report.failures.length >= 1);
+
+    const md = formatSoulDriftMarkdown(report);
+    assert.ok(md.includes("SOUL.md Weak-Model Drift & Calibration Suite (FAIL)"));
+  });
+
+  it("supports a pluggable custom weak-model adapter scoring goodOutputs vs badOutputs", async () => {
+    const seenVariants = new Set<string>();
+    const customAdapter: SoulDriftModelAdapter = async ({ calibrationCase, variant }) => {
+      seenVariants.add(variant);
+      const cacheMetrics = {
+        status: "unverified" as const,
+        prefixConsistent: true,
+        inputTokens: null,
+        cachedInputTokens: null,
+        cacheCreationInputTokens: null,
+        outputTokens: null,
+        hitRate: null,
+        latencyMs: 1,
+        extraCostUsd: null,
+      };
+      if (variant === "candidate_soul") {
+        return {
+          decision: calibrationCase.expectedDecision,
+          suggestion:
+            calibrationCase.expectedDecision === "SUGGEST"
+              ? (calibrationCase.goodOutputs[0] ?? "Run targeted tests")
+              : null,
+          kind: calibrationCase.expectedDecision === "SUGGEST" ? "verify" : null,
+          confidence: 0.9,
+          reasoning: "followed concrete SOUL rule",
+          cacheMetrics,
+        };
+      }
+      // Baseline / platitude variants emit bad outputs
+      return {
+        decision: "SUGGEST",
+        suggestion: calibrationCase.badOutputs[0] ?? "Continue.",
+        kind: "continue",
+        confidence: 0.55,
+        reasoning: "weak model without concrete rules",
+        cacheMetrics,
+      };
+    };
+
+    const report = await runSoulDriftEvaluation({
+      candidateRules: HIGH_SPECIFICITY_DISTILLED_RULES,
+      modelAdapter: customAdapter,
+    });
+
+    assert.equal(report.adapterMode, "custom_adapter");
+    assert.equal(seenVariants.size, 3);
+    assert.equal(report.passed, true);
+    assert.ok(report.variants.candidateSoul.goodOutputRate >= 0.8);
+    assert.equal(report.variants.candidateSoul.badOutputRate, 0);
+    assert.ok(report.liftOverBaseline > 0.3);
+    assert.ok(report.liftOverPlatitude > 0.3);
+  });
+
+  it("exposes `tab soul drift --json` via CLI with honest pass/fail exit codes", async () => {
+    const tempHome = makeTempDir("tab-soul-drift-cli-");
+    const env = { ...process.env, TAB_HOME: tempHome };
+    const paths = resolveTabPaths(undefined, env);
+    const db = openTabDatabase(paths.dbPath);
+
+    try {
+      const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
+      soulStore.ensureInitialized();
+      for (const rule of HIGH_SPECIFICITY_DISTILLED_RULES) {
+        const input: ProposeSoulRuleInput = {
+          id: rule.id,
+          section: rule.section,
+          category: rule.category,
+          appliesWhen: rule.appliesWhen,
+          judgment: rule.judgment,
+          action: rule.action,
+          confidence: rule.confidence,
+          status: "confirmed",
+          evidence: [
+            { agent: "claude", sessionId: "s1", projectKey: "p1", messageIndex: 1, timestamp: "2026-12-20T10:00:00.000Z" },
+            { agent: "claude", sessionId: "s2", projectKey: "p2", messageIndex: 1, timestamp: "2026-12-20T11:00:00.000Z" },
+          ],
+        };
+        const res = soulStore.proposeOrApplyRule(input);
+        assert.equal(res.applied, true);
+      }
+    } finally {
+      db.close();
+    }
+
+    let passOut = "";
+    const passCode = await runCli(["soul", "drift", "--json"], {
+      env,
+      stdout: (s) => {
+        passOut += s;
+      },
+    });
+    assert.equal(passCode, 0);
+    const passReport = JSON.parse(passOut);
+    assert.equal(passReport.passed, true);
+    assert.equal(passReport.driftDetected, false);
+
+    // Now inject a generic platitude rule and verify CLI exits 1
+    const db2 = openTabDatabase(paths.dbPath);
+    try {
+      const soulStore = new SoulStore({ soulPath: paths.soulPath, db: db2 });
+      const plat = PLATITUDE_DEGENERATED_RULES[0]!;
+      soulStore.proposeOrApplyRule({
+        id: plat.id,
+        section: plat.section,
+        category: plat.category,
+        appliesWhen: plat.appliesWhen,
+        judgment: plat.judgment,
+        action: plat.action,
+        confidence: plat.confidence,
+        status: "confirmed",
+        evidence: [
+          { agent: "claude", sessionId: "s3", projectKey: "p3", messageIndex: 1, timestamp: "2026-12-20T12:00:00.000Z" },
+          { agent: "claude", sessionId: "s4", projectKey: "p4", messageIndex: 1, timestamp: "2026-12-20T13:00:00.000Z" },
+        ],
+      });
+    } finally {
+      db2.close();
+    }
+
+    let failOut = "";
+    const failCode = await runCli(["soul", "drift", "--json"], {
+      env,
+      stdout: (s) => {
+        failOut += s;
+      },
+    });
+    assert.equal(failCode, 1);
+    const failReport = JSON.parse(failOut);
+    assert.equal(failReport.passed, false);
+    assert.equal(failReport.driftDetected, true);
+  });
+
+  it("P1#9 + P2#4: removes artificial baseline advantage for platitude control and normalizes CJK specificity weighting", async () => {
+    // P1#9: baseline_empty and platitude_soul run on the exact same uniform baseline code path,
+    // so PLATITUDE_CONTROL_SOUL_PACK gets zero artificial advantage over baseline_empty.
+    const report = await runSoulDriftEvaluation({
+      candidateRules: HIGH_SPECIFICITY_DISTILLED_RULES,
+    });
+    assert.equal(report.passed, true);
+    assert.equal(
+      report.variants.platitudeSoul.averageCaseScore,
+      report.variants.baselineEmpty.averageCaseScore,
+    );
+    assert.ok(report.liftOverBaseline > 0);
+    assert.ok(report.liftOverPlatitude > 0);
+
+    // P2#4: Short generic Chinese platitude must NOT inflate specificity to 1.0
+    const zhPlatitudeAudit = detectSoulPlatitudes([
+      {
+        id: "zh_short_platitude",
+        section: "correction_style",
+        category: "communication",
+        appliesWhen: "平时交流时",
+        judgment: "保持清晰沟通和礼貌态度",
+        action: "好好回复用户",
+        confidence: 0.7,
+        evidenceCount: 2,
+        evidence: [],
+        projectKeys: [],
+        status: "confirmed",
+        createdAt: "2026-12-20T10:00:00.000Z",
+        updatedAt: "2026-12-20T10:00:00.000Z",
+      },
+    ]);
+    assert.equal(zhPlatitudeAudit.perRule[0]!.isPlatitude, true);
+    assert.ok(zhPlatitudeAudit.perRule[0]!.specificityScore < 0.45);
+  });
+});

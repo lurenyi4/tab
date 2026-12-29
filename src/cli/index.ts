@@ -95,6 +95,16 @@ async function loadEvalModule() {
   return import("../eval/index.ts");
 }
 
+async function loadGovernanceModule() {
+  suppressSqliteExperimentalWarning();
+  return import("../governance/index.ts");
+}
+
+async function loadPredictorModule() {
+  suppressSqliteExperimentalWarning();
+  return import("../predictor/index.ts");
+}
+
 function formatHelp(): string {
   return `tab-intent v${TAB_CLI_VERSION} — Local-first, KV-Cache-friendly cross-Coding-Agent intent predictor
 
@@ -107,13 +117,17 @@ Commands:
   install <codex|pi|claude|antigravity|all> [opts]      Install host hooks/extension (--scope user|project, --cwd, --dry-run, --json)
   uninstall <codex|pi|claude|antigravity|all> [opts]    Remove only tab-owned hooks/extension (--scope user|project, --cwd, --json)
   ingest [--agent <id>] [--file <path>] [--cwd <dir>]   Parse & index transcripts and run deterministic calibration
-  soul [show|rules|calibrate|revert <id>|undo|history]  Inspect, calibrate, or revert global SOUL.md preferences
+  soul [show|rules|calibrate|drift|revert <id>|undo|history]
+                                                        Inspect, calibrate, drift-test, or revert global SOUL.md preferences
   clip [latest|list|copy [id] [--alt <n>]|osc52 [id] [--alt <n>]]
                                                         Recover queued suggestions or copy primary/alternate on demand
   history [search <query> --cwd <dir>|stats]            Project-isolated FTS5 history search & stats
   metrics [--agent <id>] [--cwd <dir>] [--json]         Show all 7 calibration metrics & honest KV-Cache telemetry
-  eval [--agent <id>] [--cwd <dir>] [--json]            Run leak-free offline masked historical replay (4 baselines)
-  v2 <status|enable|disable|disarm|arm> [opts]          Manage opt-in V2 auto-continuation governance (OFF by default)
+  eval [--agent <id>] [--cwd <dir>] [--min-tasks <n>] [--check-root-cause <id>] [--strict-overfitting-gate] [--json]
+                                                        Run leak-free offline masked replay + anti-overfitting taxonomy gate
+  accept cache [--mode offline|db|file] [--telemetry <path>] [--min-hit-rate <n>] [--require-verified] [--json]
+                                                        Verify byte-stable prefix discipline & KV-Cache hit telemetry
+  v2 <status|enable|disable|disarm|arm|resume> [opts]   Manage opt-in V2 auto-continuation governance & HUMAN_REQUIRED pauses
   hook <stop|pre-tool-guard|worker> <agent> [opts]      Internal host lifecycle hook dispatcher
 
 Options:
@@ -483,6 +497,9 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
       "dry-run": { type: "boolean", default: false },
       reason: { type: "string" },
       limit: { type: "string" },
+      fixtures: { type: "string" },
+      "min-lift": { type: "string" },
+      "max-bad-rate": { type: "string" },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -491,8 +508,10 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   const action = positionals[0] ?? "show";
   const paths = resolveTabPaths(undefined, env);
   ensureTabHome(paths);
-  const [{ openTabDatabase, HistoryStore, PredictionStore }, { SoulStore, SoulCalibrator }] =
-    await Promise.all([loadStorageModule(), loadSoulModule()]);
+  const [
+    { openTabDatabase, HistoryStore, PredictionStore },
+    { SoulStore, SoulCalibrator, runSoulDriftEvaluation, formatSoulDriftMarkdown },
+  ] = await Promise.all([loadStorageModule(), loadSoulModule()]);
   const db = openTabDatabase(paths.dbPath);
 
   try {
@@ -580,7 +599,55 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
       return 0;
     }
 
-    writeErr(io, `Unknown soul subcommand "${action}". Expected: show, rules, calibrate, revert, undo, history.\n`);
+    if (action === "drift") {
+      const candidateRules = soulStore.listRules();
+      const candidateSoulPack = soulStore.renderRuntimePack().text;
+      let suite = undefined;
+      if (values.fixtures) {
+        const fixturePath = resolve(values.fixtures);
+        if (!existsSync(fixturePath)) {
+          writeErr(io, `Calibration fixtures file not found: ${fixturePath}\n`);
+          return 1;
+        }
+        suite = JSON.parse(readFileSync(fixturePath, "utf8"));
+      }
+      const thresholds: Record<string, number> = {};
+      if (values["min-lift"] !== undefined) {
+        const parsed = Number.parseFloat(values["min-lift"]);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+          writeErr(io, `Invalid --min-lift "${values["min-lift"]}". Expected a number in [0, 1].\n`);
+          return 1;
+        }
+        thresholds.minLiftOverBaseline = parsed;
+        thresholds.minLiftOverPlatitude = parsed;
+      }
+      if (values["max-bad-rate"] !== undefined) {
+        const parsed = Number.parseFloat(values["max-bad-rate"]);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+          writeErr(io, `Invalid --max-bad-rate "${values["max-bad-rate"]}". Expected a number in [0, 1].\n`);
+          return 1;
+        }
+        thresholds.maxBadOutputRate = parsed;
+      }
+      const report = await runSoulDriftEvaluation({
+        candidateRules,
+        candidateSoulPack,
+        suite,
+        thresholds,
+      });
+      if (values.json) {
+        printJson(io, report);
+      } else {
+        const md = formatSoulDriftMarkdown(report);
+        writeOut(io, md.endsWith("\n") ? md : `${md}\n`);
+      }
+      return report.passed ? 0 : 1;
+    }
+
+    writeErr(
+      io,
+      `Unknown soul subcommand "${action}". Expected: show, rules, calibrate, drift, revert, undo, history.\n`,
+    );
     return 1;
   } finally {
     db.close();
@@ -992,13 +1059,199 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
   }
 }
 
+function parseUnitFloat(raw: string, flagName: string): number | null {
+  const n = Number.parseFloat(raw.trim());
+  if (!Number.isFinite(n) || n < 0 || n > 1) return null;
+  return n;
+}
+
+async function cmdAccept(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    options: {
+      mode: { type: "string" },
+      telemetry: { type: "string" },
+      agent: { type: "string" },
+      cwd: { type: "string" },
+      limit: { type: "string" },
+      "min-hit-rate": { type: "string" },
+      "min-prefix-ratio": { type: "string" },
+      "require-verified": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const target = (positionals[0] ?? "cache").trim().toLowerCase();
+  if (target !== "cache") {
+    writeErr(io, `Unknown accept target "${target}". Expected: cache.\n`);
+    return 1;
+  }
+
+  const rawMode = (values.mode ?? (values.telemetry ? "file" : "offline")).trim().toLowerCase();
+  if (rawMode !== "offline" && rawMode !== "db" && rawMode !== "file") {
+    writeErr(io, `Invalid --mode "${rawMode}". Expected: offline, db, or file.\n`);
+    return 1;
+  }
+
+  const thresholds: {
+    minWarmCacheHitRate?: number;
+    minPrefixByteMatchRatio?: number;
+    requireVerifiedTelemetry?: boolean;
+  } = {};
+  if (values["min-hit-rate"] !== undefined) {
+    const parsed = parseUnitFloat(values["min-hit-rate"], "--min-hit-rate");
+    if (parsed === null) {
+      writeErr(io, `Invalid --min-hit-rate "${values["min-hit-rate"]}". Expected a number in [0, 1].\n`);
+      return 1;
+    }
+    thresholds.minWarmCacheHitRate = parsed;
+  }
+  if (values["min-prefix-ratio"] !== undefined) {
+    const parsed = parseUnitFloat(values["min-prefix-ratio"], "--min-prefix-ratio");
+    if (parsed === null) {
+      writeErr(
+        io,
+        `Invalid --min-prefix-ratio "${values["min-prefix-ratio"]}". Expected a number in [0, 1].\n`,
+      );
+      return 1;
+    }
+    thresholds.minPrefixByteMatchRatio = parsed;
+  }
+  if (values["require-verified"]) {
+    thresholds.requireVerifiedTelemetry = true;
+  }
+
+  const { runCacheAcceptanceHarness, formatCacheAcceptanceMarkdown } = await loadEvalModule();
+
+  if (rawMode === "offline") {
+    let soulPack: string | undefined;
+    try {
+      const paths = resolveTabPaths(undefined, env);
+      if (existsSync(paths.dbPath)) {
+        const [{ openTabDatabase }, { SoulStore }] = await Promise.all([
+          loadStorageModule(),
+          loadSoulModule(),
+        ]);
+        const db = openTabDatabase(paths.dbPath);
+        try {
+          const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
+          soulStore.ensureInitialized();
+          const pack = soulStore.renderRuntimePack().text;
+          if (pack.trim().length > 0) {
+            soulPack = pack;
+          }
+        } finally {
+          db.close();
+        }
+      }
+    } catch {
+      // Offline acceptance harness can run without pre-initialized ~/.tab
+    }
+
+    const report = runCacheAcceptanceHarness({
+      mode: "offline_deterministic",
+      soulPack,
+      thresholds,
+    });
+    if (values.json) {
+      printJson(io, report);
+    } else {
+      const md = formatCacheAcceptanceMarkdown(report);
+      writeOut(io, md.endsWith("\n") ? md : `${md}\n`);
+    }
+    return report.passed ? 0 : 1;
+  }
+
+  if (rawMode === "file") {
+    if (!values.telemetry) {
+      writeErr(io, "Usage: tab accept cache --mode file --telemetry <path.json> [--json]\n");
+      return 1;
+    }
+    const filePath = resolve(values.telemetry);
+    if (!existsSync(filePath)) {
+      writeErr(io, `Telemetry JSON file not found: ${filePath}\n`);
+      return 1;
+    }
+    const rawJson = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    const payloads = Array.isArray(rawJson)
+      ? rawJson
+      : rawJson && typeof rawJson === "object" && Array.isArray((rawJson as { telemetry?: unknown }).telemetry)
+        ? (rawJson as { telemetry: unknown[] }).telemetry
+        : rawJson && typeof rawJson === "object" && Array.isArray((rawJson as { records?: unknown }).records)
+          ? (rawJson as { records: unknown[] }).records
+          : [rawJson];
+
+    const report = runCacheAcceptanceHarness({
+      mode: "live_telemetry",
+      telemetryPayloads: payloads as Parameters<typeof runCacheAcceptanceHarness>[0] extends {
+        telemetryPayloads?: infer P;
+      }
+        ? P
+        : never,
+      thresholds,
+    });
+    if (values.json) {
+      printJson(io, report);
+    } else {
+      const md = formatCacheAcceptanceMarkdown(report);
+      writeOut(io, md.endsWith("\n") ? md : `${md}\n`);
+    }
+    return report.passed ? 0 : 1;
+  }
+
+  // rawMode === "db"
+  const paths = resolveTabPaths(undefined, env);
+  ensureTabHome(paths);
+  const projectKey = values.cwd ? deriveProjectIdentity(values.cwd).projectKey : undefined;
+  const agent = values.agent && isAgentId(values.agent) ? values.agent : undefined;
+  if (values.agent && !agent) {
+    writeErr(io, `Invalid --agent "${values.agent}".\n`);
+    return 1;
+  }
+  const limit = values.limit ? Math.max(1, Number.parseInt(values.limit, 10) || 50) : 50;
+
+  const { openTabDatabase, PredictionStore } = await loadStorageModule();
+  const db = openTabDatabase(paths.dbPath);
+  try {
+    const predictionStore = new PredictionStore(db);
+    const records = predictionStore
+      .getRecentCacheTelemetry({ agent, projectKey, limit })
+      .reverse();
+    const report = runCacheAcceptanceHarness({
+      mode: "live_telemetry",
+      telemetryPayloads: records,
+      thresholds,
+    });
+    if (values.json) {
+      printJson(io, report);
+    } else {
+      const md = formatCacheAcceptanceMarkdown(report);
+      writeOut(io, md.endsWith("\n") ? md : `${md}\n`);
+    }
+    return report.passed ? 0 : 1;
+  } finally {
+    db.close();
+  }
+}
+
 async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  if (args[0] === "cache") {
+    return cmdAccept(["cache", ...args.slice(1)], io, env);
+  }
+  if (args[0] === "drift") {
+    return cmdSoul(["drift", ...args.slice(1)], io, env);
+  }
+
   const { values } = parseArgs({
     args,
     options: {
       agent: { type: "string" },
       cwd: { type: "string" },
       "max-samples": { type: "string" },
+      "min-tasks": { type: "string" },
+      "check-root-cause": { type: "string", multiple: true },
+      "strict-overfitting-gate": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -1015,9 +1268,25 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   const maxSamples = values["max-samples"]
     ? Math.max(1, Number.parseInt(values["max-samples"], 10) || 50)
     : undefined;
+  let minTasksForSystemicFix: number | undefined;
+  if (values["min-tasks"] !== undefined) {
+    const rawMinTasks = values["min-tasks"].trim();
+    const parsedMinTasks = /^\d+$/.test(rawMinTasks) ? Number.parseInt(rawMinTasks, 10) : Number.NaN;
+    if (!Number.isSafeInteger(parsedMinTasks) || parsedMinTasks < 2) {
+      writeErr(
+        io,
+        `Invalid --min-tasks "${values["min-tasks"]}". Expected an integer >= 2.\n`,
+      );
+      return 1;
+    }
+    minTasksForSystemicFix = parsedMinTasks;
+  }
 
-  const [{ openTabDatabase, HistoryStore }, { SoulStore }, { runOfflineReplay, formatReplayReportMarkdown }] =
-    await Promise.all([loadStorageModule(), loadSoulModule(), loadEvalModule()]);
+  const [
+    { openTabDatabase, HistoryStore },
+    { SoulStore },
+    { runOfflineReplay, formatReplayReportMarkdown, evaluateAntiOverfittingGate },
+  ] = await Promise.all([loadStorageModule(), loadSoulModule(), loadEvalModule()]);
   const db = openTabDatabase(paths.dbPath);
   try {
     const historyStore = new HistoryStore(db);
@@ -1030,13 +1299,43 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
       projectKey,
       agent,
       maxSamples,
+      minTasksForSystemicFix,
     });
 
+    const requestedRootCauses = (values["check-root-cause"] ?? [])
+      .flatMap((entry) => entry.split(","))
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+    const antiOverfittingGate =
+      requestedRootCauses.length > 0
+        ? evaluateAntiOverfittingGate(
+            report.antiOverfitting,
+            requestedRootCauses as Parameters<typeof evaluateAntiOverfittingGate>[1],
+          )
+        : undefined;
+
     if (values.json) {
-      printJson(io, report);
+      printJson(
+        io,
+        antiOverfittingGate ? { ...report, antiOverfittingGate } : report,
+      );
     } else {
       const md = formatReplayReportMarkdown(report);
-      writeOut(io, md.endsWith("\n") ? md : `${md}\n`);
+      const gateText = antiOverfittingGate
+        ? `\nAnti-overfitting gate: ${antiOverfittingGate.allowed ? "ALLOWED" : "BLOCKED"} — ${antiOverfittingGate.summary}\n`
+        : "";
+      writeOut(io, `${md.endsWith("\n") ? md : `${md}\n`}${gateText}`);
+    }
+
+    if (antiOverfittingGate && !antiOverfittingGate.allowed) {
+      return 1;
+    }
+    if (
+      values["strict-overfitting-gate"] &&
+      report.antiOverfitting.status === "only_isolated_failures"
+    ) {
+      return 1;
     }
     return 0;
   } finally {
@@ -1051,6 +1350,8 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       confirm: { type: "boolean", default: false },
       force: { type: "boolean", default: false },
       scope: { type: "string" },
+      agent: { type: "string" },
+      session: { type: "string" },
       reason: { type: "string" },
       all: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
@@ -1084,6 +1385,7 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
     const effectiveDisarmedScopes = [...effectiveScopeMap.values()];
 
     if (action === "status") {
+      const humanRequiredPauses = predictionStore.listHumanRequiredPauses();
       const status = {
         enabled: config.v2.enabled,
         maxConsecutiveAutoTurns: config.v2.maxConsecutiveAutoTurns,
@@ -1100,6 +1402,7 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         disarmedScopes: effectiveDisarmedScopes,
         persistedDisarmedScopes: persistedScopes,
         configDisarmedScopes: configScopes,
+        humanRequiredPauses,
       };
 
       if (values.json) {
@@ -1109,6 +1412,9 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
           configScopes.length > 0
             ? ` (${configScopes.length} config-pinned in config.json: ${configScopes.map((s) => s.scope).join(", ")})`
             : "";
+        const pauseLines = humanRequiredPauses.map(
+          (p) => `    - [${p.agent}/${p.sessionId}] ${p.reason} (${p.triggers.join(", ") || "uncertainty"})`,
+        );
         writeOut(
           io,
           [
@@ -1116,6 +1422,8 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
             `  V1 Readiness: ${status.v1Readiness.ready ? "READY" : "NOT READY"} (samples=${status.v1Readiness.observedSamples}/${status.v1Readiness.requiredSamples}, adoption=${(observedAdoptionRate * 100).toFixed(1)}%/${(config.v2.minV1AdoptionRate * 100).toFixed(1)}%)`,
             `  Caps: maxConsecutiveAutoTurns=${status.maxConsecutiveAutoTurns}, minContextRemainingRatio=${status.minContextRemainingRatio}`,
             `  Active disarm scopes: ${status.disarmedScopes.length}${configNote}`,
+            `  Active HUMAN_REQUIRED pauses: ${humanRequiredPauses.length}`,
+            ...pauseLines,
             "",
           ].join("\n"),
         );
@@ -1336,7 +1644,65 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       return 0;
     }
 
-    writeErr(io, `Unknown v2 subcommand "${action}". Expected: status, enable, disable, disarm, arm.\n`);
+    if (action === "resume") {
+      const [{ V2GovernanceGate, buildSessionGateKey }, { createPredictionStoreV2Persistence }] =
+        await Promise.all([loadGovernanceModule(), loadPredictorModule()]);
+      const v2Gate = new V2GovernanceGate({
+        persistence: createPredictionStoreV2Persistence(predictionStore),
+      });
+
+      if (values.all) {
+        const clearedCount = predictionStore.transaction(() => {
+          const activePauses = predictionStore.listHumanRequiredPauses();
+          for (const pause of activePauses) {
+            v2Gate.resumeFromHumanPause(buildSessionGateKey(pause.agent, pause.sessionId));
+          }
+          const extraCleared = predictionStore.clearAllHumanRequiredPauses();
+          return activePauses.length + extraCleared;
+        });
+        if (values.json) {
+          printJson(io, { resumed: true, all: true, clearedCount });
+        } else {
+          writeOut(
+            io,
+            clearedCount > 0
+              ? `Cleared ${clearedCount} active HUMAN_REQUIRED pause(s) and reset session circuit breakers.\n`
+              : "No active HUMAN_REQUIRED pauses to clear.\n",
+          );
+        }
+        return 0;
+      }
+
+      const agent = values.agent && isAgentId(values.agent) ? values.agent : undefined;
+      const sessionId = values.session?.trim();
+      if (!agent || !sessionId) {
+        writeErr(
+          io,
+          "Usage: tab v2 resume --agent <codex|pi|claude|antigravity> --session <id> [--json] OR tab v2 resume --all [--json]\n",
+        );
+        return 1;
+      }
+
+      const { resumed: cleared } = v2Gate.resumeFromHumanPause(
+        buildSessionGateKey(agent, sessionId),
+      );
+      if (values.json) {
+        printJson(io, { resumed: cleared, agent, sessionId });
+      } else {
+        writeOut(
+          io,
+          cleared
+            ? `Resumed V2 session [${agent}/${sessionId}] from HUMAN_REQUIRED pause (circuit breakers reset).\n`
+            : `No active HUMAN_REQUIRED pause found for [${agent}/${sessionId}].\n`,
+        );
+      }
+      return 0;
+    }
+
+    writeErr(
+      io,
+      `Unknown v2 subcommand "${action}". Expected: status, enable, disable, disarm, arm, resume.\n`,
+    );
     return 1;
   } finally {
     db.close();
@@ -1528,6 +1894,8 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
         return await cmdMetrics(rest, io, env);
       case "eval":
         return await cmdEval(rest, io, env);
+      case "accept":
+        return await cmdAccept(rest, io, env);
       case "v2":
         return await cmdV2(rest, io, env);
       case "hook":

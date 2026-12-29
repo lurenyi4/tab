@@ -5,3 +5,5 @@
 
 export * from "./baselines.ts";
 export * from "./replay.ts";
+export * from "./cache-harness.ts";
+export * from "./anti-overfitting.ts";
