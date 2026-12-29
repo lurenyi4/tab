@@ -126,6 +126,11 @@ export interface MetricsFilterOptions {
   beforeTimestamp?: string;
 }
 
+export type SuggestionLookupResult =
+  | { status: "found"; item: SuggestionQueueItem; matchedBy: "exact" | "prefix" }
+  | { status: "not_found"; query: string }
+  | { status: "ambiguous"; query: string; matches: SuggestionQueueItem[] };
+
 function parseJsonOrUndefined<T>(raw: string | null): T | undefined {
   if (!raw) return undefined;
   try {
@@ -739,6 +744,63 @@ export class PredictionStore {
   getSuggestionById(id: string): SuggestionQueueItem | null {
     const row = this.db.get<RawQueueRow>("SELECT * FROM suggestion_queue WHERE id = ?", [id]);
     return row ? mapQueueRow(row) : null;
+  }
+
+  /**
+   * Resolve a queued suggestion by full ID or unambiguous ID prefix (such as
+   * the 8-character prefixes displayed by `tab clip list`).
+   *
+   * Exact ID matches always take precedence over prefix matches. Prefix matching
+   * uses `substr(id, 1, length)` so SQL LIKE wildcards (`%`, `_`) are treated
+   * as literal characters.
+   */
+  resolveSuggestionByIdOrPrefix(
+    idOrPrefix: string,
+    options: { projectKey?: string; agent?: AgentId } = {},
+  ): SuggestionLookupResult {
+    const query = idOrPrefix.trim();
+    if (!query) {
+      return { status: "not_found", query: "" };
+    }
+
+    const filterWhere: string[] = [];
+    const filterParams: Array<string | number> = [];
+    if (options.projectKey) {
+      filterWhere.push("project_key = ?");
+      filterParams.push(options.projectKey);
+    }
+    if (options.agent) {
+      filterWhere.push("agent = ?");
+      filterParams.push(options.agent);
+    }
+    const extraSql = filterWhere.length > 0 ? ` AND ${filterWhere.join(" AND ")}` : "";
+
+    const exactRow = this.db.get<RawQueueRow>(
+      `SELECT * FROM suggestion_queue WHERE id = ?${extraSql}`,
+      [query, ...filterParams],
+    );
+    if (exactRow) {
+      return { status: "found", item: mapQueueRow(exactRow), matchedBy: "exact" };
+    }
+
+    const prefixRows = this.db.all<RawQueueRow>(
+      `SELECT * FROM suggestion_queue
+       WHERE substr(id, 1, ?) = ?${extraSql}
+       ORDER BY created_at DESC, id ASC`,
+      [query.length, query, ...filterParams],
+    );
+
+    if (prefixRows.length === 0) {
+      return { status: "not_found", query };
+    }
+    if (prefixRows.length === 1) {
+      return { status: "found", item: mapQueueRow(prefixRows[0]!), matchedBy: "prefix" };
+    }
+    return {
+      status: "ambiguous",
+      query,
+      matches: prefixRows.map(mapQueueRow),
+    };
   }
 
   getLatestSuggestion(

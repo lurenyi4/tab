@@ -733,3 +733,96 @@ test("Concurrent multi-process openTabDatabase/migrate(), monotonic nextPredicti
   }
 });
 
+test("PredictionStore.resolveSuggestionByIdOrPrefix handles full UUIDs, 8-char prefixes, ambiguity, wildcards, and filters", () => {
+  const { dir, dbPath } = makeTempDb();
+  const db = openTabDatabase(dbPath);
+  try {
+    const store = new PredictionStore(db);
+
+    const makeItem = (overrides: Partial<SuggestionQueueItem> & { id: string }): SuggestionQueueItem => ({
+      predictionId: `pred_${overrides.id}`,
+      agent: "claude",
+      sessionId: "sess_prefix",
+      projectKey: "proj_a",
+      projectRoot: "/tmp/proj_a",
+      text: `Prompt for ${overrides.id}`,
+      kind: "verify",
+      confidence: 0.9,
+      reasoning: "test",
+      cacheStatus: "verified_hit",
+      clipboardStatus: "skipped_remote_ssh",
+      consumed: false,
+      createdAt: "2026-12-29T10:00:00.000Z",
+      ...overrides,
+    });
+
+    const id1 = "a1b2c3d4-1111-4000-8000-000000000001";
+    const id2 = "deadbeef-aaaa-4000-8000-000000000002";
+    const id3 = "deadbeef-bbbb-4000-8000-000000000003";
+    const idShortExact = "q_1";
+    const idShortLonger = "q_10";
+
+    store.enqueueSuggestion(makeItem({ id: id1, createdAt: "2026-12-29T10:00:00.000Z" }));
+    store.enqueueSuggestion(
+      makeItem({ id: id2, agent: "claude", projectKey: "proj_a", createdAt: "2026-12-29T10:01:00.000Z" }),
+    );
+    store.enqueueSuggestion(
+      makeItem({ id: id3, agent: "codex", projectKey: "proj_b", createdAt: "2026-12-29T10:02:00.000Z" }),
+    );
+    store.enqueueSuggestion(makeItem({ id: idShortExact, createdAt: "2026-12-29T10:03:00.000Z" }));
+    store.enqueueSuggestion(makeItem({ id: idShortLonger, createdAt: "2026-12-29T10:04:00.000Z" }));
+
+    // Full UUID exact match
+    const exact = store.resolveSuggestionByIdOrPrefix(id1);
+    assert.equal(exact.status, "found");
+    assert.equal(exact.matchedBy, "exact");
+    assert.equal(exact.item.id, id1);
+
+    // 8-char prefix match (as printed by `tab clip list`)
+    const prefix8 = store.resolveSuggestionByIdOrPrefix("a1b2c3d4");
+    assert.equal(prefix8.status, "found");
+    assert.equal(prefix8.matchedBy, "prefix");
+    assert.equal(prefix8.item.id, id1);
+
+    // Exact match takes precedence over longer ID sharing the same prefix
+    const exactWins = store.resolveSuggestionByIdOrPrefix("q_1");
+    assert.equal(exactWins.status, "found");
+    assert.equal(exactWins.matchedBy, "exact");
+    assert.equal(exactWins.item.id, "q_1");
+
+    // Ambiguous 8-char prefix returns both matches (ordered newest first)
+    const ambiguous = store.resolveSuggestionByIdOrPrefix("deadbeef");
+    assert.equal(ambiguous.status, "ambiguous");
+    assert.equal(ambiguous.query, "deadbeef");
+    assert.deepEqual(
+      ambiguous.matches.map((m) => m.id),
+      [id3, id2],
+    );
+
+    // Longer prefix disambiguates
+    const disambiguated = store.resolveSuggestionByIdOrPrefix("deadbeef-aaaa");
+    assert.equal(disambiguated.status, "found");
+    assert.equal(disambiguated.matchedBy, "prefix");
+    assert.equal(disambiguated.item.id, id2);
+
+    // Optional agent/projectKey filters disambiguate shared prefix
+    const byAgent = store.resolveSuggestionByIdOrPrefix("deadbeef", { agent: "codex" });
+    assert.equal(byAgent.status, "found");
+    assert.equal(byAgent.item.id, id3);
+
+    const byProject = store.resolveSuggestionByIdOrPrefix("deadbeef", { projectKey: "proj_a" });
+    assert.equal(byProject.status, "found");
+    assert.equal(byProject.item.id, id2);
+
+    // Non-existent ID, empty/whitespace query, and SQL LIKE wildcards fail cleanly
+    assert.equal(store.resolveSuggestionByIdOrPrefix("ffffffff").status, "not_found");
+    assert.equal(store.resolveSuggestionByIdOrPrefix("   ").status, "not_found");
+    assert.equal(store.resolveSuggestionByIdOrPrefix("%").status, "not_found");
+    assert.equal(store.resolveSuggestionByIdOrPrefix("a1b2_").status, "not_found");
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+

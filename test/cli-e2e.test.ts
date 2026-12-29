@@ -2326,3 +2326,259 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     assert.equal(statusEmpty.persistedDisarmedScopes.length, 0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 7. CLI E2E: `tab clip` 8-Char Prefix Lookup & Alternate Suggestions
+// ---------------------------------------------------------------------------
+
+describe("CLI E2E: tab clip 8-char prefix ID lookup and alternate suggestions", () => {
+  it("lists alternates, resolves 8-char prefixes and full UUIDs, handles ambiguity/not-found, and copies --alt <n>", async () => {
+    const tabHome = makeTempDir("tab-clip-prefix-home-");
+    const repoDir = initTempGitRepo("tab-clip-prefix-repo-");
+    const env: NodeJS.ProcessEnv = { ...process.env, TAB_HOME: tabHome };
+    const paths = resolveTabPaths(undefined, env);
+    const identity = deriveProjectIdentity(repoDir);
+
+    const initRes = await invokeCli(["init", "--json"], { env, cwd: repoDir });
+    assert.equal(initRes.code, 0, initRes.stderr);
+
+    const uuidWithAlts = "11223344-5566-4777-8888-999900001111";
+    const uuidSharedA = "abcdef12-aaaa-4000-8000-000000000001";
+    const uuidSharedB = "abcdef12-bbbb-4000-8000-000000000002";
+
+    const db = openTabDatabase(paths.dbPath);
+    try {
+      const store = new PredictionStore(db);
+      store.enqueueSuggestion({
+        id: uuidSharedA,
+        predictionId: "pred_shared_a",
+        agent: "claude",
+        sessionId: "sess_clip_1",
+        projectKey: identity.projectKey,
+        projectRoot: identity.projectRoot,
+        text: "Check git status first",
+        kind: "verify",
+        confidence: 0.81,
+        reasoning: "shared prefix A",
+        cacheStatus: "verified_hit",
+        clipboardStatus: "skipped_remote_ssh",
+        consumed: false,
+        createdAt: "2026-12-29T10:00:00.000Z",
+      });
+      store.enqueueSuggestion({
+        id: uuidSharedB,
+        predictionId: "pred_shared_b",
+        agent: "codex",
+        sessionId: "sess_clip_2",
+        projectKey: identity.projectKey,
+        projectRoot: identity.projectRoot,
+        text: "Review the diff before committing",
+        kind: "redirect",
+        confidence: 0.83,
+        reasoning: "shared prefix B",
+        cacheStatus: "verified_hit",
+        clipboardStatus: "skipped_remote_ssh",
+        consumed: false,
+        createdAt: "2026-12-29T10:01:00.000Z",
+      });
+      store.enqueueSuggestion({
+        id: uuidWithAlts,
+        predictionId: "pred_with_alts",
+        agent: "claude",
+        sessionId: "sess_clip_3",
+        projectKey: identity.projectKey,
+        projectRoot: identity.projectRoot,
+        text: "Run pnpm test to verify the parser",
+        alternates: [
+          {
+            text: "Inspect git diff src/cli/index.ts first",
+            kind: "redirect",
+            rationale: "User sometimes reviews diffs before running tests",
+          },
+          {
+            text: "Run pnpm run typecheck && pnpm run build",
+            kind: "verify",
+            rationale: "Verify TypeScript build before tests",
+          },
+        ],
+        kind: "verify",
+        confidence: 0.92,
+        reasoning: "Primary suggestion with two alternates",
+        cacheStatus: "verified_hit",
+        clipboardStatus: "skipped_remote_ssh",
+        consumed: false,
+        createdAt: "2026-12-29T10:02:00.000Z",
+      });
+    } finally {
+      db.close();
+    }
+
+    // 1. Help documents `--alt`
+    const rootHelp = await invokeCli(["--help"], { env, cwd: repoDir });
+    assert.equal(rootHelp.code, 0);
+    assert.ok(rootHelp.stdout.includes("--alt <n>"), "root --help should document --alt <n>");
+
+    const clipHelp = await invokeCli(["clip", "--help"], { env, cwd: repoDir });
+    assert.equal(clipHelp.code, 0);
+    assert.ok(clipHelp.stdout.includes("--alt <n>"), "clip --help should document --alt <n>");
+
+    // 2. `tab clip list` prints 8-char prefixes and clearly numbered alternates
+    const listText = await invokeCli(["clip", "list"], { env, cwd: repoDir });
+    assert.equal(listText.code, 0, listText.stderr);
+    assert.ok(listText.stdout.includes("[11223344]"));
+    assert.ok(listText.stdout.includes("Run pnpm test to verify the parser"));
+    assert.ok(listText.stdout.includes("alt 1 (redirect): Inspect git diff src/cli/index.ts first"));
+    assert.ok(listText.stdout.includes("alt 2 (verify): Run pnpm run typecheck && pnpm run build"));
+
+    // 3. `tab clip copy <8-char-prefix>` copies primary suggestion
+    const { manager: clipboard, written } = makeTestClipboard();
+    const copyPrefix = await invokeCli(["clip", "copy", "11223344"], { env, cwd: repoDir, clipboard });
+    assert.equal(copyPrefix.code, 0, copyPrefix.stderr);
+    assert.ok(copyPrefix.stdout.includes("Copied suggestion [11223344]"));
+    assert.equal(written.at(-1), "Run pnpm test to verify the parser");
+
+    // 4. `tab clip copy <full-uuid>` copies primary suggestion
+    const copyFull = await invokeCli(["clip", "copy", uuidSharedA, "--json"], { env, cwd: repoDir, clipboard });
+    assert.equal(copyFull.code, 0, copyFull.stderr);
+    const copyFullJson = JSON.parse(copyFull.stdout) as {
+      copied: boolean;
+      copiedText: string;
+      altIndex: number | null;
+    };
+    assert.equal(copyFullJson.copied, true);
+    assert.equal(copyFullJson.copiedText, "Check git status first");
+    assert.equal(copyFullJson.altIndex, null);
+    assert.equal(written.at(-1), "Check git status first");
+
+    // 5. `tab clip copy <8-char-prefix> --alt 1` and `--alt 2` copy exact alternate suggestions
+    const copyAlt1 = await invokeCli(["clip", "copy", "11223344", "--alt", "1"], {
+      env,
+      cwd: repoDir,
+      clipboard,
+    });
+    assert.equal(copyAlt1.code, 0, copyAlt1.stderr);
+    assert.ok(copyAlt1.stdout.includes("Copied suggestion [11223344] alt #1"));
+    assert.equal(written.at(-1), "Inspect git diff src/cli/index.ts first");
+
+    const copyAlt2JsonRes = await invokeCli(["clip", "copy", "11223344", "--alt", "2", "--json"], {
+      env,
+      cwd: repoDir,
+      clipboard,
+    });
+    assert.equal(copyAlt2JsonRes.code, 0, copyAlt2JsonRes.stderr);
+    const copyAlt2Json = JSON.parse(copyAlt2JsonRes.stdout) as {
+      copied: boolean;
+      copiedText: string;
+      altIndex: number;
+      selectedAlternate: { text: string; kind: string };
+    };
+    assert.equal(copyAlt2Json.copied, true);
+    assert.equal(copyAlt2Json.altIndex, 2);
+    assert.equal(copyAlt2Json.copiedText, "Run pnpm run typecheck && pnpm run build");
+    assert.equal(copyAlt2Json.selectedAlternate.kind, "verify");
+    assert.equal(written.at(-1), "Run pnpm run typecheck && pnpm run build");
+
+    // 6. `tab clip copy --alt 1` (no ID) copies alternate #1 of latest suggestion
+    const copyLatestAlt = await invokeCli(["clip", "copy", "--alt", "1"], { env, cwd: repoDir, clipboard });
+    assert.equal(copyLatestAlt.code, 0, copyLatestAlt.stderr);
+    assert.equal(written.at(-1), "Inspect git diff src/cli/index.ts first");
+
+    // 7. `tab clip latest --alt 2` prints alternate #2
+    const latestAlt2 = await invokeCli(["clip", "latest", "--alt", "2"], { env, cwd: repoDir });
+    assert.equal(latestAlt2.code, 0, latestAlt2.stderr);
+    assert.equal(latestAlt2.stdout.trim(), "Run pnpm run typecheck && pnpm run build");
+
+    // 8. `tab clip osc52 <8-char-prefix> --alt 1` writes OSC 52 payload for alternate #1
+    const oscWrites: string[] = [];
+    const oscClipboard = new ClipboardManager({
+      config: { mode: "guard", allowRemoteSsh: false, osc52: true },
+      deps: {
+        platform: "linux",
+        env: { SSH_CONNECTION: "1 2 3 4" },
+        hasCommand: () => false,
+        runCommand: () => ({ ok: false, exitCode: 1, stdout: "" }),
+        writeTty: (sequence: string) => {
+          oscWrites.push(sequence);
+          return true;
+        },
+      },
+    });
+    const oscRes = await invokeCli(["clip", "osc52", "11223344", "--alt", "1"], {
+      env,
+      cwd: repoDir,
+      clipboard: oscClipboard,
+    });
+    assert.equal(oscRes.code, 0, oscRes.stderr);
+    assert.equal(oscWrites.length, 1);
+    const expectedB64 = Buffer.from("Inspect git diff src/cli/index.ts first", "utf8").toString("base64");
+    assert.ok(oscWrites[0]!.includes(expectedB64), "OSC 52 output must encode selected alternate text");
+
+    // 9. Ambiguous prefix returns exit code 1 with actionable error (text and JSON)
+    const ambigText = await invokeCli(["clip", "copy", "abcdef12"], { env, cwd: repoDir, clipboard });
+    assert.equal(ambigText.code, 1);
+    assert.ok(ambigText.stderr.includes('Ambiguous suggestion prefix "abcdef12"'));
+    assert.ok(ambigText.stderr.includes(uuidSharedA));
+    assert.ok(ambigText.stderr.includes(uuidSharedB));
+    assert.ok(ambigText.stderr.includes("longer ID prefix"));
+
+    const ambigJsonRes = await invokeCli(["clip", "copy", "abcdef12", "--json"], {
+      env,
+      cwd: repoDir,
+      clipboard,
+    });
+    assert.equal(ambigJsonRes.code, 1);
+    const ambigJson = JSON.parse(ambigJsonRes.stdout) as {
+      copied: boolean;
+      reason: string;
+      matches: Array<{ id: string }>;
+    };
+    assert.equal(ambigJson.copied, false);
+    assert.equal(ambigJson.reason, "ambiguous_suggestion_id");
+    assert.equal(ambigJson.matches.length, 2);
+
+    // Disambiguating with a longer prefix succeeds
+    const disambig = await invokeCli(["clip", "copy", "abcdef12-bbbb"], { env, cwd: repoDir, clipboard });
+    assert.equal(disambig.code, 0, disambig.stderr);
+    assert.equal(written.at(-1), "Review the diff before committing");
+
+    // 10. Non-existent ID returns exit code 1 with clear error
+    const missing = await invokeCli(["clip", "copy", "deadc0de"], { env, cwd: repoDir, clipboard });
+    assert.equal(missing.code, 1);
+    assert.ok(missing.stderr.includes('Suggestion "deadc0de" not found.'));
+
+    // 11. Invalid or out-of-range `--alt` fails cleanly with actionable errors
+    const altZero = await invokeCli(["clip", "copy", "11223344", "--alt", "0"], {
+      env,
+      cwd: repoDir,
+      clipboard,
+    });
+    assert.equal(altZero.code, 1);
+    assert.ok(altZero.stderr.includes('Invalid --alt value "0"'));
+
+    const altNan = await invokeCli(["clip", "copy", "11223344", "--alt", "abc"], {
+      env,
+      cwd: repoDir,
+      clipboard,
+    });
+    assert.equal(altNan.code, 1);
+    assert.ok(altNan.stderr.includes('Invalid --alt value "abc"'));
+
+    const altOutOfRange = await invokeCli(["clip", "copy", "11223344", "--alt", "5"], {
+      env,
+      cwd: repoDir,
+      clipboard,
+    });
+    assert.equal(altOutOfRange.code, 1);
+    assert.ok(altOutOfRange.stderr.includes("Alternate #5 not found"));
+    assert.ok(altOutOfRange.stderr.includes("available: 1..2"));
+
+    const altNone = await invokeCli(["clip", "copy", "abcdef12-aaaa", "--alt", "1"], {
+      env,
+      cwd: repoDir,
+      clipboard,
+    });
+    assert.equal(altNone.code, 1);
+    assert.ok(altNone.stderr.includes("has no alternate suggestions"));
+  });
+});
+
