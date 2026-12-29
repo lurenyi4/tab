@@ -16,7 +16,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { quotePosixShellArg, writeFileAtomic } from "../../core/index.ts";
+import { quoteShellArg, writeFileAtomic } from "../../core/index.ts";
 import type { HookFileChange, HookInstallOptions, HookInstallPlan } from "../types.ts";
 import { resolveCodexHome } from "./protocol.ts";
 
@@ -90,8 +90,8 @@ export function isTabOwnedCodexHandler(handler: unknown): boolean {
 export function buildCodexHookCommand(tabBinPath: string): string {
   const trimmed = tabBinPath.trim();
   const base = /\.(?:m?js|cjs|ts)$/i.test(trimmed)
-    ? `node --disable-warning=ExperimentalWarning ${quotePosixShellArg(trimmed)}`
-    : quotePosixShellArg(trimmed);
+    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed)}`
+    : quoteShellArg(trimmed);
   return `${base} ${CODEX_STOP_SUBCOMMAND}`;
 }
 

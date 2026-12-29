@@ -46,6 +46,7 @@ import {
 import type { AdapterRegistry } from "../adapters/registry.ts";
 import {
   extractPiAssistantText,
+  extractPiContextWindow,
   type PiAgentBeforeSettleEvent,
   type PiExtensionContext,
   type PiLivePredictionHandle,
@@ -77,6 +78,11 @@ import {
   type HistorySnippetInput,
 } from "./dialogue.ts";
 import { buildPredictionSuffix } from "./prompt-builder.ts";
+import {
+  mergeContextWindow,
+  reconcilePostBranchContextWindow,
+  type ContextWindowUsage,
+} from "./context-window.ts";
 import {
   parseBranchPredictionResponse,
   type ParsedPrediction,
@@ -491,6 +497,7 @@ export class TabOrchestrator {
         ? tagV2InjectedTurns(options.visibleTurns)
         : [];
       let calibrationOutcome: ObserveNextUserTurnOutcome | null = null;
+      let transcriptContextWindow: ContextWindowUsage | undefined;
 
       if (session.transcriptPath && existsSync(session.transcriptPath)) {
         try {
@@ -498,6 +505,9 @@ export class TabOrchestrator {
           if (parsedTranscript.model && !session.model) session.model = parsedTranscript.model;
           if (parsedTranscript.provider && !session.provider) {
             session.provider = parsedTranscript.provider;
+          }
+          if (parsedTranscript.contextWindow) {
+            transcriptContextWindow = parsedTranscript.contextWindow;
           }
 
           const taggedTurns = tagV2InjectedTurns(parsedTranscript.turns);
@@ -537,8 +547,10 @@ export class TabOrchestrator {
                 text: latestUserTurn.text,
                 timestamp: latestUserTurn.timestamp ?? this.now().toISOString(),
               });
-              // Real human input resets consecutive V2 auto-turn counter.
+              // Real human input resets consecutive V2 auto-turn counter ONLY when newly ingested
+              // so duplicate stop events cannot clear an active HUMAN_REQUIRED pause.
               if (
+                calibrationOutcome.ingested &&
                 calibrationOutcome.resolvedProvenance !== "ai_auto_injected" &&
                 calibrationOutcome.resolvedProvenance !== "system_synthetic"
               ) {
@@ -661,9 +673,21 @@ export class TabOrchestrator {
         }
       }
 
-      // 3. Query SOUL.md runtime pack, same-project FTS5 history, dialogue review, and objective git state
+      // 3. Query SOUL.md runtime pack, same-project learned preferences, FTS5 history, dialogue review, and objective git state
+      try {
+        this.calibrator.sweepIdlePendingPredictions({
+          now: this.now().toISOString(),
+          excludeSession: { agent: session.agent, sessionId: session.sessionId },
+        });
+      } catch {
+        // Best-effort idle pending sweep
+      }
+
       const soulPackResult = this.soulStore.renderRuntimePack({
         maxTokens: this.config.prediction.soulMaxTokens,
+      });
+      const projectPreferences = this.predictionStore.listProjectPreferences(session.projectKey, {
+        limit: 6,
       });
 
       const searchQuery = buildSearchQueryFromContext(visibleTurns, options.lastAssistantMessage);
@@ -683,10 +707,16 @@ export class TabOrchestrator {
         score: m.score,
       }));
 
+      const mergedContextWindow = mergeContextWindow(
+        options.contextWindow,
+        transcriptContextWindow,
+        session.model,
+      );
+
       const remainingContextTokens =
-        options.contextWindow?.maxTokens !== undefined &&
-        options.contextWindow?.usedTokens !== undefined
-          ? Math.max(0, options.contextWindow.maxTokens - options.contextWindow.usedTokens)
+        mergedContextWindow?.maxTokens !== undefined &&
+        mergedContextWindow?.usedTokens !== undefined
+          ? Math.max(0, mergedContextWindow.maxTokens - mergedContextWindow.usedTokens)
           : undefined;
 
       const objectiveProjectState: ObjectiveProjectState | null = this.config.prediction
@@ -699,6 +729,7 @@ export class TabOrchestrator {
       const suffix = buildPredictionSuffix({
         soulPack: soulPackResult.text || null,
         soulMaxTokens: this.config.prediction.soulMaxTokens,
+        projectPreferences,
         projectHistorySnippets,
         projectKey: session.projectKey,
         visibleTurns,
@@ -822,6 +853,12 @@ export class TabOrchestrator {
         confidenceThreshold: this.config.prediction.confidenceThreshold,
       });
 
+      const effectiveContextWindow = reconcilePostBranchContextWindow(
+        mergedContextWindow,
+        responseWithPrefixMetrics,
+        parsed.model ?? session.model,
+      );
+
       let deliveryStatus: PredictionDeliveryStatus;
       let outcomeStatus: OrchestratorOutcomeStatus;
       let clipboardResult: ClipboardDeliveryResult | null = null;
@@ -857,7 +894,7 @@ export class TabOrchestrator {
             hasBackgroundWork: options.hasBackgroundWork,
             isSubagent: options.isSubagent,
             hasPendingQuestion: options.hasPendingQuestion,
-            contextWindow: options.contextWindow,
+            contextWindow: effectiveContextWindow,
             objectiveProjectState,
             visibleTurns,
             lastAssistantMessage: options.lastAssistantMessage,
@@ -956,7 +993,7 @@ export class TabOrchestrator {
               hasBackgroundWork: options.hasBackgroundWork,
               isSubagent: options.isSubagent,
               hasPendingQuestion: options.hasPendingQuestion,
-              contextWindow: options.contextWindow,
+              contextWindow: effectiveContextWindow,
               objectiveProjectState,
               visibleTurns,
               lastAssistantMessage: options.lastAssistantMessage,
@@ -1144,6 +1181,7 @@ export function createPiRuntimeDeps(
 
       const cwd = ctx.cwd || ctx.sessionManager.getCwd();
       const identity = deriveProjectIdentity(cwd);
+      const contextWindow = extractPiContextWindow(ctx.model, handle.lastAssistantMessage);
       const stopEvent: StopEventContext = {
         agent: "pi",
         sessionId: ctx.sessionManager.getSessionId(),
@@ -1160,6 +1198,7 @@ export function createPiRuntimeDeps(
         isSubagent: false,
         hasBackgroundWork: false,
         terminationReason: event.outcome,
+        ...(contextWindow ? { contextWindow } : {}),
         sessionFingerprint: handle.baseLeafId ?? undefined,
         receivedAt: new Date().toISOString(),
       };
@@ -1175,12 +1214,25 @@ export function createPiRuntimeDeps(
         return {
           approved: true,
           prompt: result.v2Decision.payload.text,
+          evaluated: true,
         };
       }
       return {
         approved: false,
         reason: result.v2Decision?.reason ?? result.skipReason ?? "v2_denied",
+        evaluated: true,
       };
+    },
+
+    onSessionShutdown(ctx: PiExtensionContext): void {
+      try {
+        const sessionId = ctx.sessionManager.getSessionId();
+        if (sessionId) {
+          orchestrator.calibrator.recordUnobservedPending("pi", sessionId);
+        }
+      } catch {
+        // Best-effort unobserved flush on Pi shutdown
+      }
     },
   };
 }

@@ -105,6 +105,11 @@ async function loadPredictorModule() {
   return import("../predictor/index.ts");
 }
 
+async function loadVerifyModule() {
+  suppressSqliteExperimentalWarning();
+  return import("../verify/index.ts");
+}
+
 function formatHelp(): string {
   return `tab-intent v${TAB_CLI_VERSION} — Local-first, KV-Cache-friendly cross-Coding-Agent intent predictor
 
@@ -123,11 +128,13 @@ Commands:
                                                         Recover queued suggestions or copy primary/alternate on demand
   history [search <query> --cwd <dir>|stats]            Project-isolated FTS5 history search & stats
   metrics [--agent <id>] [--cwd <dir>] [--json]         Show all 7 calibration metrics & honest KV-Cache telemetry
-  eval [--agent <id>] [--cwd <dir>] [--min-tasks <n>] [--check-root-cause <id>] [--strict-overfitting-gate] [--json]
-                                                        Run leak-free offline masked replay + anti-overfitting taxonomy gate
+  eval [--agent <id>] [--cwd <dir>] [--live] [--sampling chronological|recent|stratified] [--timeout-ms <ms>] [--min-tasks <n>] [--check-root-cause <id>] [--strict-overfitting-gate] [--json]
+                                                        Run leak-free offline or live masked replay + anti-overfitting taxonomy gate
+  verify [--agent <id>] [--cwd <dir>] [--strict] [--require-installed] [--timeout-ms <ms>] [--json]
+                                                        Run isolated 4-probe live CLI verification (model, zero-tool, delivery, cache)
   accept cache [--mode offline|db|file] [--telemetry <path>] [--min-hit-rate <n>] [--require-verified] [--json]
                                                         Verify byte-stable prefix discipline & KV-Cache hit telemetry
-  v2 <status|enable|disable|disarm|arm|resume> [opts]   Manage opt-in V2 auto-continuation governance & HUMAN_REQUIRED pauses
+  v2 <status|enable|disable|disarm|arm|resume> [opts]   Manage opt-in V2 auto-continuation governance & HUMAN_REQUIRED pauses (--reset-breakers)
   hook <stop|pre-tool-guard|worker> <agent> [opts]      Internal host lifecycle hook dispatcher
 
 Options:
@@ -337,13 +344,16 @@ async function cmdInstallOrUninstall(
   const tabBinPath = resolveDefaultTabBinPath(io);
   const dryRun = Boolean(values["dry-run"]);
   const syncStop = config.v2.enabled === true;
+  const stopTimeoutSeconds = syncStop
+    ? Math.ceil(config.prediction.timeoutMs / 1000) + 10
+    : undefined;
 
   const plans = [];
   for (const adapter of targets) {
     if (mode === "install") {
       const plan = dryRun
-        ? await adapter.planInstall({ tabBinPath, scope, projectCwd, syncStop })
-        : await adapter.install({ tabBinPath, scope, projectCwd, syncStop });
+        ? await adapter.planInstall({ tabBinPath, scope, projectCwd, syncStop, stopTimeoutSeconds })
+        : await adapter.install({ tabBinPath, scope, projectCwd, syncStop, stopTimeoutSeconds });
       plans.push(plan);
     } else {
       const plan = await adapter.uninstall({ scope, projectCwd });
@@ -547,13 +557,15 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
 
     if (action === "calibrate") {
       const calibrator = new SoulCalibrator({ soulStore, historyStore, predictionStore });
-      const res = calibrator.calibrateFromHistory({ dryRun: Boolean(values["dry-run"]) });
+      const dryRun = Boolean(values["dry-run"]);
+      const swept = dryRun ? [] : calibrator.sweepIdlePendingPredictions();
+      const res = calibrator.calibrateFromHistory({ dryRun });
       if (values.json) {
-        printJson(io, res);
+        printJson(io, { ...res, sweptUnobserved: swept.length });
       } else {
         writeOut(
           io,
-          `Scanned ${res.candidatesScanned} learning candidate(s); matched ${res.patternsMatched} pattern(s); promoted ${res.promotedRules.filter((r) => r.applied).length} rule(s).\n`,
+          `Scanned ${res.candidatesScanned} learning candidate(s); matched ${res.patternsMatched} pattern(s); promoted ${res.promotedRules.filter((r) => r.applied).length} global rule(s) and ${res.promotedProjectPreferences.length} project preference(s); swept ${swept.length} idle unobserved prediction(s).\n`,
         );
       }
       return 0;
@@ -1252,6 +1264,9 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
       "min-tasks": { type: "string" },
       "check-root-cause": { type: "string", multiple: true },
       "strict-overfitting-gate": { type: "boolean", default: false },
+      live: { type: "boolean", default: false },
+      "timeout-ms": { type: "string" },
+      sampling: { type: "string" },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -1259,6 +1274,7 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
 
   const paths = resolveTabPaths(undefined, env);
   ensureTabHome(paths);
+  const config = loadConfig(paths);
   const projectKey = values.cwd ? deriveProjectIdentity(values.cwd).projectKey : undefined;
   const agent = values.agent && isAgentId(values.agent) ? values.agent : undefined;
   if (values.agent && !agent) {
@@ -1268,6 +1284,34 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   const maxSamples = values["max-samples"]
     ? Math.max(1, Number.parseInt(values["max-samples"], 10) || 50)
     : undefined;
+  const rawSampling = values.sampling?.trim().toLowerCase();
+  if (
+    rawSampling !== undefined &&
+    rawSampling !== "chronological" &&
+    rawSampling !== "recent" &&
+    rawSampling !== "stratified"
+  ) {
+    writeErr(
+      io,
+      `Invalid --sampling "${values.sampling}". Expected: chronological, recent, or stratified.\n`,
+    );
+    return 1;
+  }
+  const sampling = rawSampling as "chronological" | "recent" | "stratified" | undefined;
+
+  let timeoutMs: number | undefined;
+  if (values["timeout-ms"] !== undefined) {
+    const parsedTimeout = Number.parseInt(values["timeout-ms"].trim(), 10);
+    if (!Number.isSafeInteger(parsedTimeout) || parsedTimeout < 1_000) {
+      writeErr(
+        io,
+        `Invalid --timeout-ms "${values["timeout-ms"]}". Expected an integer >= 1000.\n`,
+      );
+      return 1;
+    }
+    timeoutMs = parsedTimeout;
+  }
+
   let minTasksForSystemicFix: number | undefined;
   if (values["min-tasks"] !== undefined) {
     const rawMinTasks = values["min-tasks"].trim();
@@ -1283,22 +1327,47 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   }
 
   const [
-    { openTabDatabase, HistoryStore },
+    { openTabDatabase, HistoryStore, PredictionStore },
     { SoulStore },
-    { runOfflineReplay, formatReplayReportMarkdown, evaluateAntiOverfittingGate },
+    {
+      runOfflineReplay,
+      formatReplayReportMarkdown,
+      evaluateAntiOverfittingGate,
+      createLiveAdapterReplayRunner,
+    },
   ] = await Promise.all([loadStorageModule(), loadSoulModule(), loadEvalModule()]);
   const db = openTabDatabase(paths.dbPath);
   try {
     const historyStore = new HistoryStore(db);
+    const predictionStore = new PredictionStore(db);
     const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
     soulStore.ensureInitialized();
+
+    let modelRunner:
+      | ReturnType<typeof createLiveAdapterReplayRunner>
+      | undefined;
+    let runnerMode: "live_adapter" | undefined;
+    if (values.live) {
+      const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
+      modelRunner = createLiveAdapterReplayRunner({
+        registry,
+        cwd: resolve(values.cwd ?? io.cwd ?? process.cwd()),
+        timeoutMs: timeoutMs ?? config.prediction.timeoutMs,
+        agent,
+      });
+      runnerMode = "live_adapter";
+    }
 
     const report = await runOfflineReplay({
       historyStore,
       soulStore,
+      predictionStore,
       projectKey,
       agent,
       maxSamples,
+      sampling,
+      modelRunner,
+      runnerMode,
       minTasksForSystemicFix,
     });
 
@@ -1354,6 +1423,7 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       session: { type: "string" },
       reason: { type: "string" },
       all: { type: "boolean", default: false },
+      "reset-breakers": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -1431,6 +1501,54 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       return 0;
     }
 
+    const syncInstalledV2Hooks = async (syncStop: boolean): Promise<string[]> => {
+      const syncedFiles: string[] = [];
+      const cwd = resolve(io.cwd ?? process.cwd());
+      const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
+      const tabBinPath = resolveDefaultTabBinPath(io);
+      const stopTimeoutSeconds = syncStop
+        ? Math.ceil(config.prediction.timeoutMs / 1000) + 10
+        : undefined;
+
+      for (const adapter of registry.list()) {
+        if (
+          !adapter.capabilities.supportsV2ContinuationInject ||
+          !adapter.capabilities.supportsStopHook
+        ) {
+          continue;
+        }
+        const status = await adapter.detect(cwd);
+        if (!status.installed || status.hookFiles.length === 0) continue;
+
+        for (const hookFile of status.hookFiles) {
+          const absHookFile = resolve(hookFile);
+          const projectHookDirs = [
+            resolve(cwd, ".claude"),
+            resolve(cwd, ".agents"),
+            resolve(cwd, ".codex"),
+            resolve(cwd, ".pi"),
+          ];
+          const isProjectScope = projectHookDirs.some(
+            (dir) =>
+              absHookFile === dir ||
+              absHookFile.startsWith(`${dir}/`) ||
+              absHookFile.startsWith(`${dir}\\`),
+          );
+          const plan = await adapter.install({
+            tabBinPath,
+            scope: isProjectScope ? "project" : "user",
+            ...(isProjectScope ? { projectCwd: cwd } : {}),
+            syncStop,
+            stopTimeoutSeconds,
+          });
+          for (const change of plan.changes) {
+            syncedFiles.push(change.filePath);
+          }
+        }
+      }
+      return syncedFiles;
+    };
+
     if (action === "enable") {
       if (!values.confirm) {
         const msg =
@@ -1466,33 +1584,6 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         return 1;
       }
 
-      const syncInstalledClaudeHooks = async (syncStop: boolean): Promise<string[]> => {
-        const syncedFiles: string[] = [];
-        const cwd = resolve(io.cwd ?? process.cwd());
-        const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
-        const claudeAdapter = registry.get("claude");
-        if (!claudeAdapter) return syncedFiles;
-
-        const status = await claudeAdapter.detect(cwd);
-        if (!status.installed || status.hookFiles.length === 0) return syncedFiles;
-
-        const tabBinPath = resolveDefaultTabBinPath(io);
-        const projectSettingsPath = resolve(cwd, ".claude", "settings.json");
-        for (const hookFile of status.hookFiles) {
-          const isProjectScope = resolve(hookFile) === projectSettingsPath;
-          const plan = await claudeAdapter.install({
-            tabBinPath,
-            scope: isProjectScope ? "project" : "user",
-            ...(isProjectScope ? { projectCwd: cwd } : {}),
-            syncStop,
-          });
-          for (const change of plan.changes) {
-            syncedFiles.push(change.filePath);
-          }
-        }
-        return syncedFiles;
-      };
-
       const forced = Boolean(values.force && (!samplesReady || !adoptionReady));
       config.v2.enabled = true;
       if (forced && values.reason?.trim()) {
@@ -1504,7 +1595,7 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         delete config.v2.v1ReliabilityOverride;
       }
       saveConfig(config, paths);
-      const syncedHooks = await syncInstalledClaudeHooks(true);
+      const syncedHooks = await syncInstalledV2Hooks(true);
 
       const res = {
         enabled: true,
@@ -1525,29 +1616,7 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       config.v2.enabled = false;
       saveConfig(config, paths);
 
-      const syncedHooks: string[] = [];
-      const cwd = resolve(io.cwd ?? process.cwd());
-      const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
-      const claudeAdapter = registry.get("claude");
-      if (claudeAdapter) {
-        const status = await claudeAdapter.detect(cwd);
-        if (status.installed && status.hookFiles.length > 0) {
-          const tabBinPath = resolveDefaultTabBinPath(io);
-          const projectSettingsPath = resolve(cwd, ".claude", "settings.json");
-          for (const hookFile of status.hookFiles) {
-            const isProjectScope = resolve(hookFile) === projectSettingsPath;
-            const plan = await claudeAdapter.install({
-              tabBinPath,
-              scope: isProjectScope ? "project" : "user",
-              ...(isProjectScope ? { projectCwd: cwd } : {}),
-              syncStop: false,
-            });
-            for (const change of plan.changes) {
-              syncedHooks.push(change.filePath);
-            }
-          }
-        }
-      }
+      const syncedHooks = await syncInstalledV2Hooks(false);
 
       if (values.json) {
         printJson(io, { enabled: false, syncedHooks });
@@ -1683,17 +1752,21 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         return 1;
       }
 
-      const { resumed: cleared } = v2Gate.resumeFromHumanPause(
+      const resetBreakers = Boolean(values["reset-breakers"]);
+      const { resumed: cleared, breakersReset } = v2Gate.resumeFromHumanPause(
         buildSessionGateKey(agent, sessionId),
+        { resetBreakers },
       );
       if (values.json) {
-        printJson(io, { resumed: cleared, agent, sessionId });
+        printJson(io, { resumed: cleared, breakersReset, agent, sessionId });
       } else {
         writeOut(
           io,
           cleared
             ? `Resumed V2 session [${agent}/${sessionId}] from HUMAN_REQUIRED pause (circuit breakers reset).\n`
-            : `No active HUMAN_REQUIRED pause found for [${agent}/${sessionId}].\n`,
+            : breakersReset
+              ? `No active HUMAN_REQUIRED pause found for [${agent}/${sessionId}], but circuit breakers were reset (--reset-breakers).\n`
+              : `No active HUMAN_REQUIRED pause found for [${agent}/${sessionId}].\n`,
         );
       }
       return 0;
@@ -1854,6 +1927,87 @@ async function cmdHook(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   return 0;
 }
 
+function formatVerifyHelp(): string {
+  return `Usage:
+  tab verify [--agent <codex|pi|claude|antigravity>] [--cwd <dir>] [--strict] [--require-installed] [--timeout-ms <ms>] [--json]
+
+Probes (executed inside an isolated temporary project & TAB_HOME):
+  1. model_fidelity            Verify branch prediction returns valid 3-way JSON and honest model/provider
+  2. zero_tool_execution       Verify TAB_PREDICT_BRANCH=1 executes zero tools and leaves workspace untouched
+  3. clipboard_queue_delivery  Verify TabOrchestrator delivers SUGGEST into isolated SQLite queue & clipboard
+  4. kv_cache_telemetry        Verify honest KV-Cache telemetry reporting (never fabricated)
+
+Options:
+  --agent <id>          Verify a single agent (default: all 4 agents)
+  --cwd <dir>           Optional project directory hint
+  --require-installed   Fail if any targeted agent CLI is not installed (default: skip cleanly)
+  --strict              Fail on uninstalled binaries or unverified KV-Cache telemetry on native-fork adapters
+  --timeout-ms <ms>     Per-probe branch prediction timeout in ms (default: 30000)
+  --json                Emit machine-readable JSON report
+  -h, --help            Show help for \`tab verify\`
+`;
+}
+
+async function cmdVerify(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  if (args.includes("-h") || args.includes("--help")) {
+    writeOut(io, formatVerifyHelp());
+    return 0;
+  }
+
+  const { values } = parseArgs({
+    args,
+    options: {
+      agent: { type: "string" },
+      cwd: { type: "string" },
+      "require-installed": { type: "boolean", default: false },
+      strict: { type: "boolean", default: false },
+      "timeout-ms": { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  let agents: AgentId[] | undefined;
+  if (values.agent) {
+    if (!isAgentId(values.agent)) {
+      writeErr(io, `Invalid --agent "${values.agent}". Expected: ${AGENT_IDS.join(", ")}.\n`);
+      return 1;
+    }
+    agents = [values.agent];
+  }
+
+  let timeoutMs: number | undefined;
+  if (values["timeout-ms"] !== undefined) {
+    const parsedTimeout = Number.parseInt(values["timeout-ms"].trim(), 10);
+    if (!Number.isSafeInteger(parsedTimeout) || parsedTimeout < 1_000) {
+      writeErr(
+        io,
+        `Invalid --timeout-ms "${values["timeout-ms"]}". Expected an integer >= 1000.\n`,
+      );
+      return 1;
+    }
+    timeoutMs = parsedTimeout;
+  }
+
+  const { runLiveVerification, formatLiveVerificationMarkdown } = await loadVerifyModule();
+  const report = await runLiveVerification({
+    agents,
+    cwd: values.cwd ? resolve(values.cwd) : undefined,
+    requireInstalled: Boolean(values["require-installed"]),
+    strict: Boolean(values.strict),
+    timeoutMs,
+    registry: io.registry,
+    env,
+  });
+
+  if (values.json) {
+    printJson(io, report);
+  } else {
+    writeOut(io, formatLiveVerificationMarkdown(report));
+  }
+  return report.passed ? 0 : 1;
+}
+
 /**
  * Programmatic CLI entrypoint for in-process testing and direct execution.
  * Returns numeric process exit code without calling `process.exit()`.
@@ -1894,6 +2048,8 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
         return await cmdMetrics(rest, io, env);
       case "eval":
         return await cmdEval(rest, io, env);
+      case "verify":
+        return await cmdVerify(rest, io, env);
       case "accept":
         return await cmdAccept(rest, io, env);
       case "v2":

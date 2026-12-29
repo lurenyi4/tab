@@ -311,15 +311,24 @@ export type SuffixSectionName =
   | "staticInstructions"
   | "trustTierBoundary"
   | "soulPreferences"
+  | "projectPreferences"
   | "projectHistory"
   | "sessionDialogue"
   | "objectiveProjectState";
+
+export interface ProjectPreferencePromptInput {
+  judgment: string;
+  action: string;
+  evidenceCount?: number;
+}
 
 export interface BuildPredictionSuffixInput {
   /** Compiled global SOUL.md runtime pack string (optional). */
   soulPack?: string | null;
   /** Maximum token budget for SOUL.md section (default 2000). */
   soulMaxTokens?: number;
+  /** Strictly same-project learned preferences (optional, dynamic section). */
+  projectPreferences?: readonly ProjectPreferencePromptInput[];
   /** Strictly same-project historical real user inputs (optional). */
   projectHistorySnippets?: readonly HistorySnippetInput[];
   /** Optional projectKey annotation for project-scoped history isolation clarity. */
@@ -435,6 +444,34 @@ export function formatObjectiveProjectState(
   return truncateHead(raw, maxChars).text;
 }
 
+function formatProjectPreferencesSection(
+  preferences: readonly ProjectPreferencePromptInput[],
+  projectKey?: string,
+): string | null {
+  const cleaned = preferences
+    .map((p) => ({
+      judgment: redactSecrets(p.judgment.replace(/\r\n/g, "\n").trim()),
+      action: redactSecrets(p.action.replace(/\r\n/g, "\n").trim()),
+      evidenceCount: p.evidenceCount,
+    }))
+    .filter((p) => p.judgment.length > 0 && p.action.length > 0);
+
+  if (cleaned.length === 0) return null;
+
+  const headerNote = projectKey
+    ? `(Same-project learned edit-delta preferences only; projectKey=${projectKey})`
+    : "(Same-project learned edit-delta preferences only)";
+  const lines = [headerNote];
+  for (const item of cleaned) {
+    const countSuffix =
+      typeof item.evidenceCount === "number" && item.evidenceCount > 0
+        ? ` [evidence=${item.evidenceCount}]`
+        : "";
+    lines.push(`- ${item.judgment} -> ${item.action}${countSuffix}`);
+  }
+  return lines.join("\n");
+}
+
 function formatProjectHistorySection(
   snippets: readonly HistorySnippetInput[],
   projectKey?: string,
@@ -508,6 +545,20 @@ export function buildPredictionSuffix(input: BuildPredictionSuffixInput): BuiltP
       untrusted: false,
       truncated: soulTrunc.truncated,
     });
+  }
+
+  // Section 4a: [Project-Scoped Learned Preferences] (optional, strictly same-project)
+  if (input.projectPreferences && input.projectPreferences.length > 0) {
+    const prefBody = formatProjectPreferencesSection(input.projectPreferences, input.projectKey);
+    if (prefBody) {
+      blocks.push({
+        name: "projectPreferences",
+        heading: "[Project-Scoped Learned Preferences]",
+        body: prefBody,
+        untrusted: false,
+        truncated: false,
+      });
+    }
   }
 
   // Section 4: [Project-Scoped Historical Real User Inputs] (optional, strictly same-project)

@@ -292,19 +292,71 @@ export async function parseCodexTranscript(
     return current;
   };
 
+  let latestUsedTokens: number | undefined;
+  let latestMaxTokens: number | undefined;
+  const asFiniteNum = (v: unknown): number | undefined =>
+    typeof v === "number" && Number.isFinite(v) ? v : undefined;
+
   for (let idx = startOffset; idx < parsedLines.length; idx++) {
     const entry = parsedLines[idx];
     if (!entry) continue;
     const { lineIndex, obj } = entry;
     const type = obj.type;
     const payload = isRecord(obj.payload) ? obj.payload : undefined;
-    if (!payload) continue;
     const timestamp = typeof obj.timestamp === "string" ? obj.timestamp : undefined;
     const ordinalId =
       typeof obj.ordinal === "number" ? `ord:${obj.ordinal}` : undefined;
 
+    // Top-level token_usage_record (newer Codex rollout format)
+    if (type === "token_usage_record") {
+      const rec = payload ?? obj;
+      const input =
+        asFiniteNum(rec.input_tokens) ??
+        asFiniteNum(rec.inputTokens) ??
+        asFiniteNum(rec.used_tokens) ??
+        asFiniteNum(rec.usedTokens);
+      if (input !== undefined && input >= 0) {
+        latestUsedTokens = input;
+      }
+      const win =
+        asFiniteNum(rec.model_context_window) ??
+        asFiniteNum(rec.modelContextWindow) ??
+        asFiniteNum(rec.context_window_size);
+      if (win !== undefined && win > 0) {
+        latestMaxTokens = win;
+      }
+      continue;
+    }
+
+    if (!payload) continue;
+
     if (type === "event_msg") {
       const eventType = payload.type;
+
+      // Token count telemetry emitted by Codex rollouts
+      if (eventType === "token_count" || eventType === "token_usage_record") {
+        const info = isRecord(payload.info) ? payload.info : payload;
+        const win =
+          asFiniteNum(info.model_context_window) ??
+          asFiniteNum(info.modelContextWindow) ??
+          asFiniteNum(payload.model_context_window);
+        if (win !== undefined && win > 0) {
+          latestMaxTokens = win;
+        }
+        const usageObj =
+          (isRecord(info.last_token_usage) ? info.last_token_usage : null) ??
+          (isRecord(info.total_token_usage) ? info.total_token_usage : null) ??
+          info;
+        const input =
+          asFiniteNum(usageObj.input_tokens) ??
+          asFiniteNum(usageObj.inputTokens) ??
+          asFiniteNum(usageObj.used_tokens) ??
+          asFiniteNum(usageObj.usedTokens);
+        if (input !== undefined && input >= 0) {
+          latestUsedTokens = input;
+        }
+        continue;
+      }
 
       // Real human user message (Legacy mode)
       if (eventType === "user_message" && typeof payload.message === "string") {
@@ -466,6 +518,14 @@ export async function parseCodexTranscript(
       .map((turn, idx) => ({ ...turn, turnIndex: idx }));
   }
 
+  const contextWindow =
+    latestUsedTokens !== undefined || latestMaxTokens !== undefined
+      ? {
+          ...(latestUsedTokens !== undefined ? { usedTokens: latestUsedTokens } : {}),
+          ...(latestMaxTokens !== undefined ? { maxTokens: latestMaxTokens } : {}),
+        }
+      : undefined;
+
   return {
     agent: "codex",
     sessionId,
@@ -476,6 +536,7 @@ export async function parseCodexTranscript(
     lastRecordId,
     totalRecordsParsed: parsedLines.length,
     compacted,
+    ...(contextWindow ? { contextWindow } : {}),
     warnings,
   };
 }

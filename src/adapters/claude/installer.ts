@@ -17,7 +17,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { quotePosixShellArg, writeFileAtomic } from "../../core/index.ts";
+import { quoteShellArg, writeFileAtomic } from "../../core/index.ts";
 import type { HookInstallOptions, HookInstallPlan } from "../types.ts";
 import { getClaudeConfigDir } from "./transcript.ts";
 
@@ -54,8 +54,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function buildClaudeHookCommand(tabBinPath: string, args: readonly string[]): string {
   const trimmed = tabBinPath.trim();
   const base = /\.(?:m?js|cjs|ts)$/i.test(trimmed)
-    ? `node --disable-warning=ExperimentalWarning ${quotePosixShellArg(trimmed)}`
-    : quotePosixShellArg(trimmed);
+    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed)}`
+    : quoteShellArg(trimmed);
   return `${base} ${args.join(" ")}`;
 }
 
@@ -191,11 +191,14 @@ function buildDesiredSettings(
 
   // 1. Stop hook (V1 non-blocking `async: true` by default; synchronous when V2 enabled)
   const syncStop = options.syncStop ?? installerOptions.syncStop ?? false;
+  const stopTimeout = syncStop
+    ? Math.max(10, Math.ceil(options.stopTimeoutSeconds ?? 40))
+    : 10;
   const stopCommand = buildClaudeHookCommand(options.tabBinPath, CLAUDE_STOP_HOOK_ARGS);
   const stopHandler: ClaudeHookHandler = {
     type: "command",
     command: stopCommand,
-    timeout: 10,
+    timeout: stopTimeout,
     ...(syncStop ? {} : { async: true }),
   };
   const siblingStopGroups = stripTabHandlersFromEventList(existingHooks.Stop, "stop");

@@ -290,6 +290,7 @@ export async function parsePiTranscript(
   const turns: VisibleTurn[] = [];
   let lastAssistantReply: string | null = null;
   let lastStoppedAssistantReply: string | null = null;
+  let latestUsedTokens: number | undefined;
 
   for (const entry of selectedEntries) {
     // Strictly ignore `custom_message`, `custom`, `usage`, `label`, `session_info`,
@@ -326,6 +327,23 @@ export async function parsePiTranscript(
     }
 
     if (role === "assistant") {
+      if (isRecord(msg.usage)) {
+        const u = msg.usage;
+        const input = typeof u.input === "number" && Number.isFinite(u.input) ? u.input : undefined;
+        const cacheRead =
+          typeof u.cacheRead === "number" && Number.isFinite(u.cacheRead) ? u.cacheRead : 0;
+        const cacheWrite =
+          typeof u.cacheWrite === "number" && Number.isFinite(u.cacheWrite) ? u.cacheWrite : 0;
+        if (input !== undefined && input >= 0) {
+          latestUsedTokens = input + Math.max(0, cacheRead) + Math.max(0, cacheWrite);
+        } else if (
+          typeof u.totalTokens === "number" &&
+          Number.isFinite(u.totalTokens) &&
+          u.totalTokens >= 0
+        ) {
+          latestUsedTokens = u.totalTokens;
+        }
+      }
       const stopReason = typeof msg.stopReason === "string" ? msg.stopReason : undefined;
       if (
         stopReason === "pending" ||
@@ -374,6 +392,9 @@ export async function parsePiTranscript(
     lastRecordId: leafId,
     totalRecordsParsed,
     compacted,
+    ...(latestUsedTokens !== undefined
+      ? { contextWindow: { usedTokens: latestUsedTokens } }
+      : {}),
     warnings,
   };
 }

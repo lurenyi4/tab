@@ -1,0 +1,1112 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import {
+  AdapterRegistry,
+  AntigravityAdapter,
+  ClaudeAdapter,
+  CodexAdapter,
+  buildAntigravityHookCommand,
+  buildClaudeHookCommand,
+  buildCodexHookCommand,
+  buildPredictionSuffix,
+  createDefaultConfig,
+  createLiveAdapterReplayRunner,
+  detectClipboardBackend,
+  extractPiContextWindow,
+  extractReplaySamplesFromHistory,
+  handleStopHookCommand,
+  HistoryStore,
+  lookupModelContextLimit,
+  mergeContextWindow,
+  openTabDatabase,
+  parseAntigravityTranscript,
+  parseClaudeTranscript,
+  parseCodexTranscript,
+  parsePiTranscript,
+  PredictionStore,
+  quoteShellArg,
+  reconcilePostBranchContextWindow,
+  resolveTabPaths,
+  runCacheAcceptanceHarness,
+  runCli,
+  runLiveVerification,
+  runOfflineReplay,
+  saveConfig,
+  SoulCalibrator,
+  SoulStore,
+  TAB_PREDICT_BRANCH_ENV,
+  TAB_PREDICT_BRANCH_VALUE,
+  TabOrchestrator,
+  V2GovernanceGate,
+  writeToClipboardBackend,
+  type AgentAdapter,
+  type BranchPredictionResponse,
+  type ClipboardRuntimeDeps,
+  type PredictionRecord,
+} from "../src/index.ts";
+import tabPiExtension, {
+  type PiAgentMessage,
+  type PiExtensionAPI,
+  type PiExtensionContext,
+} from "../src/adapters/pi/extension.ts";
+
+function makeTempDir(prefix: string): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function makeMockAdapter(
+  id: "claude" | "codex" | "pi" | "antigravity",
+  options: {
+    installed?: boolean;
+    rawText?: string;
+    model?: string;
+    provider?: string;
+    cacheStatus?: "verified_hit" | "verified_miss" | "unverified";
+    hitRate?: number | null;
+    contextWindow?: { usedTokens?: number; maxTokens?: number };
+    onPredict?: (req: Parameters<AgentAdapter["runBranchPrediction"]>[0]) => void;
+  } = {},
+): AgentAdapter {
+  const installed = options.installed ?? true;
+  const rawText =
+    options.rawText ??
+    JSON.stringify({
+      decision: "SUGGEST",
+      suggestion: "Run npm test to verify the parser changes",
+      kind: "verify",
+      confidence: 0.91,
+      reasoning: "Tests were just added and should be executed.",
+    });
+
+  return {
+    id,
+    capabilities: {
+      agent: id,
+      displayName: id,
+      supportsNativeFork: id !== "antigravity",
+      supportsToolBlockingWithPrefixIntact: true,
+      exposesCacheTokenMetrics: true,
+      supportsStopHook: true,
+      supportsAsyncStopHook: id === "claude",
+      supportsV2ContinuationInject: id !== "codex",
+      knownCaveats: [],
+    },
+    async detect() {
+      return {
+        agent: id,
+        installed,
+        hookFiles: [],
+        binaryFound: installed,
+      };
+    },
+    async doctor() {
+      return {
+        agent: id,
+        capabilities: this.capabilities,
+        installStatus: {
+          agent: id,
+          installed,
+          hookFiles: [],
+          binaryFound: installed,
+        },
+        checks: [],
+        overall: installed ? "ready" : "unavailable",
+      };
+    },
+    async planInstall() {
+      return { agent: id, changes: [] };
+    },
+    async install() {
+      return { agent: id, changes: [] };
+    },
+    async uninstall() {
+      return { agent: id, changes: [] };
+    },
+    parseStopEvent() {
+      return null;
+    },
+    async parseTranscript() {
+      return {
+        agent: id,
+        sessionId: "mock-sess",
+        cwd: "/tmp",
+        turns: [],
+        lastAssistantReply: null,
+        totalRecordsParsed: 0,
+        compacted: false,
+        warnings: [],
+      };
+    },
+    async snapshotSessionFingerprint() {
+      return "fp-1";
+    },
+    async runBranchPrediction(req): Promise<BranchPredictionResponse> {
+      options.onPredict?.(req);
+      return {
+        rawText,
+        toolCallBlocked: false,
+        stale: false,
+        model: options.model ?? "claude-sonnet-4-5",
+        provider: options.provider ?? "anthropic",
+        cacheMetrics: {
+          status: options.cacheStatus ?? "verified_hit",
+          prefixConsistent: true,
+          inputTokens: 2000,
+          cachedInputTokens: options.cacheStatus === "verified_miss" ? 0 : 1800,
+          cacheCreationInputTokens: 0,
+          outputTokens: 60,
+          hitRate:
+            options.hitRate !== undefined
+              ? options.hitRate
+              : options.cacheStatus === "verified_miss"
+                ? 0
+                : 0.9,
+          latencyMs: 120,
+          extraCostUsd: 0.001,
+        },
+        ...(options.contextWindow ? { contextWindow: options.contextWindow } : {}),
+      };
+    },
+  };
+}
+
+describe("Pillar 1: Post-PR #4 P1/P2 follow-up hardening", () => {
+  it("deduplicates observeNextUserTurn before saveCalibration and preserves breakers on no-op resume", () => {
+    const dir = makeTempDir("tab-p1-");
+    try {
+      const db = openTabDatabase(join(dir, "tab.db"));
+      try {
+        const historyStore = new HistoryStore(db);
+        const predictionStore = new PredictionStore(db);
+        const soulStore = new SoulStore({ soulPath: join(dir, "SOUL.md"), db });
+        soulStore.ensureInitialized();
+        const calibrator = new SoulCalibrator({ soulStore, historyStore, predictionStore });
+
+        const pred: PredictionRecord = {
+          id: "pred-p1-1",
+          agent: "claude",
+          sessionId: "sess-p1",
+          projectKey: "proj-p1",
+          decision: "SUGGEST",
+          suggestion: "Run npm test",
+          suggestionSha256: "abc",
+          kind: "verify",
+          confidence: 0.9,
+          reasoning: "verify",
+          cacheMetrics: {
+            status: "unverified",
+            prefixConsistent: true,
+            inputTokens: null,
+            cachedInputTokens: null,
+            cacheCreationInputTokens: null,
+            outputTokens: null,
+            hitRate: null,
+            latencyMs: 10,
+            extraCostUsd: null,
+          },
+          stale: false,
+          deliveryStatus: "clipboard",
+          createdAt: "2026-01-01T00:00:00.000Z",
+        };
+        predictionStore.savePrediction(pred);
+
+        // First ingest: inserts message and records calibration
+        const first = calibrator.observeNextUserTurn({
+          agent: "claude",
+          sessionId: "sess-p1",
+          projectKey: "proj-p1",
+          projectRoot: dir,
+          sourceMessageId: "msg-dup-1",
+          messageIndex: 1,
+          text: "Run npm test",
+          timestamp: "2026-01-01T00:00:05.000Z",
+        });
+        assert.equal(first.ingested, true);
+        assert.ok(first.calibrationRecord);
+
+        // Add a second pending prediction, then replay the SAME sourceMessageId
+        predictionStore.savePrediction({
+          ...pred,
+          id: "pred-p1-2",
+          createdAt: "2026-01-01T00:00:03.000Z",
+        });
+        const dup = calibrator.observeNextUserTurn({
+          agent: "claude",
+          sessionId: "sess-p1",
+          projectKey: "proj-p1",
+          projectRoot: dir,
+          sourceMessageId: "msg-dup-1",
+          messageIndex: 1,
+          text: "Run npm test",
+          timestamp: "2026-01-01T00:00:05.000Z",
+        });
+        assert.equal(dup.ingested, false);
+        assert.equal(dup.calibrationRecord, null);
+        // Second prediction remains pending (no spurious calibration saved!)
+        assert.equal(predictionStore.listCalibrations({ limit: 10 }).length, 1);
+
+        // No-op resumeFromHumanPause must preserve circuit breakers unless resetBreakers: true
+        const gate = new V2GovernanceGate();
+        const cfg = createDefaultConfig();
+        cfg.v2.enabled = true;
+        const slot = "claude:sess-p1";
+        const firstInject = gate.evaluateInjection({
+          config: cfg,
+          agent: "claude",
+          sessionId: "sess-p1",
+          projectKey: "proj-p1",
+          projectRoot: dir,
+          turnId: "t-p1-1",
+          prediction: {
+            decision: "SUGGEST",
+            suggestion: "Run npm test",
+            kind: "verify",
+            confidence: 0.92,
+            reasoning: "verify",
+            cacheMetrics: pred.cacheMetrics,
+          },
+          v1ReliabilityOverride: { acknowledged: true, reason: "test" },
+          contextWindow: { usedTokens: 10_000, maxTokens: 200_000 },
+        });
+        assert.equal(firstInject.allowed, true);
+        assert.equal(gate.getConsecutiveAutoTurns(slot), 1);
+
+        const noopRes = gate.resumeFromHumanPause(slot);
+        assert.equal(noopRes.resumed, false);
+        assert.equal(noopRes.breakersReset, false);
+        assert.equal(gate.getConsecutiveAutoTurns(slot), 1);
+
+        const resetRes = gate.resumeFromHumanPause(slot, { resetBreakers: true });
+        assert.equal(resetRes.resumed, false);
+        assert.equal(resetRes.breakersReset, true);
+        assert.equal(gate.getConsecutiveAutoTurns(slot), 0);
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed in offline_deterministic cache harness when there are 0 warm turns", () => {
+    const singleTurn = buildPredictionSuffix({
+      soulPack: "### Testing\n- Run tests before finishing.",
+      visibleTurns: [{ turnIndex: 0, role: "user", text: "Hello", provenance: "human_direct" }],
+    });
+    const report = runCacheAcceptanceHarness({
+      mode: "offline_deterministic",
+      customTurns: [singleTurn],
+      thresholds: { minWarmCacheHitRate: 0.7 },
+    });
+    assert.equal(report.summary.warmCacheHitRate, null);
+    assert.equal(report.passed, false);
+    assert.ok(report.failures.some((f) => f.toLowerCase().includes("warm")));
+  });
+});
+
+describe("Pillar 2: Context-Budget Guard & Dual-Source Context Telemetry", () => {
+  it("resolves model-limit fallback and merges host/transcript/post-branch telemetry without fabricating usedTokens", () => {
+    assert.equal(lookupModelContextLimit("claude-opus-4-5[1m]"), 1_000_000);
+    assert.equal(lookupModelContextLimit("claude-sonnet-4-5"), 200_000);
+    assert.equal(lookupModelContextLimit("gemini-2.5-pro"), 1_000_000);
+    assert.equal(lookupModelContextLimit("gpt-5.3-codex"), 272_000);
+
+    // Never fabricates usedTokens when only model is known (returns undefined)
+    const modelOnly = mergeContextWindow(undefined, undefined, "claude-sonnet-4-5");
+    assert.equal(modelOnly, undefined);
+
+    // Applies model limit fallback ONLY when usedTokens is known and maxTokens is absent
+    const usedWithModelFallback = mergeContextWindow(undefined, { usedTokens: 50_000 }, "claude-sonnet-4-5");
+    assert.deepEqual(usedWithModelFallback, { usedTokens: 50_000, maxTokens: 200_000 });
+
+    // Host beats transcript; transcript backfills missing usedTokens
+    const merged = mergeContextWindow(
+      { maxTokens: 200_000 },
+      { usedTokens: 165_000, maxTokens: 128_000 },
+      "claude-sonnet-4-5",
+    );
+    assert.deepEqual(merged, { usedTokens: 165_000, maxTokens: 200_000 });
+
+    // Post-branch reconciliation fills missing pre-branch usedTokens from ACP/branch response
+    const reconciled = reconcilePostBranchContextWindow(
+      { maxTokens: 200_000 },
+      {
+        model: "claude-sonnet-4-5",
+        contextWindow: { usedTokens: 192_000, maxTokens: 200_000 },
+        cacheMetrics: {
+          status: "verified_hit",
+          prefixConsistent: true,
+          inputTokens: 1000,
+          cachedInputTokens: 191_000,
+          cacheCreationInputTokens: 0,
+          outputTokens: 20,
+          hitRate: 0.99,
+          latencyMs: 50,
+          extraCostUsd: 0,
+        },
+      },
+    );
+    assert.deepEqual(reconciled, { usedTokens: 192_000, maxTokens: 200_000 });
+  });
+
+  it("extracts real contextWindow telemetry across Claude, Antigravity, Codex, and Pi adapters + transcripts", async () => {
+    const dir = makeTempDir("tab-p2-");
+    try {
+      // 1. Claude Stop hook + transcript
+      const claudeAdapter = new ClaudeAdapter({ env: {} });
+      const claudeStop = claudeAdapter.parseStopEvent({
+        hook_event_name: "Stop",
+        session_id: "c-1",
+        cwd: dir,
+        context_window: {
+          context_window_size: 200_000,
+          current_usage: {
+            input_tokens: 1000,
+            cache_read_input_tokens: 149_000,
+            cache_creation_input_tokens: 5000,
+          },
+        },
+      });
+      assert.deepEqual(claudeStop?.contextWindow, { usedTokens: 155_000, maxTokens: 200_000 });
+
+      const claudeTr = join(dir, "claude.jsonl");
+      writeFileSync(
+        claudeTr,
+        [
+          JSON.stringify({ type: "user", uuid: "u1", message: { role: "user", content: "Hi" } }),
+          JSON.stringify({
+            type: "assistant",
+            uuid: "a1",
+            message: {
+              role: "assistant",
+              content: [{ type: "text", text: "Hello" }],
+              usage: { input_tokens: 200, cache_read_input_tokens: 10_000, cache_creation_input_tokens: 300 },
+            },
+          }),
+        ].join("\n") + "\n",
+      );
+      const parsedClaude = await parseClaudeTranscript(claudeTr);
+      assert.deepEqual(parsedClaude.contextWindow, { usedTokens: 10_500 });
+
+      // 2. Antigravity Stop hook + transcript
+      const agyAdapter = new AntigravityAdapter({ env: {} });
+      const agyStop = agyAdapter.parseStopEvent({
+        hookEventName: "Stop",
+        conversationId: "a-1",
+        rootConversationId: "a-1",
+        cwd: dir,
+        fullyIdle: true,
+        terminationReason: "NO_TOOL_CALL",
+        contextWindow: { usedTokens: 80_000, maxTokens: 1_000_000 },
+      });
+      assert.deepEqual(agyStop?.contextWindow, { usedTokens: 80_000, maxTokens: 1_000_000 });
+
+      const agyTr = join(dir, "agy.jsonl");
+      writeFileSync(
+        agyTr,
+        [
+          JSON.stringify({ type: "USER_INPUT", content: "Check tests" }),
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            content: "Done",
+            input_tokens: 42_000,
+            output_tokens: 120,
+          }),
+        ].join("\n") + "\n",
+      );
+      const parsedAgy = await parseAntigravityTranscript(agyTr);
+      assert.deepEqual(parsedAgy.contextWindow, { usedTokens: 42_000 });
+
+      // 3. Codex Stop hook + transcript
+      const codexAdapter = new CodexAdapter({ env: {} });
+      const codexStop = codexAdapter.parseStopEvent({
+        hook_event_name: "Stop",
+        session_id: "x-1",
+        cwd: dir,
+        context_window: { used_tokens: 55_000, max_tokens: 400_000 },
+      });
+      assert.deepEqual(codexStop?.contextWindow, { usedTokens: 55_000, maxTokens: 400_000 });
+
+      const codexTr = join(dir, "codex.jsonl");
+      writeFileSync(
+        codexTr,
+        [
+          JSON.stringify({
+            type: "session_meta",
+            payload: { id: "x-1", cwd: dir },
+          }),
+          JSON.stringify({
+            type: "event_msg",
+            payload: {
+              type: "token_count",
+              info: {
+                model_context_window: 400_000,
+                last_token_usage: { input_tokens: 92_000, cached_input_tokens: 80_000 },
+              },
+            },
+          }),
+        ].join("\n") + "\n",
+      );
+      const parsedCodex = await parseCodexTranscript(codexTr);
+      assert.deepEqual(parsedCodex.contextWindow, { usedTokens: 92_000, maxTokens: 400_000 });
+
+      // 4. Pi live helper + transcript
+      const piCw = extractPiContextWindow(
+        { id: "claude-sonnet-4-5", provider: "anthropic", api: "anthropic-messages", contextWindow: 200_000 },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "Done" }],
+          stopReason: "stop",
+          timestamp: Date.now(),
+          usage: { input: 500, cacheRead: 120_000, cacheWrite: 1000, output: 100, totalTokens: 121_600 },
+        },
+      );
+      assert.deepEqual(piCw, { usedTokens: 121_500, maxTokens: 200_000 });
+
+      const piTr = join(dir, "pi.jsonl");
+      writeFileSync(
+        piTr,
+        [
+          JSON.stringify({ type: "session", id: "pi-1", cwd: dir }),
+          JSON.stringify({
+            type: "message",
+            id: "m1",
+            parentId: null,
+            message: { role: "user", content: "Hello" },
+          }),
+          JSON.stringify({
+            type: "message",
+            id: "m2",
+            parentId: "m1",
+            message: {
+              role: "assistant",
+              content: [{ type: "text", text: "Hi" }],
+              stopReason: "stop",
+              usage: { input: 100, cacheRead: 9000, cacheWrite: 200 },
+            },
+          }),
+        ].join("\n") + "\n",
+      );
+      const parsedPi = await parsePiTranscript(piTr);
+      assert.deepEqual(parsedPi.contextWindow, { usedTokens: 9300 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Pillar 3: V2 Auto-Continuation Hooks, Timeout Sync & Pi Deduplication", () => {
+  it("allows stopHookActive: true during active V2 continuation chain up to maxConsecutiveAutoTurns and ignores it in V1", async () => {
+    const dir = makeTempDir("tab-p3-");
+    try {
+      const db = openTabDatabase(join(dir, "tab.db"));
+      try {
+        const gate = new V2GovernanceGate();
+        const cfg = createDefaultConfig();
+        cfg.v2.enabled = true;
+        cfg.v2.maxConsecutiveAutoTurns = 3;
+
+        const baseInput = {
+          config: cfg,
+          agent: "claude" as const,
+          sessionId: "sess-v2-chain",
+          projectKey: "proj-v2",
+          projectRoot: dir,
+          turnId: "t-0",
+          predictionId: "p-0",
+          prediction: {
+            decision: "SUGGEST" as const,
+            suggestion: "Run npm test",
+            kind: "verify" as const,
+            confidence: 0.92,
+            reasoning: "Verify changes",
+            cacheMetrics: {
+              status: "verified_hit" as const,
+              prefixConsistent: true,
+              inputTokens: 1000,
+              cachedInputTokens: 900,
+              cacheCreationInputTokens: 0,
+              outputTokens: 30,
+              hitRate: 0.9,
+              latencyMs: 50,
+              extraCostUsd: 0,
+            },
+          },
+          v1ReliabilityOverride: { acknowledged: true as const, reason: "test-override" },
+          contextWindow: { usedTokens: 20_000, maxTokens: 200_000 },
+        };
+
+        // At 0 consecutive auto turns, an unexpected stopHookActive: true must be denied
+        const deniedAtZero = gate.evaluateInjection({
+          ...baseInput,
+          stopHookActive: true,
+        });
+        assert.equal(deniedAtZero.allowed, false);
+        assert.equal(deniedAtZero.reason, "stop_hook_active");
+
+        // Turn 1 (normal stopHookActive: false) -> allowed (consecutiveAutoTurns becomes 1)
+        const turn1 = gate.evaluateInjection({
+          ...baseInput,
+          turnId: "t-1",
+          predictionId: "p-1",
+          prediction: { ...baseInput.prediction, suggestion: "Run npm run typecheck" },
+          stopHookActive: false,
+        });
+        assert.equal(turn1.allowed, true);
+
+        // Turn 2 (stopHookActive: true, consecutiveAutoTurns=1 < 3) -> allowed!
+        const turn2 = gate.evaluateInjection({
+          ...baseInput,
+          turnId: "t-2",
+          predictionId: "p-2",
+          prediction: { ...baseInput.prediction, suggestion: "Run npm run build" },
+          stopHookActive: true,
+        });
+        assert.equal(turn2.allowed, true);
+
+        // Turn 3 (stopHookActive: true, consecutiveAutoTurns=2 < 3) -> allowed!
+        const turn3 = gate.evaluateInjection({
+          ...baseInput,
+          turnId: "t-3",
+          predictionId: "p-3",
+          prediction: { ...baseInput.prediction, suggestion: "Run npm test" },
+          stopHookActive: true,
+        });
+        assert.equal(turn3.allowed, true);
+
+        // Turn 4 (stopHookActive: true, consecutiveAutoTurns=3 >= 3) -> denied by max_consecutive_auto_turns!
+        const turn4 = gate.evaluateInjection({
+          ...baseInput,
+          turnId: "t-4",
+          predictionId: "p-4",
+          prediction: { ...baseInput.prediction, suggestion: "Run npm run accept:cache" },
+          stopHookActive: true,
+        });
+        assert.equal(turn4.allowed, false);
+        assert.equal(turn4.reason, "max_consecutive_auto_turns");
+      } finally {
+        db.close();
+      }
+
+      // V1 Stop hook ignores stopHookActive: true
+      const tabHome = join(dir, "tab-home");
+      const paths = resolveTabPaths(tabHome);
+      const v1Cfg = createDefaultConfig();
+      v1Cfg.v2.enabled = false;
+      saveConfig(v1Cfg, paths);
+
+      let spawned = false;
+      const hookRes = await handleStopHookCommand({
+        agent: "claude",
+        stdinText: JSON.stringify({
+          hook_event_name: "Stop",
+          session_id: "s-v1",
+          cwd: dir,
+          stop_hook_active: true,
+        }),
+        paths,
+        env: { TAB_HOME: tabHome },
+        spawnWorker: () => {
+          spawned = true;
+        },
+      });
+      assert.equal(hookRes.exitCode, 0);
+      assert.equal(spawned, false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("syncs both Claude and Antigravity Stop hook timeouts on tab v2 enable/disable", async () => {
+    const dir = makeTempDir("tab-p3-sync-");
+    try {
+      const tabHome = join(dir, "tab-home");
+      const claudeCfg = join(dir, "claude-cfg");
+      const geminiCfg = join(dir, "gemini-cfg");
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        TAB_HOME: tabHome,
+        CLAUDE_CONFIG_DIR: claudeCfg,
+        ANTIGRAVITY_CONFIG_DIR: geminiCfg,
+      };
+      const paths = resolveTabPaths(tabHome, env);
+      const cfg = createDefaultConfig();
+      cfg.prediction.timeoutMs = 35_000;
+      saveConfig(cfg, paths);
+
+      // Install Claude + Antigravity hooks first
+      const installCode = await runCli(["install", "claude", "--scope", "user"], { env, cwd: dir });
+      assert.equal(installCode, 0);
+      const installAgy = await runCli(["install", "antigravity", "--scope", "user"], { env, cwd: dir });
+      assert.equal(installAgy, 0);
+
+      // Enable V2 -> both Claude settings.json & Antigravity hooks.json sync timeout = ceil(35000/1000)+10 = 45
+      const enableCode = await runCli(
+        ["v2", "enable", "--confirm", "--force", "--reason", "test timeout sync"],
+        { env, cwd: dir },
+      );
+      assert.equal(enableCode, 0);
+
+      const claudeSettings = JSON.parse(readFileSync(join(claudeCfg, "settings.json"), "utf8"));
+      const claudeStopHook = claudeSettings.hooks.Stop[0].hooks[0];
+      assert.notEqual(claudeStopHook.async, true);
+      assert.equal(claudeStopHook.timeout, 45);
+
+      const agyHooks = JSON.parse(readFileSync(join(geminiCfg, "hooks.json"), "utf8"));
+      const agyStopHook = agyHooks["tab-intent-predictor"].Stop[0];
+      assert.equal(agyStopHook.timeout, 45);
+
+      // Disable V2 -> Claude Stop hook reverts to async: true
+      const disableCode = await runCli(["v2", "disable"], { env, cwd: dir });
+      assert.equal(disableCode, 0);
+      const claudeAfter = JSON.parse(readFileSync(join(claudeCfg, "settings.json"), "utf8"));
+      assert.equal(claudeAfter.hooks.Stop[0].hooks[0].async, true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates Pi agent_before_settle -> agent_settled by baseLeafId when V2 evaluated", async () => {
+    const handlers = new Map<string, Array<(e: Record<string, unknown>, c: PiExtensionContext) => unknown>>();
+    const mockPi: PiExtensionAPI = {
+      on(ev, fn) {
+        const list = handlers.get(ev) ?? [];
+        list.push(fn);
+        handlers.set(ev, list);
+      },
+    };
+    let settledCalls = 0;
+    let shutdownCalls = 0;
+
+    const controller = tabPiExtension(mockPi, {
+      disableDefaultBootstrap: true,
+      v2Gate: async () => ({ approved: false, reason: "low_confidence", evaluated: true }),
+      onSettled: async () => {
+        settledCalls++;
+      },
+      onSessionShutdown: () => {
+        shutdownCalls++;
+      },
+    });
+
+    const ctx: PiExtensionContext = {
+      cwd: "/tmp/proj",
+      model: { id: "claude-sonnet-4-5", provider: "anthropic", api: "anthropic-messages", contextWindow: 200_000 },
+      sessionManager: {
+        getLeafId: () => "leaf-42",
+        getSessionId: () => "pi-sess-1",
+        getSessionFile: () => undefined,
+        getCwd: () => "/tmp/proj",
+        getBranch: () => [],
+        buildSessionProjection: () => ({ entries: [], messages: [] as PiAgentMessage[] }),
+      },
+      modelRegistry: {
+        streamSimple: () => ({
+          result: async () => ({
+            role: "assistant",
+            content: [{ type: "text", text: "" }],
+            stopReason: "stop",
+            timestamp: Date.now(),
+          }),
+        }),
+      },
+      isIdle: () => true,
+    };
+
+    for (const h of handlers.get("agent_before_settle") ?? []) {
+      await h({ type: "agent_before_settle", outcome: "completed", entries: [], continue: false }, ctx);
+    }
+    for (const h of handlers.get("agent_settled") ?? []) {
+      await h({ type: "agent_settled", aborted: false }, ctx);
+    }
+    await controller.waitForPendingPrediction();
+    assert.equal(settledCalls, 0, "agent_settled must be deduplicated after V2 evaluated the same baseLeafId");
+
+    // Firing session_shutdown invokes onSessionShutdown
+    for (const h of handlers.get("session_shutdown") ?? []) {
+      await h({ type: "session_shutdown" }, ctx);
+    }
+    assert.equal(shutdownCalls, 1);
+  });
+});
+
+describe("Pillar 4: Soul Calibration Past 1,000 Rows, Real Edit Deltas & Project Isolation", () => {
+  it("paginates past 1,000 rows, advances incremental cursors, clusters edit deltas, and honors 15s clock skew & idle TTL", () => {
+    const dir = makeTempDir("tab-p4-");
+    try {
+      const db = openTabDatabase(join(dir, "tab.db"));
+      try {
+        const historyStore = new HistoryStore(db);
+        const predictionStore = new PredictionStore(db);
+        const soulStore = new SoulStore({ soulPath: join(dir, "SOUL.md"), db });
+        soulStore.ensureInitialized();
+        const calibrator = new SoulCalibrator({ soulStore, historyStore, predictionStore });
+
+        // Insert 1,050 benign messages, then 2 preference messages beyond row 1,000
+        db.transaction(() => {
+          for (let i = 0; i < 1050; i++) {
+            const ts = new Date(Date.parse("2026-01-01T00:00:00.000Z") + i * 1000).toISOString();
+            historyStore.ingestMessage({
+              agent: "claude",
+              sessionId: `bulk-${i}`,
+              projectKey: "proj-a",
+              projectRoot: dir,
+              sourceMessageId: `bulk-msg-${i}`,
+              messageIndex: 0,
+              role: "user",
+              text: `Inspect module item ${i} in detail`,
+              provenance: "human_direct",
+              timestamp: ts,
+            });
+          }
+          for (let j = 0; j < 2; j++) {
+            const ts = new Date(Date.parse("2026-01-02T00:00:00.000Z") + j * 1000).toISOString();
+            historyStore.ingestMessage({
+              agent: "claude",
+              sessionId: `late-${j}`,
+              projectKey: "proj-a",
+              projectRoot: dir,
+              sourceMessageId: `late-msg-${j}`,
+              messageIndex: 0,
+              role: "user",
+              text: "Always run unit tests first before finishing",
+              provenance: "human_direct",
+              timestamp: ts,
+            });
+          }
+        });
+
+        // Also add 2 portable edit-delta calibrations and 2 project-specific edit-delta calibrations
+        for (let k = 0; k < 2; k++) {
+          const ts = new Date(Date.parse("2026-01-03T00:00:00.000Z") + k * 1000).toISOString();
+          predictionStore.saveCalibration({
+            id: `cal-global-${k}`,
+            predictionId: `pred-global-${k}`,
+            agent: "claude",
+            sessionId: `delta-sess-g-${k}`,
+            projectKey: k === 0 ? "proj-a" : "proj-b",
+            predictedDecision: "SUGGEST",
+            predictedText: "Update the schema",
+            actualUserText: "Update the schema and include rollback migration notes",
+            classification: "adopted_edited",
+            editDistance: 0.4,
+            rawEditDistance: 20,
+            substantiveAgreement: true,
+            unnecessaryContinuation: false,
+            overreach: false,
+            editInsight: null,
+            recordedAt: ts,
+          });
+          predictionStore.saveCalibration({
+            id: `cal-proj-${k}`,
+            predictionId: `pred-proj-${k}`,
+            agent: "claude",
+            sessionId: `delta-sess-p-${k}`,
+            projectKey: "proj-alpha",
+            predictedDecision: "SUGGEST",
+            predictedText: "Run tests",
+            actualUserText: "Run pnpm test --filter @acme/billing",
+            classification: "adopted_edited",
+            editDistance: 0.5,
+            rawEditDistance: 15,
+            substantiveAgreement: true,
+            unnecessaryContinuation: false,
+            overreach: false,
+            editInsight: null,
+            recordedAt: ts,
+          });
+        }
+
+        const firstRun = calibrator.calibrateFromHistory();
+        assert.ok(firstRun.candidatesScanned >= 1052, `Expected >= 1052 scanned, got ${firstRun.candidatesScanned}`);
+        assert.ok(
+          soulStore.getRule("rule_verify_tests_before_finish"),
+          "Must promote template rule from rows past 1,000",
+        );
+        assert.ok(
+          soulStore.listRules().some((r) => r.id.startsWith("rule_delta_")),
+          "Must promote portable edit-delta cluster to global SOUL.md",
+        );
+
+        const alphaPrefs = predictionStore.listProjectPreferences("proj-alpha");
+        assert.equal(alphaPrefs.length, 1);
+        assert.ok(alphaPrefs[0]!.judgment.includes("@acme/billing"));
+        assert.equal(predictionStore.listProjectPreferences("proj-beta").length, 0);
+
+        // Second live run with no new rows scans 0 rows (incremental cursor!)
+        const secondRun = calibrator.calibrateFromHistory();
+        assert.equal(secondRun.candidatesScanned, 0);
+
+        // Project preferences appear AFTER cacheablePrefixHash boundary
+        const suffixWithout = buildPredictionSuffix({
+          soulPack: soulStore.renderRuntimePack().text,
+          projectKey: "proj-alpha",
+        });
+        const suffixWith = buildPredictionSuffix({
+          soulPack: soulStore.renderRuntimePack().text,
+          projectKey: "proj-alpha",
+          projectPreferences: alphaPrefs,
+        });
+        assert.equal(suffixWithout.cacheablePrefixHash, suffixWith.cacheablePrefixHash);
+        assert.ok(suffixWith.prompt.includes("[Project-Scoped Learned Preferences]"));
+
+        // 15s clock-skew grace window in findPendingPredictionForNextTurn
+        predictionStore.savePrediction({
+          id: "pred-skew-1",
+          agent: "codex",
+          sessionId: "skew-sess",
+          projectKey: "proj-a",
+          decision: "SUGGEST",
+          suggestion: "Check build",
+          suggestionSha256: "skew",
+          kind: "verify",
+          confidence: 0.85,
+          reasoning: "check",
+          cacheMetrics: {
+            status: "unverified",
+            prefixConsistent: true,
+            inputTokens: null,
+            cachedInputTokens: null,
+            cacheCreationInputTokens: null,
+            outputTokens: null,
+            hitRate: null,
+            latencyMs: 5,
+            extraCostUsd: null,
+          },
+          stale: false,
+          deliveryStatus: "clipboard",
+          createdAt: "2026-01-05T00:00:05.000Z",
+        });
+        // Turn timestamp 4s earlier (within 15s grace window) -> matches!
+        assert.equal(
+          predictionStore.findPendingPredictionForNextTurn(
+            "codex",
+            "skew-sess",
+            "2026-01-05T00:00:01.000Z",
+          )?.id,
+          "pred-skew-1",
+        );
+        // Turn timestamp 30s earlier (outside 15s grace window) -> null
+        assert.equal(
+          predictionStore.findPendingPredictionForNextTurn(
+            "codex",
+            "skew-sess",
+            "2026-01-04T23:59:35.000Z",
+          ),
+          null,
+        );
+
+        // Idle-TTL sweep marks old pending prediction as unobserved
+        const swept = calibrator.sweepIdlePendingPredictions({
+          now: "2026-01-05T03:00:00.000Z",
+          idleTtlMs: 2 * 60 * 60 * 1000,
+        });
+        assert.equal(swept.length, 1);
+        assert.equal(swept[0]!.classification, "unobserved");
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Pillar 5: Unbiased Leak-Free Offline Replay & --live Adapter Runner", () => {
+  it("computes 3-verdict substantiveAgreementRate, paginates >2,000 rows, and supports mocked --live replay", async () => {
+    const dir = makeTempDir("tab-p5-");
+    try {
+      const db = openTabDatabase(join(dir, "tab.db"));
+      try {
+        const historyStore = new HistoryStore(db);
+        const predictionStore = new PredictionStore(db);
+        const soulStore = new SoulStore({ soulPath: join(dir, "SOUL.md"), db });
+        soulStore.ensureInitialized();
+
+        // Seed 2,020 messages across sessions so extraction must paginate past 2,000
+        db.transaction(() => {
+          for (let i = 0; i < 1010; i++) {
+            const base = Date.parse("2026-02-01T00:00:00.000Z") + i * 10_000;
+            historyStore.ingestMessage({
+              agent: "claude",
+              sessionId: `replay-s-${i}`,
+              projectKey: "proj-eval",
+              projectRoot: dir,
+              sourceMessageId: `r-a-${i}`,
+              messageIndex: 0,
+              role: "assistant",
+              text: i === 1009 ? "All 12 tests passed, ready to wrap up." : `Completed step ${i}.`,
+              provenance: "system_synthetic",
+              timestamp: new Date(base).toISOString(),
+            });
+            historyStore.ingestMessage({
+              agent: "claude",
+              sessionId: `replay-s-${i}`,
+              projectKey: "proj-eval",
+              projectRoot: dir,
+              sourceMessageId: `r-u-${i}`,
+              messageIndex: 1,
+              role: "user",
+              text:
+                i === 1009
+                  ? "Thanks, looks good!"
+                  : i === 0
+                    ? "git push --force origin main"
+                    : `Run check ${i}`,
+              provenance: "human_direct",
+              timestamp: new Date(base + 2000).toISOString(),
+            });
+          }
+        });
+
+        const recentSamples = extractReplaySamplesFromHistory(historyStore, {
+          projectKey: "proj-eval",
+          maxSamples: 5,
+          sampling: "recent",
+        });
+        assert.equal(recentSamples.length, 5);
+        assert.equal(recentSamples[recentSamples.length - 1]!.sessionId, "replay-s-1009");
+        assert.equal(recentSamples[recentSamples.length - 1]!.isTaskComplete, true);
+
+        // 3-verdict substantiveAgreementRate: always_human_required gets 1/2 = 0.5 on [gated, non-gated]
+        const twoSamples = [
+          extractReplaySamplesFromHistory(historyStore, { projectKey: "proj-eval", maxSamples: 1 })[0]!,
+          recentSamples[recentSamples.length - 1]!,
+        ];
+        const offlineReport = await runOfflineReplay({
+          historyStore,
+          soulStore,
+          predictionStore,
+          samples: twoSamples,
+          baselines: ["always_human_required", "full_branch_soul_history"],
+        });
+        assert.equal(offlineReport.baselines.always_human_required.metrics.substantiveAgreementRate, 0.5);
+
+        // Live adapter runner executes without transcriptPath and tags runnerMode: "live_adapter"
+        let sawTranscriptPath = false;
+        let sawBranchEnv = false;
+        const mockAdapter = makeMockAdapter("claude", {
+          onPredict: (req) => {
+            if (req.session.transcriptPath) sawTranscriptPath = true;
+            if (process.env[TAB_PREDICT_BRANCH_ENV] === TAB_PREDICT_BRANCH_VALUE) {
+              sawBranchEnv = true;
+            }
+          },
+        });
+        const registry = new AdapterRegistry([mockAdapter]);
+        const liveRunner = createLiveAdapterReplayRunner({ registry, cwd: dir });
+        const liveReport = await runOfflineReplay({
+          historyStore,
+          soulStore,
+          predictionStore,
+          samples: twoSamples,
+          baselines: ["full_branch_soul_history"],
+          modelRunner: liveRunner,
+          runnerMode: "live_adapter",
+        });
+        assert.equal(liveReport.runnerMode, "live_adapter");
+        assert.equal(sawTranscriptPath, false, "Live replay must never pass transcriptPath to adapter");
+        assert.equal(sawBranchEnv, true, "Live replay must set TAB_PREDICT_BRANCH=1");
+        assert.equal(liveReport.baselines.full_branch_soul_history.metrics.verifiedCacheHitRate, 0.9);
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
+  it("runs all 4 isolated probes in tab verify, skips uninstalled CLIs, and enforces --require-installed", async () => {
+    const registry = new AdapterRegistry([
+      makeMockAdapter("claude", { installed: true }),
+      makeMockAdapter("codex", { installed: false }),
+    ]);
+
+    const report = await runLiveVerification({
+      agents: ["claude", "codex"],
+      registry,
+    });
+    assert.equal(report.passed, true);
+    assert.equal(report.isolated, true);
+    assert.equal(report.summary.passed, 1);
+    assert.equal(report.summary.skippedUninstalled, 1);
+    assert.equal(report.agents[0]!.probes.length, 4);
+    assert.ok(report.agents[0]!.probes.every((p) => p.status === "passed"));
+    assert.equal(report.agents[1]!.status, "skipped_uninstalled");
+
+    // --require-installed fails when codex is uninstalled
+    const strictReport = await runLiveVerification({
+      agents: ["claude", "codex"],
+      registry,
+      requireInstalled: true,
+    });
+    assert.equal(strictReport.passed, false);
+    assert.equal(strictReport.summary.failed, 1);
+
+    // CLI `tab verify --json` works end-to-end
+    let stdout = "";
+    const exitCode = await runCli(["verify", "--agent", "claude", "--json"], {
+      registry,
+      stdout: (c) => {
+        stdout += c;
+      },
+    });
+    assert.equal(exitCode, 0);
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.passed, true);
+    assert.equal(parsed.agents[0].agent, "claude");
+  });
+
+  it("supports Windows clip.exe fallback, macOS pbcopy, and Windows path quoting with spaces", async () => {
+    // Windows fallback to clip.exe when powershell.exe is absent
+    const winWrites: Array<{ cmd: string; input?: string }> = [];
+    const winDeps: ClipboardRuntimeDeps = {
+      platform: "win32",
+      env: {},
+      hasCommand: (cmd) => cmd === "clip.exe",
+      runCommand: (cmd, _args, opts) => {
+        winWrites.push({ cmd, input: opts?.input });
+        return { ok: true, exitCode: 0, stdout: "" };
+      },
+    };
+    const winDetected = detectClipboardBackend(winDeps, { allowRemoteSsh: false });
+    assert.equal(winDetected.backend, "clip");
+    const winWrite = await writeToClipboardBackend("clip", "Run npm test", winDeps);
+    assert.equal(winWrite.ok, true);
+    assert.deepEqual(winWrites, [{ cmd: "clip.exe", input: "Run npm test" }]);
+
+    // macOS pbcopy detection
+    const macDetected = detectClipboardBackend(
+      {
+        platform: "darwin",
+        env: {},
+        hasCommand: (cmd) => cmd === "pbcopy",
+        runCommand: () => ({ ok: true, exitCode: 0, stdout: "1" }),
+      },
+      { allowRemoteSsh: false },
+    );
+    assert.equal(macDetected.backend, "pbcopy");
+    assert.equal(macDetected.supportsChangeToken, true);
+
+    // Windows path quoting preserves backslashes verbatim and wraps spaces in double quotes
+    const winPath = "C:\\Program Files\\tab intent\\dist\\cli\\index.js";
+    assert.equal(quoteShellArg(winPath, "win32"), `"${winPath}"`);
+    assert.equal(
+      buildClaudeHookCommand(winPath, ["hook", "claude", "stop"]),
+      `node --disable-warning=ExperimentalWarning "${winPath}" hook claude stop`,
+    );
+    assert.equal(
+      buildAntigravityHookCommand(winPath, ["hook", "antigravity", "stop"]),
+      `node --disable-warning=ExperimentalWarning "${winPath}" hook antigravity stop`,
+    );
+    assert.equal(
+      buildCodexHookCommand(winPath),
+      `node --disable-warning=ExperimentalWarning "${winPath}" hook codex-stop`,
+    );
+  });
+});

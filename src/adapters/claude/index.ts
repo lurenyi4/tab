@@ -632,9 +632,41 @@ export function parseClaudeStopEventRaw(rawInput: unknown): StopEventContext | n
 
   let contextWindow: StopEventContext["contextWindow"];
   if (isRecord(obj.context_window)) {
-    const maxTokens = asFiniteNumber(obj.context_window.context_window_size);
-    if (maxTokens !== null) {
-      contextWindow = { maxTokens };
+    const cw = obj.context_window;
+    const maxTokens = asFiniteNumber(cw.context_window_size);
+    let usedTokens: number | undefined;
+
+    if (isRecord(cw.current_usage)) {
+      const cu = cw.current_usage;
+      const directUsed =
+        asFiniteNumber(cu.used_tokens) ?? asFiniteNumber(cu.total_tokens);
+      if (directUsed !== null && directUsed >= 0) {
+        usedTokens = directUsed;
+      } else {
+        const input = asFiniteNumber(cu.input_tokens);
+        const cacheRead = asFiniteNumber(cu.cache_read_input_tokens) ?? 0;
+        const cacheCreate = asFiniteNumber(cu.cache_creation_input_tokens) ?? 0;
+        if (input !== null && input >= 0) {
+          usedTokens = input + Math.max(0, cacheRead) + Math.max(0, cacheCreate);
+        }
+      }
+    }
+
+    if (usedTokens === undefined && maxTokens !== null && maxTokens > 0) {
+      const usedPct = asFiniteNumber(cw.used_percentage);
+      const remainingPct = asFiniteNumber(cw.remaining_percentage);
+      if (usedPct !== null && usedPct >= 0 && usedPct <= 100) {
+        usedTokens = Math.round(maxTokens * (usedPct / 100));
+      } else if (remainingPct !== null && remainingPct >= 0 && remainingPct <= 100) {
+        usedTokens = Math.round(maxTokens * (1 - remainingPct / 100));
+      }
+    }
+
+    if (usedTokens !== undefined || maxTokens !== null) {
+      contextWindow = {
+        ...(usedTokens !== undefined ? { usedTokens } : {}),
+        ...(maxTokens !== null && maxTokens > 0 ? { maxTokens } : {}),
+      };
     }
   }
 
@@ -812,9 +844,12 @@ export class ClaudeAdapter implements AgentAdapter {
    *
    * Returns `null` (skipping prediction) when:
    * - executing inside a `tab` prediction branch (`TAB_PREDICT_BRANCH=1`),
-   * - fired inside a subagent (`agent_id` present),
-   * - `stop_hook_active` is `true` (already continuing from a prior Stop hook), or
+   * - fired inside a subagent (`agent_id` present), or
    * - background tasks are still in flight (`background_tasks.length > 0`).
+   *
+   * Preserves `stopHookActive: true` so downstream V1/V2 policy checks
+   * (`handleStopHookCommand` and `V2GovernanceGate`) can govern multi-turn
+   * V2 continuations while keeping V1 passive observation guarded.
    */
   parseStopEvent(rawInput: unknown): StopEventContext | null {
     if (isPredictionBranchProcess(this.env)) {
@@ -823,7 +858,6 @@ export class ClaudeAdapter implements AgentAdapter {
     const parsed = parseClaudeStopEventRaw(rawInput);
     if (!parsed) return null;
     if (parsed.isSubagent) return null;
-    if (parsed.stopHookActive) return null;
     if (parsed.hasBackgroundWork) return null;
     return parsed;
   }

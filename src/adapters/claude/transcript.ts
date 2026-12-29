@@ -346,6 +346,7 @@ export function parseClaudeTranscriptContent(
   let lastCompactIdx = -1;
 
   const usageByReply = new Map<string, ReplyUsageAccumulator>();
+  let latestActiveReplyKey: string | undefined;
 
   for (let i = 0; i < dedupOrder.length; i++) {
     const entry = dedupOrder[i]!;
@@ -365,6 +366,9 @@ export function parseClaudeTranscriptContent(
 
     if (rec.type === "system" && rec.subtype === "compact_boundary") {
       lastCompactIdx = i;
+      if (afterLastCompaction) {
+        latestActiveReplyKey = undefined;
+      }
     }
 
     if (rec.type === "assistant" && rec.isSidechain !== true && isRecord(rec.message)) {
@@ -376,6 +380,9 @@ export function parseClaudeTranscriptContent(
 
       const replyKey = msgId ?? asNonEmptyString(rec.requestId) ?? entry.key;
       recordAssistantUsage(usageByReply, replyKey, rec.message.usage);
+      if (usageByReply.has(replyKey)) {
+        latestActiveReplyKey = replyKey;
+      }
     }
   }
 
@@ -523,6 +530,20 @@ export function parseClaudeTranscriptContent(
     usageSummary.ephemeral1hInputTokens += u.ephemeral1hInputTokens;
   }
 
+  let contextWindow: ClaudeTranscriptParseResult["contextWindow"];
+  if (latestActiveReplyKey) {
+    const latestUsage = usageByReply.get(latestActiveReplyKey);
+    if (latestUsage) {
+      const usedTokens =
+        latestUsage.inputTokens +
+        latestUsage.cacheReadInputTokens +
+        latestUsage.cacheCreationInputTokens;
+      if (Number.isFinite(usedTokens) && usedTokens > 0) {
+        contextWindow = { usedTokens };
+      }
+    }
+  }
+
   return {
     agent: "claude",
     sessionId,
@@ -533,6 +554,7 @@ export function parseClaudeTranscriptContent(
     ...(lastRecordId ? { lastRecordId } : {}),
     totalRecordsParsed,
     compacted,
+    ...(contextWindow ? { contextWindow } : {}),
     warnings,
     usageSummary,
     ...(initialGoal ? { initialGoal } : {}),

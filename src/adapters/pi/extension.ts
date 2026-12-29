@@ -191,6 +191,7 @@ export interface PiModel {
   id: string;
   provider: string;
   api: string;
+  contextWindow?: number;
   reasoning?: boolean;
   compat?: {
     forceAdaptiveThinking?: boolean;
@@ -340,6 +341,8 @@ export interface PiV2GateDecision {
   approved: boolean;
   prompt?: string;
   reason?: string;
+  /** True when V2 evaluation already ran a branch prediction (and any fallback V1 delivery) for this leaf. */
+  evaluated?: boolean;
 }
 
 export interface TabPiExtensionDeps {
@@ -365,6 +368,8 @@ export interface TabPiExtensionDeps {
     ctx: PiExtensionContext,
     handle: PiLivePredictionHandle,
   ) => Promise<PiV2GateDecision> | PiV2GateDecision;
+  /** Optional lifecycle callback invoked on `session_shutdown` (e.g. to mark pending predictions unobserved). */
+  onSessionShutdown?: (ctx: PiExtensionContext) => void;
   /** Optional override for converting `AgentMessage[]` -> `LlmMessage[]`. */
   convertToLlm?: (messages: PiAgentMessage[]) => PiLlmMessage[];
   /** Timeout for speculative prediction streamSimple call (default 30_000 ms). */
@@ -943,12 +948,70 @@ interface DefaultPiTabRuntime {
  * SQLite `TabDatabase`, loading `config.json`/`SOUL.md`, wiring clipboard & opt-in
  * `v2Gate`) and closes the database cleanly on `session_shutdown`.
  */
+/**
+ * Extract host context-window telemetry from Pi's active model metadata and
+ * the most recent completed assistant message's token usage.
+ */
+export function extractPiContextWindow(
+  model: PiModel | null | undefined,
+  lastAssistantMessage: PiAssistantMessage | null | undefined,
+): StopEventContext["contextWindow"] {
+  const maxTokens =
+    typeof model?.contextWindow === "number" &&
+    Number.isFinite(model.contextWindow) &&
+    model.contextWindow > 0
+      ? Math.round(model.contextWindow)
+      : undefined;
+
+  let usedTokens: number | undefined;
+  const usage = lastAssistantMessage?.usage;
+  if (usage) {
+    const input =
+      typeof usage.input === "number" && Number.isFinite(usage.input) && usage.input >= 0
+        ? usage.input
+        : undefined;
+    const cacheRead =
+      typeof usage.cacheRead === "number" &&
+      Number.isFinite(usage.cacheRead) &&
+      usage.cacheRead >= 0
+        ? usage.cacheRead
+        : undefined;
+    const cacheWrite =
+      typeof usage.cacheWrite === "number" &&
+      Number.isFinite(usage.cacheWrite) &&
+      usage.cacheWrite >= 0
+        ? usage.cacheWrite
+        : undefined;
+    if (input !== undefined || cacheRead !== undefined || cacheWrite !== undefined) {
+      const promptTotal = (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+      if (promptTotal > 0) {
+        usedTokens = Math.round(promptTotal);
+      }
+    } else if (
+      typeof usage.totalTokens === "number" &&
+      Number.isFinite(usage.totalTokens) &&
+      usage.totalTokens > 0
+    ) {
+      usedTokens = Math.round(usage.totalTokens);
+    }
+  }
+
+  if (usedTokens === undefined && maxTokens === undefined) {
+    return undefined;
+  }
+  return {
+    ...(usedTokens !== undefined ? { usedTokens } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+  };
+}
+
 export default function tabPiExtension(
   pi: PiExtensionAPI,
   runtimeDeps: TabPiExtensionDeps = {},
 ): TabPiExtensionController {
   let capturedContextMessages: PiAgentMessage[] | null = null;
   let lastAssistantMessage: PiAssistantMessage | null = null;
+  let lastV2EvaluatedLeafId: string | null = null;
   let activeMutationController: AbortController | null = null;
   let pendingTask: Promise<void> = Promise.resolve();
 
@@ -1052,6 +1115,7 @@ export default function tabPiExtension(
     abortActivePrediction();
     capturedContextMessages = null;
     lastAssistantMessage = null;
+    lastV2EvaluatedLeafId = null;
   };
 
   // 1. Capture exact post-transform prefix including runtime control messages (`oh-my-pi#22767`).
@@ -1075,11 +1139,13 @@ export default function tabPiExtension(
   // 3. Cancel active prediction immediately on any user input, new run, or session mutation.
   pi.on("input", () => {
     abortActivePrediction();
+    lastV2EvaluatedLeafId = null;
     return undefined;
   });
 
   pi.on("agent_start", () => {
     abortActivePrediction();
+    lastV2EvaluatedLeafId = null;
     return undefined;
   });
 
@@ -1096,7 +1162,13 @@ export default function tabPiExtension(
     });
   }
 
-  pi.on("session_shutdown", () => {
+  pi.on("session_shutdown", (_event, ctx) => {
+    try {
+      runtimeDeps.onSessionShutdown?.(ctx);
+      defaultRuntime?.deps.onSessionShutdown?.(ctx);
+    } catch {
+      // Best-effort unobserved calibration flush on shutdown
+    }
     resetSessionSnapshot();
     closeDefaultRuntime();
     return undefined;
@@ -1156,6 +1228,9 @@ export default function tabPiExtension(
       if (mutationController.signal.aborted) {
         return undefined;
       }
+      if (handle.baseLeafId && (decision.evaluated === true || decision.approved === true)) {
+        lastV2EvaluatedLeafId = handle.baseLeafId;
+      }
       if (!decision.approved || !decision.prompt || !decision.prompt.trim()) {
         return undefined;
       }
@@ -1199,17 +1274,26 @@ export default function tabPiExtension(
       return undefined;
     }
 
+    const baseLeafId = ctx.sessionManager.getLeafId();
+    // Deduplicate: if `agent_before_settle` already evaluated this exact leaf (and
+    // delivered V1 output on V2 denial), skip running a second prediction on `agent_settled`.
+    if (baseLeafId && lastV2EvaluatedLeafId === baseLeafId) {
+      lastV2EvaluatedLeafId = null;
+      return undefined;
+    }
+    lastV2EvaluatedLeafId = null;
+
     abortActivePrediction();
     const mutationController = new AbortController();
     activeMutationController = mutationController;
 
-    const baseLeafId = ctx.sessionManager.getLeafId();
     const cwd = ctx.cwd || ctx.sessionManager.getCwd();
     const identity = deriveProjectIdentity(cwd);
     const snapshotMessages = capturedContextMessages
       ? structuredClone(capturedContextMessages)
       : null;
     const lastUserInput = extractLatestRealUserText(snapshotMessages);
+    const contextWindow = extractPiContextWindow(ctx.model, lastAssistantMessage);
 
     const stopEvent: StopEventContext = {
       agent: "pi",
@@ -1228,6 +1312,7 @@ export default function tabPiExtension(
       isSubagent: false,
       hasBackgroundWork: false,
       terminationReason: "settled",
+      ...(contextWindow ? { contextWindow } : {}),
       sessionFingerprint: baseLeafId ?? undefined,
       receivedAt: new Date().toISOString(),
     };

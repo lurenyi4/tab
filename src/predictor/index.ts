@@ -26,6 +26,7 @@ import type { HistorySnippetInput } from "./dialogue.ts";
 export * from "./dialogue.ts";
 export * from "./prompt-builder.ts";
 export * from "./parser.ts";
+export * from "./context-window.ts";
 export * from "./orchestrator.ts";
 
 export interface RunBranchPredictionPipelineInput {

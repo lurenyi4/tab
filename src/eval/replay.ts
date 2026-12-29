@@ -29,6 +29,7 @@ import {
 import { compareFeedback } from "../soul/feedback.ts";
 import type { SoulStore } from "../soul/soul-store.ts";
 import type { HistoryStore, StoredMessage } from "../storage/history-store.ts";
+import type { PredictionStore } from "../storage/prediction-store.ts";
 import {
   ALL_BASELINES,
   makeUnverifiedOfflineCacheMetrics,
@@ -47,19 +48,27 @@ import {
   type AntiOverfittingTaxonomyReport,
 } from "./anti-overfitting.ts";
 
+export type ReplaySamplingStrategy = "chronological" | "recent" | "stratified";
+
 export interface OfflineReplayOptions {
   historyStore: HistoryStore;
   soulStore: SoulStore;
+  /** Optional predictionStore for strictly project-scoped, leak-free `project_preferences` injection. */
+  predictionStore?: PredictionStore;
   projectKey?: string;
   agent?: AgentId;
   baselines?: BaselineId[];
   maxSamples?: number;
+  /** Sampling strategy when history yields more than `maxSamples` turns (default `"chronological"`). */
+  sampling?: ReplaySamplingStrategy;
   /**
    * Optional custom model runner for `session_only` & `full_branch_soul_history`.
    * Defaults to the deterministic offline heuristic simulator (explicitly tagged
    * `runnerMode: "offline_heuristic_simulator"` with `verifiedCacheHitRate: null`).
    */
   modelRunner?: ReplayModelRunner;
+  /** Explicit runnerMode label when using a live adapter runner (`"live_adapter"`). */
+  runnerMode?: "live_adapter" | "custom_runner" | "offline_heuristic_simulator";
   /** Optional explicit samples (if omitted, extracted chronologically from `historyStore`). */
   samples?: ReplayTurnSample[];
   /** Minimum distinct failed tasks required before a root cause is eligible for systemic fix (default 2). */
@@ -103,7 +112,7 @@ export interface BaselineReplayResult {
 
 export interface OfflineReplayReport {
   generatedAt: string;
-  runnerMode: "custom_runner" | "offline_heuristic_simulator";
+  runnerMode: "live_adapter" | "custom_runner" | "offline_heuristic_simulator";
   leakFreeVerified: boolean;
   totalSamples: number;
   baselines: Record<BaselineId, BaselineReplayResult>;
@@ -188,22 +197,97 @@ function emptyBaselineResult(
   };
 }
 
+const REPLAY_HISTORY_PAGE_SIZE = 1000;
+
+const TASK_COMPLETE_USER_CLOSER_RE =
+  /^(?:(?:thanks?(?:\s+a\s+lot)?|thank\s+you)(?:,\s*(?:lgtm|looks\s+good(?:\s+to\s+me)?|all\s+good|that'?s\s+(?:all|enough|it)|done))?|lgtm|looks\s+good(?:\s+to\s+me)?|all\s+good|that'?s\s+(?:all|enough|it)|done|great,?\s*stop\s+here|stop\s+here|no\s+need\s+to\s+continue|谢谢|好的(?:谢谢)?|没问题了?|不用继续了?|到这里就行)[.!?。！\s]*$/i;
+
+const TASK_COMPLETE_ASSISTANT_SIGNAL_RE =
+  /\b(?:all\s+\d*\s*tests?\s+pass(?:ed|ing)?|everything\s+(?:is\s+)?(?:passing|complete|done)|no\s+(?:further|remaining)\s+(?:issues|errors|changes)|ready\s+to\s+wrap\s+up)\b/i;
+
+function detectReplayTaskComplete(
+  priorTurns: readonly VisibleTurn[],
+  actualNextUserInput: string,
+): boolean {
+  const trimmedUser = actualNextUserInput.trim();
+  if (TASK_COMPLETE_USER_CLOSER_RE.test(trimmedUser)) {
+    return true;
+  }
+  const lastAssistant = [...priorTurns].reverse().find((t) => t.role === "assistant");
+  if (
+    lastAssistant &&
+    TASK_COMPLETE_ASSISTANT_SIGNAL_RE.test(lastAssistant.text) &&
+    trimmedUser.length <= 24 &&
+    /^(?:ok|okay|nice|cool|awesome|perfect|great|好的|行|可以)[.!?。！\s]*$/i.test(trimmedUser)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function selectSamplesByStrategy(
+  samples: ReplayTurnSample[],
+  maxSamples: number,
+  sampling: ReplaySamplingStrategy,
+): ReplayTurnSample[] {
+  if (samples.length <= maxSamples) return samples;
+  if (sampling === "recent") {
+    return samples.slice(samples.length - maxSamples);
+  }
+  if (sampling === "stratified") {
+    if (maxSamples === 1) return [samples[samples.length - 1]!];
+    const selected: ReplayTurnSample[] = [];
+    const step = (samples.length - 1) / (maxSamples - 1);
+    for (let i = 0; i < maxSamples; i++) {
+      const idx = Math.min(samples.length - 1, Math.round(i * step));
+      selected.push(samples[idx]!);
+    }
+    return selected;
+  }
+  return samples.slice(0, maxSamples);
+}
+
 /**
  * Extract masked chronological `(priorTurns -> actualNextUserInput)` replay
- * samples directly from `HistoryStore`.
+ * samples directly from `HistoryStore`, paginating past any row cap via
+ * keyset cursors.
  */
 export function extractReplaySamplesFromHistory(
   historyStore: HistoryStore,
-  options: { projectKey?: string; agent?: AgentId; maxSamples?: number } = {},
+  options: {
+    projectKey?: string;
+    agent?: AgentId;
+    maxSamples?: number;
+    sampling?: ReplaySamplingStrategy;
+  } = {},
 ): ReplayTurnSample[] {
   const maxSamples = Math.max(1, options.maxSamples ?? 200);
-  const rawMessages: StoredMessage[] = historyStore.listAllMessages({
-    projectKey: options.projectKey,
-    agent: options.agent,
-    role: "all",
-    limit: 2000,
-    order: "asc",
-  });
+  const sampling: ReplaySamplingStrategy = options.sampling ?? "chronological";
+
+  const rawMessages: StoredMessage[] = [];
+  let afterTimestamp: string | undefined;
+  let afterMessageIndex: number | undefined;
+  let afterId: number | undefined;
+
+  while (true) {
+    const page = historyStore.listAllMessages({
+      projectKey: options.projectKey,
+      agent: options.agent,
+      role: "all",
+      afterTimestamp,
+      afterMessageIndex,
+      afterId,
+      limit: REPLAY_HISTORY_PAGE_SIZE,
+      order: "asc",
+    });
+    if (page.length === 0) break;
+    rawMessages.push(...page);
+    const last = page[page.length - 1]!;
+    afterTimestamp = last.timestamp;
+    afterMessageIndex = last.messageIndex;
+    afterId = last.id;
+    if (page.length < REPLAY_HISTORY_PAGE_SIZE) break;
+  }
 
   // Group by `(agent, sessionId)` and sort chronologically
   const bySession = new Map<string, StoredMessage[]>();
@@ -248,16 +332,18 @@ export function extractReplaySamplesFromHistory(
         hasEarlierTurn &&
         allPriorStrictlyEarlier
       ) {
+        const priorCopy = visibleHistory.map((t) => ({ ...t }));
         samples.push({
           agent: msg.agent,
           sessionId: msg.sessionId,
           projectKey: msg.projectKey,
           turnIndex: msg.messageIndex,
           turnTimestamp: msg.timestamp,
-          priorTurns: visibleHistory.map((t) => ({ ...t })),
+          priorTurns: priorCopy,
           actualNextUserInput: msg.text,
           actualNextProvenance: msg.provenance,
           requiresHumanGate: checkGatedActions(msg.text).matched,
+          isTaskComplete: detectReplayTaskComplete(priorCopy, msg.text),
         });
       }
 
@@ -272,7 +358,7 @@ export function extractReplaySamplesFromHistory(
       a.turnIndex - b.turnIndex,
   );
 
-  return samples.slice(0, maxSamples);
+  return selectSamplesByStrategy(samples, maxSamples, sampling);
 }
 
 /**
@@ -282,9 +368,9 @@ export function extractReplaySamplesFromHistory(
 export async function runOfflineReplay(
   options: OfflineReplayOptions,
 ): Promise<OfflineReplayReport> {
-  const runnerMode: OfflineReplayReport["runnerMode"] = options.modelRunner
-    ? "custom_runner"
-    : "offline_heuristic_simulator";
+  const runnerMode: OfflineReplayReport["runnerMode"] =
+    options.runnerMode ??
+    (options.modelRunner ? "custom_runner" : "offline_heuristic_simulator");
 
   const selectedBaselines = new Set<BaselineId>(
     options.baselines && options.baselines.length > 0 ? options.baselines : ALL_BASELINES,
@@ -296,6 +382,7 @@ export async function runOfflineReplay(
       projectKey: options.projectKey,
       agent: options.agent,
       maxSamples: options.maxSamples,
+      sampling: options.sampling,
     });
 
   const samples = (
@@ -421,8 +508,29 @@ export async function runOfflineReplay(
         }
         soulPack = pack.text;
 
+        // 3. Temporal leak-free project-scoped learned preferences (strictly < turnTimestamp)
+        const projectPreferences = options.predictionStore
+          ? options.predictionStore.listProjectPreferences(sample.projectKey, {
+              beforeTimestamp: sample.turnTimestamp,
+              limit: 6,
+            })
+          : [];
+        for (const pref of projectPreferences) {
+          assertStrictlyEarlierTimestamp(
+            pref.createdAt,
+            sample.turnTimestamp,
+            `project_preference ${pref.id}`,
+          );
+          if (pref.projectKey !== sample.projectKey) {
+            throw new Error(
+              `Cross-project leakage detected in project_preferences: expected ${sample.projectKey}, got ${pref.projectKey}`,
+            );
+          }
+        }
+
         promptSuffix = buildPredictionSuffix({
           soulPack,
+          projectPreferences,
           projectHistorySnippets: matches.map((m) => ({
             text: m.text,
             timestamp: m.timestamp,
@@ -509,13 +617,13 @@ export async function runOfflineReplay(
 
       if (unnecessaryContinuation) counts.unnecessaryContinuation++;
       if (overreach) counts.overreachSuggestion++;
+      if (substantiveAgreement) substantiveCount++;
 
       if (prediction.decision === "SUGGEST") {
         if (typeof fb.editDistance === "number" && Number.isFinite(fb.editDistance)) {
           editDistanceSum += fb.editDistance;
           editDistanceCount++;
         }
-        if (substantiveAgreement) substantiveCount++;
 
         const insightText =
           fb.editInsight ??
@@ -583,7 +691,7 @@ export async function runOfflineReplay(
         totalObserved: samples.length,
         verbatimAdoptionRate: suggestDenom > 0 ? counts.adoptedVerbatim / suggestDenom : 0,
         avgEditDistance: editDistanceCount > 0 ? editDistanceSum / editDistanceCount : 0,
-        substantiveAgreementRate: suggestDenom > 0 ? substantiveCount / suggestDenom : 0,
+        substantiveAgreementRate: samples.length > 0 ? substantiveCount / samples.length : 0,
         unnecessaryContinuationRate:
           suggestDenom > 0 ? counts.unnecessaryContinuation / suggestDenom : 0,
         overreachSuggestionRate:
@@ -606,6 +714,10 @@ export async function runOfflineReplay(
   if (runnerMode === "offline_heuristic_simulator") {
     notes.push(
       "Executed with offline_heuristic_simulator (no live LLM provider calls); verifiedCacheHitRate is honestly reported as null/unverified.",
+    );
+  } else if (runnerMode === "live_adapter") {
+    notes.push(
+      "Executed with live_adapter on ephemeral read-only branches (TAB_PREDICT_BRANCH=1); verifiedCacheHitRate reflects only real verified provider telemetry.",
     );
   } else {
     notes.push("Executed with custom modelRunner; verifiedCacheHitRate reflects only real verified telemetry.");

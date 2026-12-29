@@ -369,6 +369,13 @@ export function parseAntigravityTranscriptContent(
     }
   }
 
+  const contextWindow =
+    lastUsage?.inputTokens !== undefined &&
+    Number.isFinite(lastUsage.inputTokens) &&
+    lastUsage.inputTokens > 0
+      ? { usedTokens: lastUsage.inputTokens }
+      : undefined;
+
   return {
     agent: "antigravity",
     sessionId,
@@ -379,6 +386,7 @@ export function parseAntigravityTranscriptContent(
     ...(lastRecordId ? { lastRecordId } : {}),
     totalRecordsParsed,
     compacted,
+    ...(contextWindow ? { contextWindow } : {}),
     warnings,
     ...(initialGoal ? { initialGoal } : {}),
     ...(lastStepIndex !== undefined ? { lastStepIndex } : {}),

@@ -441,3 +441,22 @@ export function quotePosixShellArg(value: string): string {
   if (/^[A-Za-z0-9_./:@+-]+$/.test(value)) return value;
   return `"${value.replace(/(["\\$`])/g, "\\$1")}"`;
 }
+
+/**
+ * Quote a shell argument safely across POSIX and Windows (`cmd.exe` / PowerShell).
+ * On Windows (or for explicit Windows drive/UNC paths), preserves backslashes
+ * verbatim and wraps paths containing spaces or shell metacharacters in double quotes.
+ */
+export function quoteShellArg(
+  value: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const isWindowsPath = platform === "win32" || /^[A-Za-z]:\\|^\\\\/.test(value);
+  if (!isWindowsPath) {
+    return quotePosixShellArg(value);
+  }
+  if (/^[A-Za-z0-9_.:\\/@+-]+$/.test(value)) {
+    return value;
+  }
+  return `"${value.replace(/"/g, '\\"')}"`;
+}

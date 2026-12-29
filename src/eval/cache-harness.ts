@@ -737,10 +737,13 @@ export function runCacheAcceptanceHarness(
       `Detected ${volatileViolationCount} volatile leak(s) inside cacheable prefix (max allowed: ${thresholds.maxVolatileViolations}).`,
     );
   }
-  if (
-    warmCacheHitRate !== null &&
-    warmCacheHitRate < thresholds.minWarmCacheHitRate
-  ) {
+  if (warmCacheHitRate === null) {
+    if (thresholds.minWarmCacheHitRate > 0) {
+      failures.push(
+        `No warm cache turns observed (warmCacheHitRate is null); cannot satisfy minWarmCacheHitRate threshold ${(thresholds.minWarmCacheHitRate * 100).toFixed(1)}%.`,
+      );
+    }
+  } else if (warmCacheHitRate < thresholds.minWarmCacheHitRate) {
     failures.push(
       `Warm cache hit rate ${(warmCacheHitRate * 100).toFixed(1)}% is below threshold ${(thresholds.minWarmCacheHitRate * 100).toFixed(1)}%.`,
     );
