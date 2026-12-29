@@ -685,6 +685,20 @@ export class V2GovernanceGate {
     return apply();
   }
 
+  /**
+   * Explicitly activate and persist a sticky `HUMAN_REQUIRED` pause for a session
+   * inside a SQLite transaction (when persistence is configured).
+   */
+  activateHumanRequiredPause(sessionKey: string, record: HumanRequiredPauseRecord): void {
+    if (this.persistence?.runInTransaction) {
+      this.persistence.runInTransaction(() => {
+        this.persistHumanRequiredPause(sessionKey, record);
+      });
+    } else {
+      this.persistHumanRequiredPause(sessionKey, record);
+    }
+  }
+
   private persistHumanRequiredPause(sessionKey: string, record: HumanRequiredPauseRecord): void {
     this.humanPauses.set(sessionKey, record);
     this.persistence?.setHumanRequiredPause?.(sessionKey, record);
@@ -833,14 +847,32 @@ export class V2GovernanceGate {
       // 6. Decision, confidence, deterministic safety gate, and reversible/within-scope kind check
       const pred = request.prediction;
       if (pred.decision === "HUMAN_REQUIRED") {
-        return deny(
-          "decision_human_required",
-          pred.humanRequiredReason ?? "Prediction requires human confirmation (HUMAN_REQUIRED).",
-          {
-            decision: "HUMAN_REQUIRED",
-            safetyGateTriggered: pred.safetyGateTriggered ?? null,
-          },
-        );
+        const reason =
+          pred.humanRequiredReason ?? "Prediction requires human confirmation (HUMAN_REQUIRED).";
+        const triggers: string[] = [
+          pred.safetyGateTriggered
+            ? `safety_gate:${pred.safetyGateTriggered}`
+            : "model_human_required",
+        ];
+        const evidence: string[] = pred.reasoning?.trim() ? [pred.reasoning.trim()] : [];
+        const pauseRecord: HumanRequiredPauseRecord = {
+          agent: request.agent,
+          sessionId: request.sessionId,
+          projectKey: request.projectKey,
+          turnId: request.turnId,
+          reason,
+          triggers,
+          evidence,
+          pausedAt: this.now().toISOString(),
+        };
+        this.activateHumanRequiredPause(sessionKey, pauseRecord);
+        return deny("decision_human_required", reason, {
+          decision: "HUMAN_REQUIRED",
+          pausedForHuman: true,
+          safetyGateTriggered: pred.safetyGateTriggered ?? null,
+          evidence,
+          pauseRecord,
+        });
       }
       if (pred.decision !== "SUGGEST") {
         return deny("decision_not_suggest", `Prediction decision is ${pred.decision}; only SUGGEST may auto-inject.`);
@@ -931,6 +963,25 @@ export class V2GovernanceGate {
       const runCriticalSection = ():
         | { denied: V2GateDeniedDecision }
         | { denied: null; nextCount: number } => {
+        // Re-check sticky HUMAN_REQUIRED pause inside the BEGIN IMMEDIATE transaction
+        // to eliminate TOCTOU races with concurrent workers persisting a pause.
+        const activePauseInTx = this.getHumanRequiredPause(sessionKey);
+        if (activePauseInTx) {
+          return {
+            denied: deny(
+              "human_required_paused",
+              `Session "${sessionKey}" is paused awaiting human intervention (${activePauseInTx.reason}).`,
+              {
+                decision: "HUMAN_REQUIRED",
+                pausedForHuman: true,
+                uncertaintyTriggers: activePauseInTx.triggers as UncertaintyTrigger[],
+                evidence: activePauseInTx.evidence,
+                pauseRecord: activePauseInTx,
+              },
+            ),
+          };
+        }
+
         const sessionState = this.getOrCreateSessionState(sessionKey);
 
         // 8. Max consecutive auto turns cap (default 3)

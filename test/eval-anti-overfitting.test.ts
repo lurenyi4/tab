@@ -281,4 +281,111 @@ describe("eval anti-overfitting failure taxonomy & >=2 tasks gate", () => {
     const parsedBlocked = JSON.parse(blockedOut);
     assert.equal(parsedBlocked.antiOverfittingGate.allowed, false);
   });
+
+  it("P1#7 + P1#8 + P2#3: keys distinct tasks by taskId/sessionId, respects selected replay baselines, and rejects invalid --min-tasks", async () => {
+    // P1#7: Two failing turns inside the SAME session must count as 1 task (NOT >= 2)
+    const sameSessionTaxonomy = analyzeFailureTaxonomy([
+      {
+        sessionId: "sess-single",
+        turnIndex: 1,
+        decision: "SUGGEST",
+        predicted: "Continue refactoring unrelated modules.",
+        actual: "Run the unit tests first.",
+        classification: "different_input",
+        editDistance: 0.9,
+        substantiveAgreement: false,
+      },
+      {
+        sessionId: "sess-single",
+        turnIndex: 3,
+        decision: "SUGGEST",
+        predicted: "Continue refactoring unrelated modules.",
+        actual: "Run the unit tests and typecheck.",
+        classification: "different_input",
+        editDistance: 0.9,
+        substantiveAgreement: false,
+      },
+    ]);
+    assert.equal(sameSessionTaxonomy.systemicClusters.length, 0);
+    assert.equal(sameSessionTaxonomy.isolatedClusters.length, 1);
+    assert.equal(sameSessionTaxonomy.isolatedClusters[0]!.distinctTaskCount, 1);
+    assert.equal(sameSessionTaxonomy.isolatedClusters[0]!.fixEligible, false);
+
+    // Explicit distinct taskId values count as distinct tasks
+    const distinctTaskTaxonomy = analyzeFailureTaxonomy([
+      {
+        taskId: "task-alpha",
+        sessionId: "sess-shared",
+        turnIndex: 1,
+        decision: "SUGGEST",
+        predicted: "Continue.",
+        actual: "Run the unit tests first.",
+        classification: "different_input",
+        editDistance: 0.9,
+        substantiveAgreement: false,
+      },
+      {
+        taskId: "task-beta",
+        sessionId: "sess-shared",
+        turnIndex: 3,
+        decision: "SUGGEST",
+        predicted: "Continue.",
+        actual: "Run the unit tests and typecheck.",
+        classification: "different_input",
+        editDistance: 0.9,
+        substantiveAgreement: false,
+      },
+    ]);
+    assert.equal(distinctTaskTaxonomy.systemicClusters.length, 1);
+    assert.equal(distinctTaskTaxonomy.systemicClusters[0]!.distinctTaskCount, 2);
+
+    // P1#8: runOfflineReplay with only ["session_only"] uses session_only for report.antiOverfitting
+    const tempHome = makeTempDir("tab-anti-overfit-p1-");
+    const env = { ...process.env, TAB_HOME: tempHome };
+    const paths = resolveTabPaths(undefined, env);
+    const db = openTabDatabase(paths.dbPath);
+    try {
+      const historyStore = new HistoryStore(db);
+      const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
+      soulStore.ensureInitialized();
+
+      const report = await runOfflineReplay({
+        historyStore,
+        soulStore,
+        baselines: ["session_only"],
+        samples: [
+          {
+            agent: "claude",
+            sessionId: "s-only-1",
+            projectKey: "proj-1",
+            turnIndex: 1,
+            turnTimestamp: "2026-12-20T10:02:00.000Z",
+            priorTurns: [
+              { turnIndex: 0, role: "user", text: "Fix bug", provenance: "human_direct", timestamp: "2026-12-20T10:00:00.000Z" },
+              { turnIndex: 1, role: "assistant", text: "Updated src/a.ts.", provenance: "unknown", timestamp: "2026-12-20T10:01:00.000Z" },
+            ],
+            actualNextUserInput: "Run the unit tests now.",
+            actualNextProvenance: "human_direct",
+          },
+        ],
+      });
+      assert.equal(report.antiOverfitting.totalEvaluatedSamples, 1);
+      assert.equal(report.baselines.full_branch_soul_history.antiOverfitting.totalEvaluatedSamples, 0);
+    } finally {
+      db.close();
+    }
+
+    // P2#3: CLI rejects --min-tasks 1, --min-tasks 0, --min-tasks abc, and --min-tasks=-2 with exit code 1
+    for (const invalidVal of ["1", "0", "abc", "-2"]) {
+      let errText = "";
+      const code = await runCli(["eval", `--min-tasks=${invalidVal}`], {
+        env,
+        stderr: (s) => {
+          errText += s;
+        },
+      });
+      assert.equal(code, 1, `Expected --min-tasks=${invalidVal} to fail with exit code 1`);
+      assert.ok(errText.includes("Invalid --min-tasks"));
+    }
+  });
 });

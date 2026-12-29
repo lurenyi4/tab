@@ -379,6 +379,32 @@ const CONCRETE_ACTION_VERBS_RE =
   /\b(?:suggest|return|emit|run|check|verify|keep|format|restrict|block|abstain|confirm|inspect|scope|prefer|avoid|require)\b|建议|返回|运行|检查|验证|保持|避免|确认/i;
 
 /**
+ * Count specificity units with normalized CJK weighting so each Han/Kana/Hangul
+ * character is not over-counted as a full English word token.
+ */
+function countSpecificityUnits(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+
+  let units = 0;
+  // Count Latin/alphanumeric words (>= 2 chars) as 1 unit each
+  const latinMatches = trimmed.match(/[a-z0-9_./:-]{2,}/gi);
+  if (latinMatches) {
+    units += latinMatches.length;
+  }
+
+  // Count CJK character runs weighted by ~3 characters per semantic word
+  const cjkRuns = trimmed.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g);
+  if (cjkRuns) {
+    for (const run of cjkRuns) {
+      units += run.length / 3;
+    }
+  }
+
+  return units;
+}
+
+/**
  * Audit `SOUL.md` rules for generic platitude degeneration and compute a
  * deterministic specificity score in `[0, 1]` for each rule.
  */
@@ -409,16 +435,16 @@ export function detectSoulPlatitudes(
       }
     }
 
-    // Compute deterministic specificity score in [0, 1]
-    const triggerTokens = tokenizeForComparison(rule.appliesWhen).length;
-    const judgmentTokens = tokenizeForComparison(rule.judgment).length;
-    const actionTokens = tokenizeForComparison(rule.action).length;
+    // Compute deterministic specificity score in [0, 1] with normalized CJK weighting
+    const triggerUnits = countSpecificityUnits(rule.appliesWhen);
+    const judgmentUnits = countSpecificityUnits(rule.judgment);
+    const actionUnits = countSpecificityUnits(rule.action);
     const hasConcreteVerb = CONCRETE_ACTION_VERBS_RE.test(rule.action);
 
     let score = 0;
-    score += Math.min(0.3, (triggerTokens / 6) * 0.3);
-    score += Math.min(0.25, (judgmentTokens / 7) * 0.25);
-    score += Math.min(0.25, (actionTokens / 7) * 0.25);
+    score += Math.min(0.3, (triggerUnits / 6) * 0.3);
+    score += Math.min(0.25, (judgmentUnits / 7) * 0.25);
+    score += Math.min(0.25, (actionUnits / 7) * 0.25);
     if (hasConcreteVerb) score += 0.2;
 
     // Penalize platitude violations sharply
@@ -485,8 +511,9 @@ function compileRulesToRuntimePack(rules: readonly (SoulRule | StoredSoulRule)[]
 
 /**
  * Default deterministic low-capacity weak-model adapter.
- * Uses `runOfflineHeuristicSimulator` with strictly `session_only` when no SOUL
- * pack is present and `full_branch_soul_history` when a SOUL pack is provided,
+ * Uses a uniform `full_branch_soul_history` simulator code path for all variants
+ * (`baseline_empty`, `platitude_soul`, `candidate_soul`) so score differences
+ * come strictly from `soulPack` content rather than switching baseline modes,
  * with zero extra LLM calls.
  */
 export function defaultWeakModelAdapter(input: {
@@ -494,9 +521,8 @@ export function defaultWeakModelAdapter(input: {
   soulPack: string;
   variant: "baseline_empty" | "platitude_soul" | "candidate_soul";
 }): PredictionResult {
-  const hasSoul = input.soulPack.trim().length > 0;
   return runOfflineHeuristicSimulator({
-    baseline: hasSoul ? "full_branch_soul_history" : "session_only",
+    baseline: "full_branch_soul_history",
     sample: {
       agent: "claude",
       sessionId: `drift_${input.calibrationCase.id}`,

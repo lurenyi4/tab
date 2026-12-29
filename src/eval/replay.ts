@@ -611,13 +611,18 @@ export async function runOfflineReplay(
     notes.push("Executed with custom modelRunner; verifiedCacheHitRate reflects only real verified telemetry.");
   }
 
+  const primaryBaseline: BaselineId = selectedBaselines.has("full_branch_soul_history")
+    ? "full_branch_soul_history"
+    : ([...ALL_BASELINES].reverse().find((b) => selectedBaselines.has(b)) ??
+      "full_branch_soul_history");
+
   return {
     generatedAt: new Date().toISOString(),
     runnerMode,
     leakFreeVerified: true,
     totalSamples: samples.length,
     baselines: baselinesMap,
-    antiOverfitting: baselinesMap.full_branch_soul_history.antiOverfitting,
+    antiOverfitting: baselinesMap[primaryBaseline].antiOverfitting,
     notes,
   };
 }

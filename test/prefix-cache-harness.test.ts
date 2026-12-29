@@ -402,5 +402,113 @@ describe("prefix-cache discipline & accept:cache verification harness", () => {
     );
     const parsedSub = JSON.parse(subOut);
     assert.equal(parsedSub.passed, true);
+    assert.equal(parsedSub.summary.verifiedSamples, 0);
+    assert.equal(parsedSub.summary.unverifiedSamples, parsedSub.summary.turnsEvaluated);
+
+    // 5. P1#4: --require-verified MUST fail CLOSED in offline mode
+    let reqVerOut = "";
+    const reqVerCode = await runCli(["accept", "cache", "--mode", "offline", "--require-verified", "--json"], {
+      env,
+      stdout: (s) => {
+        reqVerOut += s;
+      },
+    });
+    assert.equal(reqVerCode, 1);
+    const reqVerReport = JSON.parse(reqVerOut);
+    assert.equal(reqVerReport.passed, false);
+    assert.equal(reqVerReport.summary.verifiedSamples, 0);
+    assert.ok(reqVerReport.failures.some((f: string) => f.includes("require-verified")));
+  });
+
+  it("P1#5 + P1#6: normalizes additive CacheMetrics/SQLite records + Antigravity cachedWriteTokens and fails closed on 0 warm turns", () => {
+    // Additive CacheMetrics (inputTokens = uncached 200, cachedInputTokens = 800, cacheCreation = 0 => total 1000, hitRate 0.8)
+    const fromCacheMetrics = normalizeProviderCacheUsage({
+      cacheMetrics: {
+        status: "verified_hit",
+        inputTokens: 200,
+        cachedInputTokens: 800,
+        cacheCreationInputTokens: 0,
+        outputTokens: 40,
+        prefixConsistent: true,
+      },
+    });
+    assert.equal(fromCacheMetrics.inputTokens, 1000);
+    assert.equal(fromCacheMetrics.cachedInputTokens, 800);
+    assert.equal(fromCacheMetrics.hitRate, 0.8);
+
+    // Flat SQLite CacheTelemetryRecord (inputTokens = uncached 150, cached = 750, create = 100 => total 1000, hitRate 0.75)
+    const fromFlatDb = normalizeProviderCacheUsage({
+      status: "verified_hit",
+      inputTokens: 150,
+      cachedInputTokens: 750,
+      cacheCreationInputTokens: 100,
+      outputTokens: 30,
+      prefixConsistent: true,
+    });
+    assert.equal(fromFlatDb.inputTokens, 1000);
+    assert.equal(fromFlatDb.hitRate, 0.75);
+
+    // Antigravity cachedWriteTokens extraction
+    const agy = normalizeProviderCacheUsage({
+      agent: "antigravity",
+      usage: {
+        inputTokens: 2000,
+        cachedReadTokens: 1500,
+        cachedWriteTokens: 120,
+        outputTokens: 50,
+      },
+    });
+    assert.equal(agy.cachedInputTokens, 1500);
+    assert.equal(agy.cacheCreationInputTokens, 120);
+    assert.equal(agy.inputTokens, 2000);
+    assert.equal(agy.hitRate, 0.75);
+
+    // P1#6: live_telemetry with ONLY a single cold cache-creation turn (0 warm turns => warmCacheHitRate === null) MUST fail closed
+    const coldOnlyReport = runCacheAcceptanceHarness({
+      mode: "live_telemetry",
+      telemetryPayloads: [
+        {
+          agent: "claude",
+          usage: {
+            input_tokens: 200,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 1800,
+            output_tokens: 40,
+          },
+        },
+      ],
+    });
+    assert.equal(coldOnlyReport.passed, false);
+    assert.equal(coldOnlyReport.summary.warmCacheHitRate, null);
+    assert.ok(coldOnlyReport.failures.some((f) => f.includes("No warm cache turns")));
+  });
+
+  it("P2#1 + P2#2: rewinds UTF-8 shared prefix cleanly for CJK/emoji without U+FFFD and preserves git/history on custom soulPack", () => {
+    // CJK characters sharing first 2 UTF-8 bytes: "一" (E4 B8 80) vs "丁" (E4 B8 81)
+    const cjk = computeSharedBytePrefix("前缀一", "前缀丁");
+    const cjkSlice = Buffer.from("前缀一", "utf8").subarray(0, cjk.sharedBytes).toString("utf8");
+    assert.equal(cjkSlice, "前缀");
+    assert.ok(!cjkSlice.includes("\uFFFD"));
+
+    // 4-byte emoji sharing first 3 UTF-8 bytes: "A😀" (41 F0 9F 98 80) vs "A😁" (41 F0 9F 98 81)
+    const emoji = computeSharedBytePrefix("A😀", "A😁");
+    const emojiSlice = Buffer.from("A😀", "utf8").subarray(0, emoji.sharedBytes).toString("utf8");
+    assert.equal(emojiSlice, "A");
+    assert.ok(!emojiSlice.includes("\uFFFD"));
+
+    const stability = verifyPrefixStability(["前缀一", "前缀丁"]);
+    assert.equal(stability.minSharedPrefixBytes, Buffer.byteLength("前缀", "utf8"));
+
+    // P2#2: custom soulPack still uses realistic multi-turn session with git state and project history
+    const customReport = runCacheAcceptanceHarness({
+      mode: "offline_deterministic",
+      soulPack: "### Testing\n- Run targeted unit tests before finishing.",
+    });
+    assert.equal(customReport.passed, true);
+    assert.equal(customReport.summary.turnsEvaluated, 4);
+    assert.equal(customReport.summary.verifiedSamples, 0);
+    assert.equal(customReport.summary.unverifiedSamples, 4);
+    // Realistic turns have significantly more prompt bytes than stripped minimal turns
+    assert.ok(customReport.turns[0]!.totalPromptBytes > 2000);
   });
 });

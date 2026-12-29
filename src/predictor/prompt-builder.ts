@@ -140,7 +140,28 @@ export function detectVolatilePrefixLeaks(prefix: string): string[] {
 }
 
 /**
- * Compute exact UTF-8 shared byte prefix length between two prompts.
+ * Rewind a UTF-8 byte offset to a valid codepoint boundary so slicing
+ * `buf.subarray(0, offset).toString("utf8")` never splits a multi-byte
+ * CJK/emoji sequence or produces U+FFFD replacement characters.
+ */
+function rewindToUtf8Boundary(buf: Buffer, offset: number): number {
+  let pos = Math.min(Math.max(0, offset), buf.length);
+  if (pos < buf.length && (buf[pos]! & 0xc0) === 0x80) {
+    // pos lands on a UTF-8 continuation byte (0x80..0xBF): rewind past all
+    // preceding continuation bytes AND the incomplete leading byte.
+    while (pos > 0 && (buf[pos - 1]! & 0xc0) === 0x80) {
+      pos--;
+    }
+    if (pos > 0) {
+      pos--;
+    }
+  }
+  return pos;
+}
+
+/**
+ * Compute exact UTF-8 shared byte prefix length between two prompts,
+ * aligned to a valid UTF-8 codepoint boundary.
  */
 export function computeSharedBytePrefix(a: string, b: string): {
   sharedBytes: number;
@@ -155,6 +176,7 @@ export function computeSharedBytePrefix(a: string, b: string): {
   while (shared < minLen && bufA[shared] === bufB[shared]) {
     shared++;
   }
+  shared = rewindToUtf8Boundary(bufA, shared);
   return {
     sharedBytes: shared,
     aBytes: bufA.length,
@@ -245,8 +267,10 @@ export function verifyPrefixStability(
       ? Number(Math.min(1, effectiveShared / expectedPrefixBytes).toFixed(6))
       : 1;
 
-  const sharedPrefixText = Buffer.from(normalized[0]!.prompt, "utf8")
-    .subarray(0, minSharedPrefixBytes)
+  const firstPromptBuf = Buffer.from(normalized[0]!.prompt, "utf8");
+  const safeSharedBytes = rewindToUtf8Boundary(firstPromptBuf, minSharedPrefixBytes);
+  const sharedPrefixText = firstPromptBuf
+    .subarray(0, safeSharedBytes)
     .toString("utf8");
 
   const volatileViolations: Array<{ turnIndex: number; violations: string[] }> = [];

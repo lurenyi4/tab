@@ -96,6 +96,7 @@ export interface LiveProviderUsageInput {
     cacheWrite?: number;
     /** Antigravity ACP shape */
     cachedReadTokens?: number;
+    cachedWriteTokens?: number;
   };
   /** Flat CacheMetrics fields (e.g. from `PredictionStore.getRecentCacheTelemetry()`). */
   status?: CacheMetrics["status"];
@@ -150,7 +151,9 @@ const DEFAULT_HARNESS_SOUL_PACK = `### Testing & Verification
 ### Code Quality
 - **When:** Fixing a focused defect -> **Judgment:** Value minimal, surgical diffs over opportunistic refactoring -> **Action:** Keep predicted next steps scoped strictly to the immediate task`;
 
-function makeDefaultSessionTurns(): BuiltPredictionSuffix[] {
+function makeDefaultSessionTurns(
+  soulPack: string = DEFAULT_HARNESS_SOUL_PACK,
+): BuiltPredictionSuffix[] {
   const baseTurns: VisibleTurn[] = [
     {
       turnIndex: 0,
@@ -358,7 +361,7 @@ function makeDefaultSessionTurns(): BuiltPredictionSuffix[] {
 
   return turnSnapshots.map((snap) =>
     buildPredictionSuffix({
-      soulPack: DEFAULT_HARNESS_SOUL_PACK,
+      soulPack,
       projectHistorySnippets: snap.history,
       projectKey: "demo-project-0001",
       visibleTurns: [...baseTurns, ...snap.extraTurns],
@@ -397,6 +400,7 @@ export function normalizeProviderCacheUsage(payload: LiveProviderUsageInput): {
     payload.cacheCreationInputTokens ??
     u?.cache_creation_input_tokens ??
     u?.cacheWrite ??
+    u?.cachedWriteTokens ??
     null;
 
   const rawInput =
@@ -424,9 +428,16 @@ export function normalizeProviderCacheUsage(payload: LiveProviderUsageInput): {
     typeof rawInput === "number" &&
     Number.isFinite(rawInput)
   ) {
-    // Distinguish Anthropic/Pi style (rawInput = uncached input, total = rawInput + cacheRead + cacheCreate)
-    // from OpenAI/Codex style (inputTokens already includes cachedInputTokens).
+    // Distinguish additive semantics (tab CacheMetrics / SQLite CacheTelemetryRecord where
+    // `inputTokens` is uncached input per src/core/types.ts:88, plus Anthropic/Pi usage objects)
+    // from inclusive provider usage objects (OpenAI/Codex/Antigravity where `inputTokens`
+    // already includes cached input tokens).
+    const isTabCacheMetrics =
+      cm !== undefined ||
+      (u === undefined &&
+        (payload.inputTokens !== undefined || payload.cachedInputTokens !== undefined));
     const isAdditiveStyle =
+      isTabCacheMetrics ||
       u?.cache_read_input_tokens !== undefined ||
       u?.cacheRead !== undefined ||
       (typeof cacheCreate === "number" && cacheCreate > 0 && rawInput < cacheRead);
@@ -564,10 +575,17 @@ export function runCacheAcceptanceHarness(
         "No verified provider cache telemetry samples found (refusing to assume KV-Cache reuse).",
       );
     }
-    if (
-      warmCacheHitRate !== null &&
-      warmCacheHitRate < thresholds.minWarmCacheHitRate
-    ) {
+    if (warmCacheHitRate === null) {
+      if (thresholds.minWarmCacheHitRate > 0) {
+        failures.push(
+          `No warm cache turns observed (warmCacheHitRate is null); cannot satisfy minWarmCacheHitRate threshold ${(thresholds.minWarmCacheHitRate * 100).toFixed(1)}%.`,
+        );
+      } else if (thresholds.requireVerifiedTelemetry) {
+        failures.push(
+          "Verified warm cache telemetry is required, but 0 warm turns were observed.",
+        );
+      }
+    } else if (warmCacheHitRate < thresholds.minWarmCacheHitRate) {
       failures.push(
         `Warm cache hit rate ${(warmCacheHitRate * 100).toFixed(1)}% is below threshold ${(thresholds.minWarmCacheHitRate * 100).toFixed(1)}%.`,
       );
@@ -605,28 +623,7 @@ export function runCacheAcceptanceHarness(
   // Offline deterministic multi-turn verification
   const builtTurns = options.customTurns
     ? [...options.customTurns]
-    : options.soulPack !== undefined
-      ? makeDefaultSessionTurns().map((t, idx) =>
-          buildPredictionSuffix({
-            soulPack: options.soulPack,
-            projectKey: "demo-project-0001",
-            visibleTurns: [
-              {
-                turnIndex: 0,
-                role: "user",
-                text: `Implement step ${idx + 1} cleanly.`,
-                provenance: "human_direct",
-              },
-              {
-                turnIndex: 1,
-                role: "assistant",
-                text: `Completed step ${idx + 1} edits in src/module-${idx + 1}.ts.`,
-                provenance: "unknown",
-              },
-            ],
-          }),
-        )
-      : makeDefaultSessionTurns();
+    : makeDefaultSessionTurns(options.soulPack ?? DEFAULT_HARNESS_SOUL_PACK);
 
   const stability = verifyPrefixStability(builtTurns);
 
@@ -766,6 +763,12 @@ export function runCacheAcceptanceHarness(
     }
   }
 
+  if (thresholds.requireVerifiedTelemetry) {
+    failures.push(
+      "Verified live provider cache telemetry is required (--require-verified), but offline_deterministic mode uses mock_kv_cache simulation with 0 verified live samples.",
+    );
+  }
+
   return {
     passed: failures.length === 0,
     mode,
@@ -777,8 +780,8 @@ export function runCacheAcceptanceHarness(
       turnsEvaluated: builtTurns.length,
       prefixByteMatchRatio: stability.prefixByteMatchRatio,
       estimatedSharedPrefixTokens: stability.estimatedSharedPrefixTokens,
-      verifiedSamples: builtTurns.length,
-      unverifiedSamples: 0,
+      verifiedSamples: 0,
+      unverifiedSamples: builtTurns.length,
       totalCacheReadTokens,
       totalCacheCreationTokens,
       totalUncachedInputTokens,

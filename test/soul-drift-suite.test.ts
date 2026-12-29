@@ -306,4 +306,40 @@ describe("weak-model SOUL.md drift testing & positive/negative calibration suite
     assert.equal(failReport.passed, false);
     assert.equal(failReport.driftDetected, true);
   });
+
+  it("P1#9 + P2#4: removes artificial baseline advantage for platitude control and normalizes CJK specificity weighting", async () => {
+    // P1#9: baseline_empty and platitude_soul run on the exact same uniform baseline code path,
+    // so PLATITUDE_CONTROL_SOUL_PACK gets zero artificial advantage over baseline_empty.
+    const report = await runSoulDriftEvaluation({
+      candidateRules: HIGH_SPECIFICITY_DISTILLED_RULES,
+    });
+    assert.equal(report.passed, true);
+    assert.equal(
+      report.variants.platitudeSoul.averageCaseScore,
+      report.variants.baselineEmpty.averageCaseScore,
+    );
+    assert.ok(report.liftOverBaseline > 0);
+    assert.ok(report.liftOverPlatitude > 0);
+
+    // P2#4: Short generic Chinese platitude must NOT inflate specificity to 1.0
+    const zhPlatitudeAudit = detectSoulPlatitudes([
+      {
+        id: "zh_short_platitude",
+        section: "correction_style",
+        category: "communication",
+        appliesWhen: "平时交流时",
+        judgment: "保持清晰沟通和礼貌态度",
+        action: "好好回复用户",
+        confidence: 0.7,
+        evidenceCount: 2,
+        evidence: [],
+        projectKeys: [],
+        status: "confirmed",
+        createdAt: "2026-12-20T10:00:00.000Z",
+        updatedAt: "2026-12-20T10:00:00.000Z",
+      },
+    ]);
+    assert.equal(zhPlatitudeAudit.perRule[0]!.isPlatitude, true);
+    assert.ok(zhPlatitudeAudit.perRule[0]!.specificityScore < 0.45);
+  });
 });

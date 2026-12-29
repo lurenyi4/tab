@@ -24,6 +24,8 @@ export type EvalFailureRootCause =
   | "unclassified_one_off";
 
 export interface EvalFailureSampleInput {
+  /** Optional explicit task identifier; defaults to `sessionId` when omitted. */
+  taskId?: string;
   sessionId: string;
   turnIndex: number;
   decision: PredictionDecision;
@@ -207,7 +209,7 @@ export function analyzeFailureTaxonomy(
     if (!isFailedSample(sample)) continue;
     totalFailedSamples++;
     const { rootCause, reason } = classifyFailureRootCause(sample);
-    const taskKey = `${sample.sessionId}#${sample.turnIndex}`;
+    const taskKey = sample.taskId?.trim() || sample.sessionId;
     const list = clusterMap.get(rootCause) ?? [];
     list.push({
       taskKey,

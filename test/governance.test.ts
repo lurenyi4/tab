@@ -256,6 +256,10 @@ describe("governance/v2-gate: V2 opt-in auto-hook injection governance", () => {
     );
     assert.equal(humanReq.allowed, false);
     assert.equal(humanReq.reason, "decision_human_required");
+    assert.equal(humanReq.pausedForHuman, true);
+    assert.ok(humanReq.pauseRecord);
+    // Resume from sticky HUMAN_REQUIRED pause before testing subsequent independent checks on the same session
+    gate.resumeFromHumanPause(buildSessionGateKey("claude", "sess-001"));
 
     // Defense-in-depth: re-runs checkGatedActions even on raw SUGGEST
     const gated = gate.evaluateInjection(

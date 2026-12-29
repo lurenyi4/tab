@@ -95,6 +95,16 @@ async function loadEvalModule() {
   return import("../eval/index.ts");
 }
 
+async function loadGovernanceModule() {
+  suppressSqliteExperimentalWarning();
+  return import("../governance/index.ts");
+}
+
+async function loadPredictorModule() {
+  suppressSqliteExperimentalWarning();
+  return import("../predictor/index.ts");
+}
+
 function formatHelp(): string {
   return `tab-intent v${TAB_CLI_VERSION} — Local-first, KV-Cache-friendly cross-Coding-Agent intent predictor
 
@@ -1258,9 +1268,19 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   const maxSamples = values["max-samples"]
     ? Math.max(1, Number.parseInt(values["max-samples"], 10) || 50)
     : undefined;
-  const minTasksForSystemicFix = values["min-tasks"]
-    ? Math.max(1, Number.parseInt(values["min-tasks"], 10) || 2)
-    : undefined;
+  let minTasksForSystemicFix: number | undefined;
+  if (values["min-tasks"] !== undefined) {
+    const rawMinTasks = values["min-tasks"].trim();
+    const parsedMinTasks = /^\d+$/.test(rawMinTasks) ? Number.parseInt(rawMinTasks, 10) : Number.NaN;
+    if (!Number.isSafeInteger(parsedMinTasks) || parsedMinTasks < 2) {
+      writeErr(
+        io,
+        `Invalid --min-tasks "${values["min-tasks"]}". Expected an integer >= 2.\n`,
+      );
+      return 1;
+    }
+    minTasksForSystemicFix = parsedMinTasks;
+  }
 
   const [
     { openTabDatabase, HistoryStore },
@@ -1625,15 +1645,28 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
     }
 
     if (action === "resume") {
+      const [{ V2GovernanceGate, buildSessionGateKey }, { createPredictionStoreV2Persistence }] =
+        await Promise.all([loadGovernanceModule(), loadPredictorModule()]);
+      const v2Gate = new V2GovernanceGate({
+        persistence: createPredictionStoreV2Persistence(predictionStore),
+      });
+
       if (values.all) {
-        const clearedCount = predictionStore.clearAllHumanRequiredPauses();
+        const clearedCount = predictionStore.transaction(() => {
+          const activePauses = predictionStore.listHumanRequiredPauses();
+          for (const pause of activePauses) {
+            v2Gate.resumeFromHumanPause(buildSessionGateKey(pause.agent, pause.sessionId));
+          }
+          const extraCleared = predictionStore.clearAllHumanRequiredPauses();
+          return activePauses.length + extraCleared;
+        });
         if (values.json) {
           printJson(io, { resumed: true, all: true, clearedCount });
         } else {
           writeOut(
             io,
             clearedCount > 0
-              ? `Cleared ${clearedCount} active HUMAN_REQUIRED pause(s).\n`
+              ? `Cleared ${clearedCount} active HUMAN_REQUIRED pause(s) and reset session circuit breakers.\n`
               : "No active HUMAN_REQUIRED pauses to clear.\n",
           );
         }
@@ -1650,14 +1683,16 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         return 1;
       }
 
-      const cleared = predictionStore.clearHumanRequiredPause(agent, sessionId);
+      const { resumed: cleared } = v2Gate.resumeFromHumanPause(
+        buildSessionGateKey(agent, sessionId),
+      );
       if (values.json) {
         printJson(io, { resumed: cleared, agent, sessionId });
       } else {
         writeOut(
           io,
           cleared
-            ? `Resumed V2 session [${agent}/${sessionId}] from HUMAN_REQUIRED pause.\n`
+            ? `Resumed V2 session [${agent}/${sessionId}] from HUMAN_REQUIRED pause (circuit breakers reset).\n`
             : `No active HUMAN_REQUIRED pause found for [${agent}/${sessionId}].\n`,
         );
       }
