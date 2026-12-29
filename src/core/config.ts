@@ -30,7 +30,6 @@ export interface TabPaths {
   stateDir: string;
   clipboardOwnerPath: string;
   latestSuggestionPath: string;
-  disarmPath: string;
   locksDir: string;
 }
 
@@ -85,7 +84,6 @@ export function resolveTabPaths(
     stateDir,
     clipboardOwnerPath: join(stateDir, "clipboard-owner.json"),
     latestSuggestionPath: join(stateDir, "latest.json"),
-    disarmPath: join(stateDir, "disarm.json"),
     locksDir: join(stateDir, "locks"),
   };
 }
@@ -236,6 +234,17 @@ export function normalizeConfig(raw: unknown): TabConfig {
   if (allowedAgents !== undefined) {
     v2.allowedAgents = allowedAgents;
   }
+  if (
+    isRecord(rawV2.v1ReliabilityOverride) &&
+    rawV2.v1ReliabilityOverride.acknowledged === true &&
+    typeof rawV2.v1ReliabilityOverride.reason === "string" &&
+    rawV2.v1ReliabilityOverride.reason.trim().length > 0
+  ) {
+    v2.v1ReliabilityOverride = {
+      acknowledged: true,
+      reason: rawV2.v1ReliabilityOverride.reason.trim(),
+    };
+  }
 
   return {
     version: 1,
@@ -291,17 +300,17 @@ export function normalizeConfig(raw: unknown): TabConfig {
 }
 
 /**
- * Typed error thrown by `loadConfig` when `config.json` exists but cannot be
- * read or parsed as valid JSON. Prevents silently resetting safety/disarm
- * configuration to defaults on syntax or permission errors.
+ * Typed error thrown when `config.json` exists but cannot be read or parsed.
+ * Callers (especially CLI hooks) must catch this without resetting or
+ * overwriting `config.json` and without enabling V2 auto-continuation.
  */
 export class ConfigLoadError extends Error {
   readonly configPath: string;
-  override readonly cause: unknown;
+  override readonly cause?: unknown;
 
-  constructor(configPath: string, cause: unknown) {
-    const detail = cause instanceof Error ? cause.message : String(cause);
-    super(`Failed to load config from ${configPath}: ${detail}`);
+  constructor(configPath: string, cause?: unknown, message?: string) {
+    const detail = cause instanceof Error ? cause.message : cause ? String(cause) : "unknown error";
+    super(message ?? `Failed to load config at ${configPath}: ${detail}`);
     this.name = "ConfigLoadError";
     this.configPath = configPath;
     this.cause = cause;
@@ -309,21 +318,27 @@ export class ConfigLoadError extends Error {
 }
 
 /**
- * Load `config.json` from `paths.configPath`, returning safe defaults ONLY when
- * the file does not exist (`ENOENT`). Throws `ConfigLoadError` on JSON parse
- * errors or non-`ENOENT` filesystem errors so corrupt configs are never
- * silently reset to defaults.
+ * Load `config.json` from `paths.configPath`.
+ * Returns `createDefaultConfig()` ONLY when the file does not exist (`ENOENT`).
+ * Throws `ConfigLoadError` on corrupt JSON or non-`ENOENT` filesystem errors
+ * without mutating `config.json`.
  */
 export function loadConfig(paths: TabPaths = resolveTabPaths()): TabConfig {
+  let raw: string;
   try {
-    const raw = readFileSync(paths.configPath, "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    return normalizeConfig(parsed);
+    raw = readFileSync(paths.configPath, "utf8");
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === "ENOENT") {
       return createDefaultConfig();
     }
+    throw new ConfigLoadError(paths.configPath, err);
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return normalizeConfig(parsed);
+  } catch (err) {
     throw new ConfigLoadError(paths.configPath, err);
   }
 }

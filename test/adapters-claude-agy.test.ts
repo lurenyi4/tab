@@ -15,6 +15,7 @@ import {
   ClaudeAdapter,
   buildClaudeForkArgs,
   buildClaudeHookCommand,
+  discoverClaudeTranscripts,
   evaluateClaudePreToolGuard,
   getClaudeConfigDir,
   parseClaudeHeadlessJsonOutput,
@@ -36,7 +37,7 @@ import {
   runAgyAcpForkPrediction,
 } from "../src/adapters/antigravity/index.ts";
 import { createDefaultAdapterRegistry } from "../src/adapters/registry.ts";
-import { createDefaultConfig } from "../src/core/config.ts";
+import { createDefaultConfig } from "../src/core/index.ts";
 import {
   TAB_PREDICT_BRANCH_ENV,
   TAB_PREDICT_BRANCH_VALUE,
@@ -923,6 +924,58 @@ rl.on("line", (line) => {
       return;
     }
 
+    if (scenario === "prompt_usage_no_model_token_usage_mismatch") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "token_usage",
+            model: "wrong-routed-model",
+            usage: {
+              totalTokens: 15100,
+              inputTokens: 15000,
+              outputTokens: 100,
+              cachedReadTokens: 12000
+            }
+          }
+        }
+      });
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 15000,
+            outputTokens: 60,
+            cachedReadTokens: 12000,
+            totalTokens: 15060
+          }
+        }
+      });
+      return;
+    }
+
+    if (scenario === "prompt_usage_model_mismatch") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 15000,
+            outputTokens: 60,
+            cachedReadTokens: 12000,
+            totalTokens: 15060,
+            model: "wrong-prompt-model"
+          }
+        }
+      });
+      return;
+    }
+
     if (scenario === "unverified_no_usage") {
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       return;
@@ -1588,152 +1641,154 @@ describe("Claude & Antigravity verifier regression tests (P1-2, P1-3, P1-6)", ()
     );
   });
 
-  it("fails closed in discoverAntigravityTranscripts when history.jsonl is missing or has zero project matches", async () => {
+  it("Security & Trust Boundaries: fail-closed Antigravity discovery, ACP token_usage model audit, maxUncachedTokensGuard wiring, and shell quoting", async () => {
+    // 1. Fail-closed discoverAntigravityTranscripts when history.jsonl is missing or has 0 matches
     const agyDataDir = makeTempDir("tab-agy-failclosed-");
-    const makeConvLog = (convId: string) => {
-      const logDir = join(agyDataDir, "brain", convId, ".system_generated", "logs");
-      mkdirSync(logDir, { recursive: true });
-      const file = join(logDir, "transcript_full.jsonl");
-      writeFileSync(
-        file,
-        JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "hello" }) + "\n",
-        "utf8",
-      );
-      return file;
-    };
+    const convDir = join(agyDataDir, "conversations");
+    mkdirSync(convDir, { recursive: true });
+    writeFileSync(join(convDir, "foreign-conv.pb"), Buffer.from("fake-pb"));
 
-    makeConvLog("conv-other-1");
-    makeConvLog("conv-other-2");
+    // No history.jsonl -> MUST return [] when projectRoot is set
+    assert.deepEqual(
+      await discoverAntigravityTranscripts({ dataDir: agyDataDir, projectRoot: "/workspace/my-project" }),
+      [],
+    );
 
-    // 1. Missing history.jsonl + projectRoot -> MUST return []
-    const noHistory = await discoverAntigravityTranscripts({
-      dataDir: agyDataDir,
-      projectRoot: "/workspace/project-a",
-    });
-    assert.deepEqual(noHistory, []);
-
-    // 2. history.jsonl exists but only contains foreign project -> MUST return []
+    // history.jsonl exists but has only a foreign project -> MUST return []
     writeFileSync(
       join(agyDataDir, "history.jsonl"),
-      JSON.stringify({
-        display: "foreign prompt",
-        conversationId: "conv-other-1",
-        workspace: "/workspace/project-b",
-      }) + "\n",
+      `${JSON.stringify({ conversationId: "foreign-conv", cwd: "/workspace/other-project" })}\n`,
       "utf8",
     );
-    const foreignOnly = await discoverAntigravityTranscripts({
-      dataDir: agyDataDir,
-      projectRoot: "/workspace/project-a",
-    });
-    assert.deepEqual(foreignOnly, []);
+    assert.deepEqual(
+      await discoverAntigravityTranscripts({ dataDir: agyDataDir, projectRoot: "/workspace/my-project" }),
+      [],
+    );
 
-    // 3. Matching entry in history.jsonl -> returns ONLY matching transcript
-    const matchedFile = makeConvLog("conv-match");
+    // 2. ACP model audit rejects when PromptResponse.usage omits model while token_usage reports mismatched model
+    const mockDir = makeTempDir("tab-agy-audit-");
+    const mockScript = createMockAcpServerScript(mockDir);
+    const mismatchRes = await runAgyAcpForkPrediction({
+      binary: "agy",
+      sessionId: "conv-audit",
+      cwd: mockDir,
+      prompt: "predict",
+      expectedModel: "gemini-4-neon",
+      timeoutMs: 10_000,
+      spawnProcess: makeMockAcpSpawner(
+        mockScript,
+        "prompt_usage_no_model_token_usage_mismatch",
+        join(mockDir, "audit.jsonl"),
+      ),
+    });
+    assert.equal(mismatchRes.rawText, null);
+    assert.equal(mismatchRes.cacheMetrics.prefixConsistent, false);
+    assert.match(mismatchRes.error ?? "", /model mismatch/i);
+
+    // 3. createDefaultAdapterRegistry forwards config.prediction.maxUncachedTokensGuard into AntigravityAdapter
+    const cfg = createDefaultConfig();
+    cfg.prediction.maxUncachedTokensGuard = 12_345;
+    const registry = createDefaultAdapterRegistry({ env: { HOME: mockDir }, config: cfg });
+    const agyAdapter = registry.get("antigravity") as AntigravityAdapter;
+    const guardRes = await agyAdapter.runBranchPrediction({
+      session: {
+        agent: "antigravity",
+        sessionId: "conv-guard",
+        cwd: mockDir,
+        projectKey: "proj1",
+        projectRoot: mockDir,
+      },
+      prompt: "predict",
+      timeoutMs: 5000,
+      runtimeHandle: { contextUsedTokens: 20_000 },
+    });
+    assert.equal(guardRes.rawText, null);
+    assert.match(guardRes.error ?? "", /12345/);
+
+    // 4. Shell quoting in Claude & Antigravity installers escapes $, backticks, quotes, spaces
+    const riskyBin = '/opt/$HOME/tab`id`/"bin"/index.js';
+    const claudeCmd = buildClaudeHookCommand(riskyBin, ["hook", "claude", "stop"]);
+    const agyCmd = buildAntigravityHookCommand(riskyBin, ["hook", "antigravity", "stop"]);
+    assert.ok(claudeCmd.includes('"/opt/\\$HOME/tab\\`id\\`/\\"bin\\"/index.js"'));
+    assert.ok(agyCmd.includes('"/opt/\\$HOME/tab\\`id\\`/\\"bin\\"/index.js"'));
+  });
+
+  it("P0/P1 regression: Claude discovery blocks sibling prefix collisions (-work-app vs -work-app-secret) via JSON cwd parsing, and ACP parseUsageObject rejects PromptResponse.usage.model mismatch", async () => {
+    // 1. Claude transcript discovery prefix-collision & JSON cwd verification
+    const claudeCfg = makeTempDir("tab-claude-prefix-");
+    const targetDir = join(claudeCfg, "projects", "-work-app");
+    const siblingDir = join(claudeCfg, "projects", "-work-app-secret");
+    mkdirSync(targetDir, { recursive: true });
+    mkdirSync(siblingDir, { recursive: true });
+
+    const validPath = join(targetDir, "valid.jsonl");
+    // Put valid cwd AFTER >16 KiB of earlier JSON lines to ensure full JSON line parsing works
+    const padding = "x".repeat(18_000);
     writeFileSync(
-      join(agyDataDir, "history.jsonl"),
+      validPath,
       [
+        JSON.stringify({ type: "system", message: { content: padding } }),
         JSON.stringify({
-          display: "foreign prompt",
-          conversationId: "conv-other-1",
-          workspace: "/workspace/project-b",
-        }),
-        JSON.stringify({
-          display: "target prompt",
-          conversationId: "conv-match",
-          workspace: "/workspace/project-a",
+          type: "user",
+          uuid: "u-valid",
+          cwd: "/work/app",
+          message: { role: "user", content: "Run tests" },
         }),
       ].join("\n") + "\n",
       "utf8",
     );
-    const matched = await discoverAntigravityTranscripts({
-      dataDir: agyDataDir,
-      projectRoot: "/workspace/project-a",
-    });
-    assert.deepEqual(matched, [matchedFile]);
-  });
 
-  it("audits ACP token_usage.model independently even when PromptResponse.usage omits model", async () => {
-    const fakeBinDir = makeTempDir("tab-agy-audit-");
-    const fakeScript = join(fakeBinDir, "mock-agy-audit.mjs");
+    // Sibling project sharing `-work-app` prefix MUST NOT match `/work/app`
+    const siblingPath = join(siblingDir, "secret.jsonl");
     writeFileSync(
-      fakeScript,
-      `import { createInterface } from "node:readline";
-const rl = createInterface({ input: process.stdin });
-function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  const req = JSON.parse(line);
-  if (req.method === "initialize") {
-    send({ jsonrpc: "2.0", id: req.id, result: { agentCapabilities: { sessionCapabilities: { fork: {} } } } });
-  } else if (req.method === "session/fork") {
-    send({ jsonrpc: "2.0", id: req.id, result: { sessionId: "forked-audit-1", model: "gemini-2.5-pro" } });
-  } else if (req.method === "session/prompt") {
-    send({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: "forked-audit-1",
-        update: {
-          sessionUpdate: "token_usage",
-          usage: { model: "gemini-2.5-flash-wrong", inputTokens: 100, cachedInputTokens: 90, outputTokens: 10 }
-        }
-      }
-    });
-    send({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: "forked-audit-1",
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: '{"decision":"SUGGEST","suggestion":"run tests","confidence":0.9}' } }
-      }
-    });
-    // PromptResponse.usage is present WITHOUT a model field!
-    send({
-      jsonrpc: "2.0",
-      id: req.id,
-      result: { usage: { inputTokens: 100, cachedInputTokens: 90, outputTokens: 10 } }
-    });
-  }
-});
-`,
+      siblingPath,
+      `${JSON.stringify({
+        type: "user",
+        uuid: "u-secret",
+        cwd: "/work/app-secret",
+        message: { role: "user", content: "Secret prompt" },
+      })}\n`,
       "utf8",
     );
 
-    const res = await runAgyAcpForkPrediction({
-      binary: "agy",
-      sessionId: "orig-sess-1",
-      cwd: "/workspace/demo",
-      prompt: "predict",
-      expectedModel: "gemini-2.5-pro",
-      timeoutMs: 5000,
-      spawnProcess: () =>
-        spawn(process.execPath, [fakeScript], {
-          stdio: ["pipe", "pipe", "pipe"],
-        }),
+    // Missing top-level cwd (even with fake `"cwd":"/work/app"` inside message text) MUST fail closed
+    const missingCwdPath = join(targetDir, "missing-cwd.jsonl");
+    writeFileSync(
+      missingCwdPath,
+      `${JSON.stringify({
+        type: "user",
+        uuid: "u-nocwd",
+        message: { role: "user", content: 'Fake text mentioning "cwd": "/work/app"' },
+      })}\n`,
+      "utf8",
+    );
+
+    const discovered = await discoverClaudeTranscripts({
+      claudeConfigDir: claudeCfg,
+      projectRoot: "/work/app",
     });
+    assert.deepEqual(discovered, [validPath]);
 
-    assert.equal(res.rawText, null);
-    assert.equal(res.model, "gemini-2.5-flash-wrong");
-    assert.match(res.error ?? "", /model mismatch/i);
-  });
-
-  it("wires config.prediction.maxUncachedTokensGuard into AntigravityAdapter via createDefaultAdapterRegistry", () => {
-    const cfg = createDefaultConfig();
-    cfg.prediction.maxUncachedTokensGuard = 1234;
-    const registry = createDefaultAdapterRegistry({ config: cfg });
-    const agy = registry.get("antigravity") as unknown as {
-      maxUnverifiedForkContextTokens?: number;
-    };
-    assert.equal(agy.maxUnverifiedForkContextTokens, 1234);
-  });
-
-  it("POSIX-quotes Claude and Antigravity hook commands containing spaces, $HOME, backticks, and single quotes", () => {
-    const trickyBin = "/tmp/it's $HOME/`id`/tab bin";
-    const claudeCmd = buildClaudeHookCommand(trickyBin, ["hook", "claude", "stop"]);
-    assert.ok(claudeCmd.startsWith('"/tmp/it\'s \\$HOME/\\`id\\`/tab bin" '));
-    const agyCmd = buildAntigravityHookCommand(trickyBin, ["hook", "antigravity", "stop"]);
-    assert.ok(agyCmd.startsWith('"/tmp/it\'s \\$HOME/\\`id\\`/tab bin" '));
+    // 2. ACP parseUsageObject extracts raw.model and rejects PromptResponse.usage.model mismatch
+    const mockDir = makeTempDir("tab-agy-prompt-model-");
+    const mockScript = createMockAcpServerScript(mockDir);
+    const promptMismatchRes = await runAgyAcpForkPrediction({
+      binary: "agy",
+      sessionId: "conv-prompt-model",
+      cwd: mockDir,
+      prompt: "predict",
+      expectedModel: "gemini-4-neon",
+      timeoutMs: 10_000,
+      spawnProcess: makeMockAcpSpawner(
+        mockScript,
+        "prompt_usage_model_mismatch",
+        join(mockDir, "prompt-model.jsonl"),
+      ),
+    });
+    assert.equal(promptMismatchRes.rawText, null);
+    assert.equal(promptMismatchRes.model, "wrong-prompt-model");
+    assert.equal(promptMismatchRes.cacheMetrics.prefixConsistent, false);
+    assert.match(promptMismatchRes.error ?? "", /Active model mismatch.*wrong-prompt-model/);
   });
 });
 

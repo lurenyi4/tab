@@ -184,11 +184,6 @@ function createPredictionStoreV2Persistence(store: PredictionStore): V2StatePers
       if (!parsed) return 0;
       return store.getConsecutiveAutoTurns(parsed.agent, parsed.sessionId);
     },
-    setConsecutiveAutoTurns(sessionKey: string, count: number): void {
-      const parsed = splitSessionGateKey(sessionKey);
-      if (!parsed) return;
-      store.setConsecutiveAutoTurns(parsed.agent, parsed.sessionId, count);
-    },
     getSessionCircuitState(sessionKey: string) {
       const parsed = splitSessionGateKey(sessionKey);
       if (!parsed) {
@@ -200,13 +195,16 @@ function createPredictionStoreV2Persistence(store: PredictionStore): V2StatePers
       }
       return store.getSessionCircuitState(parsed.agent, parsed.sessionId);
     },
-    setSessionCircuitState(sessionKey: string, state) {
+    setSessionCircuitState(sessionKey, state): void {
       const parsed = splitSessionGateKey(sessionKey);
       if (!parsed) return;
       store.setSessionCircuitState(parsed.agent, parsed.sessionId, state);
     },
     loadDisarmedScopes(): DisarmedScope[] {
       return store.listDisarmedScopes();
+    },
+    runInTransaction<T>(fn: () => T): T {
+      return store.transaction(fn);
     },
   };
 }
@@ -265,7 +263,6 @@ export class TabOrchestrator {
   private readonly now: () => Date;
   private readonly activeSlots = new Map<string, SessionSlot>();
   private generationCounter = 0;
-  private predictionSequenceCounter = 0;
 
   constructor(options: TabOrchestratorOptions) {
     this.registry = options.registry;
@@ -322,7 +319,11 @@ export class TabOrchestrator {
       existing.controller.abort();
     }
     this.activeSlots.delete(key);
-    this.predictionStore.supersedeSessionLease(agent, sessionId, this.now());
+    try {
+      this.predictionStore.supersedeSessionLease(agent, sessionId);
+    } catch {
+      // Best-effort if DB is already closed
+    }
   }
 
   /** Handle a normalized host `StopEventContext` end-to-end. */
@@ -402,7 +403,7 @@ export class TabOrchestrator {
       return this.makeSkippedResult("tab_disabled");
     }
 
-    // Acquire single-slot latest-wins per-session AbortController AND durable SQLite lease.
+    // Acquire single-slot latest-wins per-session AbortController + cross-process SQLite lease.
     const slotKey = buildSessionGateKey(sessionInput.agent, sessionInput.sessionId);
     const prevSlot = this.activeSlots.get(slotKey);
     if (prevSlot && !prevSlot.controller.signal.aborted) {
@@ -412,12 +413,13 @@ export class TabOrchestrator {
     const controller = new AbortController();
     this.activeSlots.set(slotKey, { generation, controller });
 
-    const leaseTtlMs = Math.max(15_000, this.config.prediction.timeoutMs + 15_000);
-    const lease = this.predictionStore.acquireSessionLease(
+    const startedMs = this.now().getTime();
+    const leaseTtlMs = Math.max(this.config.prediction.timeoutMs + 15_000, 30_000);
+    const sessionLease = this.predictionStore.acquireSessionLease(
       sessionInput.agent,
       sessionInput.sessionId,
       leaseTtlMs,
-      this.now(),
+      { nowMs: startedMs },
     );
 
     const onExternalAbort = (): void => {
@@ -438,17 +440,16 @@ export class TabOrchestrator {
       if (current === undefined || current.generation !== generation) {
         return false;
       }
-      return this.predictionStore.isSessionLeaseActive(
+      return this.predictionStore.isSessionLeaseCurrent(
         sessionInput.agent,
         sessionInput.sessionId,
-        lease.leaseToken,
-        this.now(),
+        sessionLease.leaseToken,
+        this.now().getTime(),
       );
     };
 
     const session: SessionRef = { ...sessionInput };
-    const startedMs = this.now().getTime();
-    const predictionSequence = ++this.predictionSequenceCounter;
+    const predictionSequence = this.predictionStore.nextPredictionSequence();
 
     try {
       // 1. Freeze pre-prediction session fingerprint & content-free clipboard state
@@ -655,8 +656,8 @@ export class TabOrchestrator {
         ? collectObjectiveProjectState(session.cwd)
         : null;
 
-      // 4. Build KV-Cache-friendly Form A suffix (passing visibleTurns so native-fork
-      // branches automatically enforce COMPACT_NATIVE_BRANCH_DIALOGUE_TOKENS = 768)
+      // 4. Build KV-Cache-friendly Form A suffix
+      // Pass `visibleTurns` directly so native-fork branches apply COMPACT_NATIVE_BRANCH_DIALOGUE_TOKENS (768).
       const suffix = buildPredictionSuffix({
         soulPack: soulPackResult.text || null,
         soulMaxTokens: this.config.prediction.soulMaxTokens,
@@ -775,8 +776,13 @@ export class TabOrchestrator {
       let stopHookDecision: StopHookDecision = { mode: "v1_observe" };
 
       if (parsed.decision === "SUGGEST" && parsed.suggestion) {
-        // 8a. Optional V2 opt-in auto-hook injection check (strictly off by default)
-        if (options.syncV2 === true && this.config.v2.enabled === true) {
+        // 8a. Optional V2 opt-in auto-hook injection check (strictly off by default
+        // and disabled for adapters that do not support synchronous V2 continuation inject)
+        if (
+          options.syncV2 === true &&
+          this.config.v2.enabled === true &&
+          adapter.capabilities.supportsV2ContinuationInject === true
+        ) {
           const metrics = this.predictionStore.computeEvaluationMetrics();
           const turnId = session.turnId ?? fingerprintBefore ?? predictionId;
           v2Decision = this.v2Gate.evaluateInjection({
@@ -789,7 +795,8 @@ export class TabOrchestrator {
             predictionId,
             prediction: parsed,
             evaluationMetrics: metrics,
-            v1ReliabilityOverride: options.v1ReliabilityOverride,
+            v1ReliabilityOverride:
+              options.v1ReliabilityOverride ?? this.config.v2.v1ReliabilityOverride,
             extraDisarmedScopes: options.extraDisarmedScopes,
             sessionMutated: false,
             stopHookActive: options.stopHookActive,
@@ -915,11 +922,15 @@ export class TabOrchestrator {
       if (current && current.generation === generation) {
         this.activeSlots.delete(slotKey);
       }
-      this.predictionStore.releaseSessionLease(
-        sessionInput.agent,
-        sessionInput.sessionId,
-        lease.leaseToken,
-      );
+      try {
+        this.predictionStore.releaseSessionLease(
+          sessionInput.agent,
+          sessionInput.sessionId,
+          sessionLease.leaseToken,
+        );
+      } catch {
+        // Best-effort lease release on shutdown
+      }
     }
   }
 

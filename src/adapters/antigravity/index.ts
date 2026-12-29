@@ -436,7 +436,11 @@ export class AntigravityAdapter implements AgentAdapter {
     transcriptPath: string,
     options?: TranscriptParseOptions,
   ): Promise<AntigravityTranscriptParseResult> {
-    return await parseAntigravityTranscript(transcriptPath, options);
+    return await parseAntigravityTranscript(transcriptPath, {
+      ...options,
+      ...(this.dataDir ? { dataDir: this.dataDir } : {}),
+      env: this.env,
+    });
   }
 
   async discoverTranscripts(options?: { projectRoot?: string; limit?: number }): Promise<string[]> {

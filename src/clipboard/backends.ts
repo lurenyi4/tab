@@ -107,6 +107,31 @@ function defaultHasCommand(command: string, env: NodeJS.ProcessEnv): boolean {
   return false;
 }
 
+export function isLinuxProcOwnerAlive(
+  pid: number,
+  expectedCommand: string,
+  readProcFile: (path: string) => string = (path) => readFileSync(path, "utf8"),
+): boolean {
+  try {
+    const stat = readProcFile(`/proc/${pid}/stat`);
+    const closeParen = stat.lastIndexOf(")");
+    if (closeParen !== -1) {
+      const stateChar = stat.slice(closeParen + 1).trim().charAt(0);
+      if (stateChar === "Z" || stateChar === "X" || stateChar === "x") {
+        return false;
+      }
+    }
+    const cmdline = readProcFile(`/proc/${pid}/cmdline`);
+    if (!cmdline || !cmdline.includes(expectedCommand)) {
+      return false;
+    }
+    return true;
+  } catch {
+    // Fail closed on EACCES, ENOENT, or unreadable procfs (e.g. zombie or reused PID).
+    return false;
+  }
+}
+
 function defaultIsOwnerProcessAlive(pid: number, expectedCommand: string): boolean {
   if (!Number.isInteger(pid) || pid <= 1) return false;
   try {
@@ -115,16 +140,10 @@ function defaultIsOwnerProcessAlive(pid: number, expectedCommand: string): boole
     return false;
   }
 
-  // On Linux, verify `/proc/<pid>/cmdline` to guard against PID reuse.
+  // On Linux, strictly verify `/proc/<pid>/stat` (not zombie) and `/proc/<pid>/cmdline`
+  // to guard against zombies and PID reuse. Fail closed on EACCES or empty cmdline.
   if (process.platform === "linux") {
-    try {
-      const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8");
-      if (cmdline && !cmdline.includes(expectedCommand)) {
-        return false;
-      }
-    } catch {
-      // If procfs is unavailable, liveness signal check above is our best signal.
-    }
+    return isLinuxProcOwnerAlive(pid, expectedCommand);
   }
   return true;
 }
@@ -136,9 +155,16 @@ function runDetachedWriteCommand(
 ): Promise<CommandExecResult> {
   return new Promise((resolve) => {
     let settled = false;
+    let exited = false;
+    let stdinDone = false;
+    let exitCode: number | null = null;
+    let exitSignal: NodeJS.Signals | null = null;
+    let settleTimer: NodeJS.Timeout | undefined;
+
     const finish = (result: CommandExecResult): void => {
       if (settled) return;
       settled = true;
+      if (settleTimer) clearTimeout(settleTimer);
       resolve(result);
     };
 
@@ -161,6 +187,30 @@ function runDetachedWriteCommand(
       }, options.timeoutMs ?? 1500);
       timer.unref?.();
 
+      child.once("exit", (code, signal) => {
+        exited = true;
+        exitCode = code;
+        exitSignal = signal;
+        if (code !== 0 || signal !== null) {
+          clearTimeout(timer);
+          finish({
+            ok: false,
+            exitCode: code,
+            stdout: "",
+            pid: child.pid,
+            errorMessage:
+              signal !== null
+                ? `${command} terminated by signal ${signal}`
+                : `${command} exited immediately with status ${code}`,
+          });
+          return;
+        }
+        if (stdinDone) {
+          clearTimeout(timer);
+          finish({ ok: true, exitCode: 0, stdout: "", pid: child.pid });
+        }
+      });
+
       child.once("error", (err: NodeJS.ErrnoException) => {
         clearTimeout(timer);
         finish({
@@ -172,12 +222,52 @@ function runDetachedWriteCommand(
         });
       });
 
+      const resolveAfterLivenessCheck = (): void => {
+        stdinDone = true;
+        if (exited) {
+          clearTimeout(timer);
+          if (exitCode !== 0 || exitSignal !== null) {
+            finish({
+              ok: false,
+              exitCode,
+              stdout: "",
+              pid: child.pid,
+              errorMessage:
+                exitSignal !== null
+                  ? `${command} terminated by signal ${exitSignal}`
+                  : `${command} exited immediately with status ${exitCode}`,
+            });
+            return;
+          }
+          finish({ ok: true, exitCode: 0, stdout: "", pid: child.pid });
+          return;
+        }
+        // Brief ref'd settle window to catch immediate non-zero exits (e.g. invalid DISPLAY / no compositor)
+        // before detaching and reporting `{ ok: true }`.
+        settleTimer = setTimeout(() => {
+          clearTimeout(timer);
+          if (exited && (exitCode !== 0 || exitSignal !== null)) {
+            finish({
+              ok: false,
+              exitCode,
+              stdout: "",
+              pid: child.pid,
+              errorMessage:
+                exitSignal !== null
+                  ? `${command} terminated by signal ${exitSignal}`
+                  : `${command} exited immediately with status ${exitCode}`,
+            });
+            return;
+          }
+          child.unref();
+          finish({ ok: true, exitCode: 0, stdout: "", pid: child.pid });
+        }, 30);
+      };
+
       child.once("spawn", () => {
         const stdin = child.stdin;
         if (!stdin) {
-          clearTimeout(timer);
-          child.unref();
-          finish({ ok: true, exitCode: 0, stdout: "", pid: child.pid });
+          resolveAfterLivenessCheck();
           return;
         }
 
@@ -194,9 +284,7 @@ function runDetachedWriteCommand(
         });
 
         stdin.end(options.input ?? "", "utf8", () => {
-          clearTimeout(timer);
-          child.unref();
-          finish({ ok: true, exitCode: 0, stdout: "", pid: child.pid });
+          resolveAfterLivenessCheck();
         });
       });
     } catch (err) {
@@ -535,8 +623,8 @@ export async function writeToClipboardBackend(
         ["-selection", "clipboard", "-i", "-quiet"],
         {
           input: text,
-          // Detached foreground mode keeps the selection owner PID observable while
-          // ignoring stdout/stderr so Node never hangs waiting on pipe EOF.
+          // Run detached in foreground (`-quiet`) with stdio ignored so Node never hangs
+          // AND we record `ownerPid` to detect when another X11 app claims the selection.
           stdio: "ignore_outputs",
           detached: true,
           timeoutMs: 1500,
@@ -554,6 +642,8 @@ export async function writeToClipboardBackend(
         ["--clipboard", "--input", "--nodetach"],
         {
           input: text,
+          // Run detached in foreground (`--nodetach`) with stdio ignored so `ownerPid`
+          // tracks X11 selection ownership cleanly.
           stdio: "ignore_outputs",
           detached: true,
           timeoutMs: 1500,

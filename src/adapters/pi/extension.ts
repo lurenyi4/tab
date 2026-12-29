@@ -1153,6 +1153,9 @@ export default function tabPiExtension(
 
     try {
       const decision = await activeV2Gate(rawEvent, ctx, handle);
+      if (mutationController.signal.aborted) {
+        return undefined;
+      }
       if (!decision.approved || !decision.prompt || !decision.prompt.trim()) {
         return undefined;
       }

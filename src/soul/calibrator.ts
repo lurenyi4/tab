@@ -418,7 +418,7 @@ export class SoulCalibrator {
       const turnKey = `${ref.agent}:${ref.sessionId}:${sha256(rawTurnText.trim())}`;
       if (seenTurns.has(turnKey)) return;
 
-      const refKey = ref.evidenceKey ?? `${ref.agent}:${ref.sessionId}#${ref.messageIndex}`;
+      const refKey = `${ref.agent}:${ref.sessionId}#${ref.messageIndex}`;
       if (!bucket.has(refKey)) {
         seenTurns.add(turnKey);
         bucket.set(refKey, ref);
@@ -450,7 +450,11 @@ export class SoulCalibrator {
     }
 
     // 2. Scan calibration edit deltas (ONLY `adopted_edited` or `different_input` — NEVER `adopted_verbatim`!)
-    // Use an immutable key derived from `cal.id` so new calibrations never shift prior evidence keys.
+    // Use an immutable numeric key derived from `cal.id` so inserting new calibrations
+    // never shifts prior evidence keys or creates duplicate evidence / soul_revisions.
+    const stableCalibrationMessageIndex = (calId: string): number =>
+      1_000_000 + (Number.parseInt(sha256(`cal:${calId}`).slice(0, 8), 16) % 1_000_000_000);
+
     for (const cal of calibrations) {
       if (
         cal.classification === "adopted_verbatim" ||
@@ -465,7 +469,7 @@ export class SoulCalibrator {
         continue;
       }
 
-      const calEvidenceKey = `cal:${cal.id}`;
+      const calMessageIndex = stableCalibrationMessageIndex(cal.id);
       for (const tpl of SIGNAL_TEMPLATES) {
         const insightMatch =
           Boolean(tpl.editInsightPrefix && cal.editInsight?.startsWith(tpl.editInsightPrefix));
@@ -475,8 +479,7 @@ export class SoulCalibrator {
             {
               agent: cal.agent,
               sessionId: cal.sessionId,
-              messageIndex: 0,
-              evidenceKey: calEvidenceKey,
+              messageIndex: calMessageIndex,
               projectKey: cal.projectKey,
               timestamp: cal.recordedAt,
               excerpt: cal.actualUserText.slice(0, 140),
@@ -511,10 +514,12 @@ export class SoulCalibrator {
       // Skip redundant write if rule already has identical evidence set
       const existing = this.soulStore.getRule(tpl.id);
       if (existing && existing.evidenceCount >= evidence.length) {
-        const keyOf = (e: EvidenceRef): string =>
-          e.evidenceKey ?? `${e.agent}:${e.sessionId}#${e.messageIndex}`;
-        const existingKeys = new Set(existing.evidence.map(keyOf));
-        const allPresent = evidence.every((e) => existingKeys.has(keyOf(e)));
+        const existingKeys = new Set(
+          existing.evidence.map((e) => `${e.agent}:${e.sessionId}#${e.messageIndex}`),
+        );
+        const allPresent = evidence.every((e) =>
+          existingKeys.has(`${e.agent}:${e.sessionId}#${e.messageIndex}`),
+        );
         if (allPresent) continue;
       }
 

@@ -302,7 +302,7 @@ const MIGRATIONS: readonly Migration[] = [
   },
   {
     version: 2,
-    name: "session_leases_soul_clipboard_telemetry_unique",
+    name: "session_leases_soul_state_clipboard_owner_and_unique_telemetry",
     sql: `
       CREATE TABLE IF NOT EXISTS session_leases (
         agent TEXT NOT NULL,
@@ -315,22 +315,20 @@ const MIGRATIONS: readonly Migration[] = [
         PRIMARY KEY (agent, session_id)
       );
 
+      CREATE INDEX IF NOT EXISTS idx_session_leases_expires
+        ON session_leases(expires_at);
+
       CREATE TABLE IF NOT EXISTS soul_state (
-        state_key TEXT PRIMARY KEY,
+        id INTEGER PRIMARY KEY CHECK (id = 1),
         revision INTEGER NOT NULL,
         rules_json TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS clipboard_ownership (
-        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
-        backend TEXT NOT NULL,
-        token TEXT,
-        owner_pid INTEGER,
-        prediction_id TEXT,
-        written_at_ms INTEGER NOT NULL,
-        prediction_timestamp_ms INTEGER NOT NULL,
-        prediction_sequence INTEGER
+      CREATE TABLE IF NOT EXISTS clipboard_owner (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        state_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
 
       DELETE FROM cache_telemetry
@@ -338,8 +336,7 @@ const MIGRATIONS: readonly Migration[] = [
         SELECT MAX(id) FROM cache_telemetry GROUP BY prediction_id
       );
 
-      DROP INDEX IF EXISTS idx_cache_telemetry_prediction;
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_cache_telemetry_prediction_unique
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cache_telemetry_prediction_id
         ON cache_telemetry(prediction_id);
     `,
   },
@@ -349,7 +346,7 @@ export class TabDatabase {
   readonly path: string;
   readonly db: DatabaseSync;
   private closed = false;
-  private txDepth = 0;
+  private transactionDepth = 0;
 
   constructor(dbPath: string = resolveTabPaths().dbPath) {
     this.path = dbPath;
@@ -357,6 +354,7 @@ export class TabDatabase {
       mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
     }
     this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     if (dbPath !== ":memory:") {
       try {
         chmodSync(dbPath, 0o600);
@@ -366,35 +364,34 @@ export class TabDatabase {
       this.db.exec("PRAGMA journal_mode = WAL;");
       this.db.exec("PRAGMA synchronous = NORMAL;");
     }
-    this.db.exec("PRAGMA busy_timeout = 3000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrate();
   }
 
   private migrate(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        version INTEGER PRIMARY KEY,
-        name TEXT NOT NULL,
-        applied_at TEXT NOT NULL
+    this.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          version INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          applied_at TEXT NOT NULL
+        );
+      `);
+
+      const appliedRows = this.all<{ version: number }>(
+        "SELECT version FROM schema_migrations ORDER BY version ASC",
       );
-    `);
+      const applied = new Set<number>(appliedRows.map((r) => r.version));
 
-    const appliedRows = this.all<{ version: number }>(
-      "SELECT version FROM schema_migrations ORDER BY version ASC",
-    );
-    const applied = new Set<number>(appliedRows.map((r) => r.version));
-
-    for (const migration of MIGRATIONS) {
-      if (applied.has(migration.version)) continue;
-      this.transaction(() => {
+      for (const migration of MIGRATIONS) {
+        if (applied.has(migration.version)) continue;
         this.db.exec(migration.sql);
         this.run(
           "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
           [migration.version, migration.name, new Date().toISOString()],
         );
-      });
-    }
+      }
+    });
   }
 
   getSchemaVersion(): number {
@@ -432,42 +429,35 @@ export class TabDatabase {
   }
 
   transaction<T>(fn: () => T): T {
-    if (this.txDepth > 0) {
-      const savepoint = `tab_sp_${this.txDepth}`;
-      this.db.exec(`SAVEPOINT ${savepoint}`);
-      this.txDepth += 1;
-      try {
-        const value = fn();
-        this.txDepth -= 1;
-        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
-        return value;
-      } catch (err) {
-        this.txDepth -= 1;
-        try {
-          this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
-          this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
-        } catch {
-          // Ignore rollback failure when transaction is already aborted
-        }
-        throw err;
-      }
+    const depth = this.transactionDepth;
+    if (depth === 0) {
+      this.db.exec("BEGIN IMMEDIATE");
+    } else {
+      this.db.exec(`SAVEPOINT tab_sp_${depth}`);
     }
-
-    this.db.exec("BEGIN IMMEDIATE");
-    this.txDepth = 1;
+    this.transactionDepth += 1;
     try {
       const value = fn();
-      this.txDepth = 0;
-      this.db.exec("COMMIT");
+      if (depth === 0) {
+        this.db.exec("COMMIT");
+      } else {
+        this.db.exec(`RELEASE SAVEPOINT tab_sp_${depth}`);
+      }
       return value;
     } catch (err) {
-      this.txDepth = 0;
       try {
-        this.db.exec("ROLLBACK");
+        if (depth === 0) {
+          this.db.exec("ROLLBACK");
+        } else {
+          this.db.exec(`ROLLBACK TO SAVEPOINT tab_sp_${depth}`);
+          this.db.exec(`RELEASE SAVEPOINT tab_sp_${depth}`);
+        }
       } catch {
         // Ignore rollback failure when transaction is already aborted
       }
       throw err;
+    } finally {
+      this.transactionDepth = depth;
     }
   }
 

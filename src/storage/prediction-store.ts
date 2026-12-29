@@ -26,22 +26,6 @@ import {
 import type { TabDatabase } from "./db.ts";
 import { HistoryStore } from "./history-store.ts";
 
-export interface PersistedSessionCircuitState {
-  consecutiveAutoTurns: number;
-  recentSuggestionHashes: string[];
-  lastProgressFingerprint: string | null;
-}
-
-export interface SessionLease {
-  agent: AgentId;
-  sessionId: string;
-  generation: number;
-  ownerPid: number;
-  leaseToken: string;
-  acquiredAt: string;
-  expiresAt: string;
-}
-
 interface RawPredictionRow extends Record<string, unknown> {
   id: string;
   agent: string;
@@ -834,7 +818,14 @@ export class PredictionStore {
     return row !== null;
   }
 
-  getSessionCircuitState(agent: AgentId, sessionId: string): PersistedSessionCircuitState {
+  getSessionCircuitState(
+    agent: AgentId,
+    sessionId: string,
+  ): {
+    consecutiveAutoTurns: number;
+    recentSuggestionHashes: string[];
+    lastProgressFingerprint: string | null;
+  } {
     const key = `counter:${agent}:${sessionId}`;
     const row = this.db.get<{ payload_json: string }>(
       "SELECT payload_json FROM v2_state WHERE state_key = ?",
@@ -853,35 +844,51 @@ export class PredictionStore {
       recentSuggestionHashes?: unknown;
       lastProgressFingerprint?: unknown;
     }>(row.payload_json);
-    const consecutiveAutoTurns =
+    const count =
       typeof parsed?.consecutiveAutoTurns === "number"
         ? parsed.consecutiveAutoTurns
         : typeof parsed?.count === "number"
           ? parsed.count
           : 0;
-    const recentSuggestionHashes = Array.isArray(parsed?.recentSuggestionHashes)
+    const hashes = Array.isArray(parsed?.recentSuggestionHashes)
       ? parsed.recentSuggestionHashes.filter((h): h is string => typeof h === "string" && h.length > 0)
       : [];
-    const lastProgressFingerprint =
-      typeof parsed?.lastProgressFingerprint === "string" ? parsed.lastProgressFingerprint : null;
+    const fingerprint =
+      typeof parsed?.lastProgressFingerprint === "string" && parsed.lastProgressFingerprint.length > 0
+        ? parsed.lastProgressFingerprint
+        : null;
     return {
-      consecutiveAutoTurns,
-      recentSuggestionHashes,
-      lastProgressFingerprint,
+      consecutiveAutoTurns: Math.max(0, Math.floor(count)),
+      recentSuggestionHashes: hashes,
+      lastProgressFingerprint: fingerprint,
     };
   }
 
   setSessionCircuitState(
     agent: AgentId,
     sessionId: string,
-    state: PersistedSessionCircuitState,
+    state: {
+      consecutiveAutoTurns: number;
+      recentSuggestionHashes: readonly string[];
+      lastProgressFingerprint: string | null;
+    },
   ): void {
     const key = `counter:${agent}:${sessionId}`;
+    const normalizedCount = Math.max(0, Math.floor(state.consecutiveAutoTurns));
+    const uniqueHashes = Array.from(new Set(state.recentSuggestionHashes)).slice(-32);
+    const payload = {
+      agent,
+      sessionId,
+      count: normalizedCount,
+      consecutiveAutoTurns: normalizedCount,
+      recentSuggestionHashes: uniqueHashes,
+      lastProgressFingerprint: state.lastProgressFingerprint ?? null,
+    };
     this.db.transaction(() => {
       if (
-        state.consecutiveAutoTurns <= 0 &&
-        state.recentSuggestionHashes.length === 0 &&
-        state.lastProgressFingerprint === null
+        normalizedCount === 0 &&
+        uniqueHashes.length === 0 &&
+        payload.lastProgressFingerprint === null
       ) {
         this.db.run("DELETE FROM v2_state WHERE state_key = ?", [key]);
         return;
@@ -889,18 +896,7 @@ export class PredictionStore {
       this.db.run(
         `INSERT OR REPLACE INTO v2_state (state_key, kind, payload_json, updated_at)
          VALUES (?, 'session_counter', ?, ?)`,
-        [
-          key,
-          JSON.stringify({
-            agent,
-            sessionId,
-            count: state.consecutiveAutoTurns,
-            consecutiveAutoTurns: state.consecutiveAutoTurns,
-            recentSuggestionHashes: state.recentSuggestionHashes.slice(-32),
-            lastProgressFingerprint: state.lastProgressFingerprint,
-          }),
-          new Date().toISOString(),
-        ],
+        [key, JSON.stringify(payload), new Date().toISOString()],
       );
     });
   }
@@ -909,33 +905,27 @@ export class PredictionStore {
     return this.getSessionCircuitState(agent, sessionId).consecutiveAutoTurns;
   }
 
-  setConsecutiveAutoTurns(agent: AgentId, sessionId: string, count: number): void {
-    this.db.transaction(() => {
-      const current = this.getSessionCircuitState(agent, sessionId);
-      const nextCount = Math.max(0, Math.floor(count));
-      if (nextCount === 0) {
-        this.setSessionCircuitState(agent, sessionId, {
-          consecutiveAutoTurns: 0,
-          recentSuggestionHashes: [],
-          lastProgressFingerprint: null,
-        });
-        return;
-      }
-      this.setSessionCircuitState(agent, sessionId, {
-        ...current,
-        consecutiveAutoTurns: nextCount,
-      });
-    });
-  }
-
   incrementConsecutiveAutoTurns(agent: AgentId, sessionId: string): number {
+    const key = `counter:${agent}:${sessionId}`;
     return this.db.transaction(() => {
       const current = this.getSessionCircuitState(agent, sessionId);
       const next = current.consecutiveAutoTurns + 1;
-      this.setSessionCircuitState(agent, sessionId, {
-        ...current,
-        consecutiveAutoTurns: next,
-      });
+      this.db.run(
+        `INSERT OR REPLACE INTO v2_state (state_key, kind, payload_json, updated_at)
+         VALUES (?, 'session_counter', ?, ?)`,
+        [
+          key,
+          JSON.stringify({
+            agent,
+            sessionId,
+            count: next,
+            consecutiveAutoTurns: next,
+            recentSuggestionHashes: current.recentSuggestionHashes,
+            lastProgressFingerprint: current.lastProgressFingerprint,
+          }),
+          new Date().toISOString(),
+        ],
+      );
       return next;
     });
   }
@@ -946,20 +936,29 @@ export class PredictionStore {
   }
 
   // -------------------------------------------------------------------------
-  // Cross-Process Session Leases (single-flight latest-wins across OS workers)
+  // Cross-Process Session Leases (superseding stale detached hook workers)
   // -------------------------------------------------------------------------
 
   acquireSessionLease(
     agent: AgentId,
     sessionId: string,
-    ttlMs = 45_000,
-    now: Date = new Date(),
-  ): SessionLease {
-    const safeTtl = Math.max(1_000, Math.floor(ttlMs));
-    const acquiredAt = now.toISOString();
-    const expiresAt = new Date(now.getTime() + safeTtl).toISOString();
+    ttlMs: number,
+    options: { ownerPid?: number; nowMs?: number } = {},
+  ): {
+    agent: AgentId;
+    sessionId: string;
+    generation: number;
+    ownerPid: number;
+    leaseToken: string;
+    acquiredAt: string;
+    expiresAt: string;
+  } {
+    const nowMs = options.nowMs ?? Date.now();
+    const boundedTtl = Math.max(1_000, Math.min(300_000, Math.floor(ttlMs)));
+    const acquiredAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + boundedTtl).toISOString();
+    const ownerPid = options.ownerPid ?? process.pid;
     const leaseToken = randomUUID();
-    const ownerPid = process.pid;
 
     return this.db.transaction(() => {
       const existing = this.db.get<{ generation: number }>(
@@ -968,14 +967,9 @@ export class PredictionStore {
       );
       const generation = (existing?.generation ?? 0) + 1;
       this.db.run(
-        `INSERT INTO session_leases (agent, session_id, generation, owner_pid, lease_token, acquired_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(agent, session_id) DO UPDATE SET
-           generation = excluded.generation,
-           owner_pid = excluded.owner_pid,
-           lease_token = excluded.lease_token,
-           acquired_at = excluded.acquired_at,
-           expires_at = excluded.expires_at`,
+        `INSERT OR REPLACE INTO session_leases (
+          agent, session_id, generation, owner_pid, lease_token, acquired_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         [agent, sessionId, generation, ownerPid, leaseToken, acquiredAt, expiresAt],
       );
       return {
@@ -990,41 +984,21 @@ export class PredictionStore {
     });
   }
 
-  getSessionLease(agent: AgentId, sessionId: string): SessionLease | null {
-    const row = this.db.get<{
-      agent: string;
-      session_id: string;
-      generation: number;
-      owner_pid: number;
-      lease_token: string;
-      acquired_at: string;
-      expires_at: string;
-    }>(
-      "SELECT * FROM session_leases WHERE agent = ? AND session_id = ?",
-      [agent, sessionId],
-    );
-    if (!row) return null;
-    return {
-      agent: row.agent as AgentId,
-      sessionId: row.session_id,
-      generation: row.generation,
-      ownerPid: row.owner_pid,
-      leaseToken: row.lease_token,
-      acquiredAt: row.acquired_at,
-      expiresAt: row.expires_at,
-    };
-  }
-
-  isSessionLeaseActive(
+  isSessionLeaseCurrent(
     agent: AgentId,
     sessionId: string,
     leaseToken: string,
-    now: Date = new Date(),
+    nowMs: number = Date.now(),
   ): boolean {
-    const lease = this.getSessionLease(agent, sessionId);
-    if (!lease) return false;
-    if (lease.leaseToken !== leaseToken) return false;
-    return lease.expiresAt > now.toISOString();
+    const row = this.db.get<{ lease_token: string; expires_at: string }>(
+      "SELECT lease_token, expires_at FROM session_leases WHERE agent = ? AND session_id = ?",
+      [agent, sessionId],
+    );
+    if (!row) return false;
+    if (row.lease_token !== leaseToken) return false;
+    const expiresMs = Date.parse(row.expires_at);
+    if (!Number.isFinite(expiresMs) || expiresMs < nowMs) return false;
+    return true;
   }
 
   releaseSessionLease(agent: AgentId, sessionId: string, leaseToken: string): boolean {
@@ -1035,23 +1009,18 @@ export class PredictionStore {
     return res.changes > 0;
   }
 
-  supersedeSessionLease(agent: AgentId, sessionId: string, now: Date = new Date()): void {
-    const nowIso = now.toISOString();
+  supersedeSessionLease(agent: AgentId, sessionId: string): void {
     this.db.transaction(() => {
       const existing = this.db.get<{ generation: number }>(
         "SELECT generation FROM session_leases WHERE agent = ? AND session_id = ?",
         [agent, sessionId],
       );
       const generation = (existing?.generation ?? 0) + 1;
+      const nowIso = new Date().toISOString();
       this.db.run(
-        `INSERT INTO session_leases (agent, session_id, generation, owner_pid, lease_token, acquired_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(agent, session_id) DO UPDATE SET
-           generation = excluded.generation,
-           owner_pid = excluded.owner_pid,
-           lease_token = excluded.lease_token,
-           acquired_at = excluded.acquired_at,
-           expires_at = excluded.expires_at`,
+        `INSERT OR REPLACE INTO session_leases (
+          agent, session_id, generation, owner_pid, lease_token, acquired_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         [agent, sessionId, generation, process.pid, `superseded:${randomUUID()}`, nowIso, nowIso],
       );
     });
@@ -1090,5 +1059,94 @@ export class PredictionStore {
     const key = `disarm:${scope.trim()}`;
     const res = this.db.run("DELETE FROM v2_state WHERE state_key = ?", [key]);
     return res.changes > 0;
+  }
+
+  /** Run a callback inside the underlying SQLite `BEGIN IMMEDIATE` transaction. */
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn);
+  }
+
+  /**
+   * Allocate a strictly increasing cross-process prediction sequence number
+   * inside a `BEGIN IMMEDIATE` SQLite transaction so fresh detached hook workers
+   * always advance past previously persisted `clipboard_owner` sequences.
+   */
+  nextPredictionSequence(): number {
+    return this.db.transaction(() => {
+      const row = this.db.get<{ payload_json: string }>(
+        "SELECT payload_json FROM v2_state WHERE state_key = 'prediction_sequence'",
+      );
+      let current = 0;
+      if (row) {
+        const parsed = parseJsonOrUndefined<{ value?: number }>(row.payload_json);
+        if (
+          typeof parsed?.value === "number" &&
+          Number.isFinite(parsed.value) &&
+          parsed.value >= 0
+        ) {
+          current = Math.floor(parsed.value);
+        }
+      }
+      if (current === 0) {
+        const ownerRow = this.db.get<{ state_json: string }>(
+          "SELECT state_json FROM clipboard_owner WHERE id = 1",
+        );
+        if (ownerRow) {
+          const ownerParsed = parseJsonOrUndefined<{ predictionSequence?: number | null }>(
+            ownerRow.state_json,
+          );
+          if (
+            typeof ownerParsed?.predictionSequence === "number" &&
+            Number.isFinite(ownerParsed.predictionSequence) &&
+            ownerParsed.predictionSequence > 0
+          ) {
+            current = Math.max(current, Math.floor(ownerParsed.predictionSequence));
+          }
+        }
+      }
+      const next = current + 1;
+      this.db.run(
+        `INSERT OR REPLACE INTO v2_state (state_key, kind, payload_json, updated_at)
+         VALUES ('prediction_sequence', 'sequence', ?, ?)`,
+        [JSON.stringify({ value: next }), new Date().toISOString()],
+      );
+      return next;
+    });
+  }
+
+  /**
+   * Compute exact cache telemetry status counts across ALL matching rows
+   * (consistent with `computeEvaluationMetrics` totals).
+   */
+  getCacheTelemetryBreakdown(
+    options: { agent?: AgentId; projectKey?: string } = {},
+  ): Record<CacheVerificationStatus, number> {
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (options.agent) {
+      where.push("agent = ?");
+      params.push(options.agent);
+    }
+    if (options.projectKey) {
+      where.push("project_key = ?");
+      params.push(options.projectKey);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const rows = this.db.all<{ status: string; cnt: number }>(
+      `SELECT status, COUNT(*) AS cnt FROM cache_telemetry ${whereSql} GROUP BY status`,
+      params,
+    );
+    const breakdown: Record<CacheVerificationStatus, number> = {
+      verified_hit: 0,
+      verified_miss: 0,
+      expired_or_compacted: 0,
+      unverified: 0,
+    };
+    for (const row of rows) {
+      if (row.status in breakdown) {
+        breakdown[row.status as CacheVerificationStatus] = Number(row.cnt) || 0;
+      }
+    }
+    return breakdown;
   }
 }

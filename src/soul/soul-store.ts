@@ -5,15 +5,7 @@
  * audit/undo revision history.
  */
 
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  statSync,
-  unlinkSync,
-} from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   estimateTokens,
@@ -402,17 +394,13 @@ function renderFullSoulMarkdown(
   return `${parts.join("\n\n")}\n`;
 }
 
-function evidenceRefKey(item: EvidenceRef): string {
-  return item.evidenceKey ?? `${item.agent}:${item.sessionId}#${item.messageIndex}`;
-}
-
 function mergeEvidence(
   existing: readonly EvidenceRef[],
   incoming: readonly EvidenceRef[],
 ): EvidenceRef[] {
   const byKey = new Map<string, EvidenceRef>();
   for (const item of [...existing, ...incoming]) {
-    const key = evidenceRefKey(item);
+    const key = `${item.agent}:${item.sessionId}#${item.messageIndex}`;
     if (!byKey.has(key)) {
       byKey.set(key, {
         ...item,
@@ -448,65 +436,10 @@ export interface SoulStoreOptions {
   soulPath?: string;
   /** Optional SQLite database for durable `soul_revisions` audit log. */
   db?: TabDatabase;
-}
-
-const SOUL_STATE_KEY = "default" as const;
-const LOCK_STALE_MS = 10_000;
-const LOCK_WAIT_TIMEOUT_MS = 3_000;
-
-function sleepSync(ms: number): void {
-  const arr = new Int32Array(new SharedArrayBuffer(4));
-  Atomics.wait(arr, 0, 0, ms);
-}
-
-function withFileLock<T>(lockPath: string, fn: () => T): T {
-  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
-  let fd: number | null = null;
-
-  while (fd === null) {
-    try {
-      fd = openSync(lockPath, "wx", 0o600);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code !== "EEXIST") throw err;
-      try {
-        const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        // Reclaim stale/contended lock rather than deadlocking forever
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          // Ignore
-        }
-        fd = openSync(lockPath, "wx", 0o600);
-        break;
-      }
-      sleepSync(10);
-    }
-  }
-
-  try {
-    return fn();
-  } finally {
-    try {
-      closeSync(fd);
-    } catch {
-      // Ignore
-    }
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      // Ignore
-    }
-  }
+  /** Optional lock acquisition timeout in ms (default 5000). */
+  lockTimeoutMs?: number;
+  /** Optional stale lockfile TTL in ms (default 15000). */
+  lockStaleMs?: number;
 }
 
 export class SoulStore {
@@ -515,6 +448,8 @@ export class SoulStore {
   private readonly db?: TabDatabase;
   private readonly fileRevisionsPath: string;
   private readonly lockPath: string;
+  private readonly lockTimeoutMs: number;
+  private readonly lockStaleMs: number;
 
   constructor(options: SoulStoreOptions = {}) {
     const defaultPaths = resolveTabPaths();
@@ -522,49 +457,120 @@ export class SoulStore {
     const baseDir = dirname(this.soulPath);
     this.statePath = join(baseDir, "state", "soul-state.json");
     this.fileRevisionsPath = join(baseDir, "state", "soul-revisions.json");
-    this.lockPath = join(baseDir, "state", "soul-store.lock");
+    this.lockPath = join(baseDir, "state", "soul-state.lock");
     this.db = options.db;
+    this.lockTimeoutMs = options.lockTimeoutMs ?? 5_000;
+    this.lockStaleMs = options.lockStaleMs ?? 15_000;
   }
 
-  private withWriteLock<T>(fn: () => T): T {
+  private withFileLock<T>(fn: () => T): T {
+    mkdirSync(dirname(this.lockPath), { recursive: true, mode: 0o700 });
+    const deadline = Date.now() + this.lockTimeoutMs;
+    const staleMs = this.lockStaleMs;
+    let fd: number | null = null;
+
+    while (fd === null) {
+      try {
+        fd = openSync(this.lockPath, "wx", 0o600);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code !== "EEXIST") throw err;
+
+        let shouldRetryImmediately = false;
+        try {
+          const st = statSync(this.lockPath);
+          if (Date.now() - st.mtimeMs > staleMs) {
+            // Serialize stale-lock reaping with a secondary exclusive lock so
+            // concurrent contenders cannot unlink another process's newly acquired live lock.
+            const reapLockPath = `${this.lockPath}.reap`;
+            let reapFd: number | null = null;
+            try {
+              try {
+                reapFd = openSync(reapLockPath, "wx", 0o600);
+              } catch (reapErr) {
+                const reapCode = (reapErr as NodeJS.ErrnoException | undefined)?.code;
+                if (reapCode === "EEXIST") {
+                  // Reap a stale `.reap` lockfile left behind by a crashed reaper.
+                  try {
+                    const reapSt = statSync(reapLockPath);
+                    if (Date.now() - reapSt.mtimeMs > staleMs) {
+                      unlinkSync(reapLockPath);
+                      reapFd = openSync(reapLockPath, "wx", 0o600);
+                    }
+                  } catch {
+                    // Another process is actively reaping or already removed reapLockPath
+                  }
+                }
+              }
+
+              if (reapFd !== null) {
+                const rechecked = statSync(this.lockPath);
+                if (Date.now() - rechecked.mtimeMs > staleMs) {
+                  unlinkSync(this.lockPath);
+                  shouldRetryImmediately = true;
+                }
+              }
+            } catch {
+              // Another process is reaping or the lock was already released
+            } finally {
+              if (reapFd !== null) {
+                try {
+                  closeSync(reapFd);
+                } catch {
+                  // Ignore close error
+                }
+                try {
+                  unlinkSync(reapLockPath);
+                } catch {
+                  // Ignore unlink error
+                }
+              }
+            }
+          }
+        } catch (statErr) {
+          const statCode = (statErr as NodeJS.ErrnoException | undefined)?.code;
+          if (statCode === "ENOENT") {
+            shouldRetryImmediately = true;
+          }
+        }
+
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out waiting for SoulStore lock at ${this.lockPath}`);
+        }
+        if (shouldRetryImmediately) {
+          continue;
+        }
+        const sleepUntil = Date.now() + 10;
+        while (Date.now() < sleepUntil) {
+          // Short bounded spin for standalone lockfile contention
+        }
+      }
+    }
+
+    try {
+      return fn();
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+      try {
+        unlinkSync(this.lockPath);
+      } catch {
+        // Ignore unlink error
+      }
+    }
+  }
+
+  private runSerialized<T>(fn: () => T): T {
     if (this.db) {
       return this.db.transaction(fn);
     }
-    return withFileLock(this.lockPath, fn);
+    return this.withFileLock(fn);
   }
 
-  private readState(): PersistedSoulState {
-    if (this.db) {
-      const row = this.db.get<{
-        revision: number;
-        rules_json: string;
-        updated_at: string;
-      }>("SELECT revision, rules_json, updated_at FROM soul_state WHERE state_key = ?", [
-        SOUL_STATE_KEY,
-      ]);
-      if (row) {
-        try {
-          const rules = JSON.parse(row.rules_json);
-          if (Array.isArray(rules)) {
-            return {
-              version: 1,
-              revision: row.revision,
-              rules: rules as StoredSoulRule[],
-              updatedAt: row.updated_at,
-            };
-          }
-        } catch {
-          // Fall through to empty state
-        }
-      }
-      return {
-        version: 1,
-        revision: 0,
-        rules: [],
-        updatedAt: new Date(0).toISOString(),
-      };
-    }
-
+  private readFileState(): PersistedSoulState {
     if (!existsSync(this.statePath)) {
       return {
         version: 1,
@@ -589,25 +595,73 @@ export class SoulStore {
     };
   }
 
-  private writeStateAndMarkdown(state: PersistedSoulState): void {
+  private readState(): PersistedSoulState {
+    if (this.db) {
+      const row = this.db.get<{
+        revision: number;
+        rules_json: string;
+        updated_at: string;
+      }>("SELECT revision, rules_json, updated_at FROM soul_state WHERE id = 1");
+      if (row) {
+        try {
+          const parsedRules = JSON.parse(row.rules_json);
+          if (Array.isArray(parsedRules)) {
+            return {
+              version: 1,
+              revision: row.revision,
+              rules: parsedRules as StoredSoulRule[],
+              updatedAt: row.updated_at,
+            };
+          }
+        } catch {
+          // Fall through to empty state
+        }
+      }
+      // One-time migration from legacy soul-state.json if present
+      if (existsSync(this.statePath)) {
+        return this.readFileState();
+      }
+      return {
+        version: 1,
+        revision: 0,
+        rules: [],
+        updatedAt: new Date(0).toISOString(),
+      };
+    }
+    return this.readFileState();
+  }
+
+  private writeStateOnly(state: PersistedSoulState): void {
     if (this.db) {
       this.db.run(
-        `INSERT INTO soul_state (state_key, revision, rules_json, updated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(state_key) DO UPDATE SET
-           revision = excluded.revision,
-           rules_json = excluded.rules_json,
-           updated_at = excluded.updated_at`,
-        [SOUL_STATE_KEY, state.revision, JSON.stringify(state.rules), state.updatedAt],
+        `INSERT OR REPLACE INTO soul_state (id, revision, rules_json, updated_at)
+         VALUES (1, ?, ?, ?)`,
+        [state.revision, JSON.stringify(state.rules), state.updatedAt],
       );
     } else {
       writeFileAtomic(this.statePath, `${JSON.stringify(state, null, 2)}\n`, 0o600);
     }
-    const existingMd = existsSync(this.soulPath)
-      ? readFileSync(this.soulPath, "utf8")
-      : null;
-    const rendered = renderFullSoulMarkdown(existingMd, state.rules, state.revision);
-    writeFileAtomic(this.soulPath, rendered, 0o600);
+  }
+
+  private syncSoulMarkdown(state?: PersistedSoulState): void {
+    const writeMarkdown = (): void => {
+      // When backed by SQLite, always render from the latest committed DB snapshot
+      // inside the file lock so concurrent processes cannot overwrite SOUL.md out of order
+      // or clobber manual user edits outside markers.
+      const committed = this.db ? this.readState() : (state ?? this.readState());
+      const existingMd = existsSync(this.soulPath)
+        ? readFileSync(this.soulPath, "utf8")
+        : null;
+      const rendered = renderFullSoulMarkdown(existingMd, committed.rules, committed.revision);
+      writeFileAtomic(this.soulPath, rendered, 0o600);
+    };
+
+    if (this.db) {
+      this.withFileLock(writeMarkdown);
+    } else {
+      // Standalone file-backed mutations already hold `this.withFileLock` via `runSerialized`.
+      writeMarkdown();
+    }
   }
 
   private appendRevision(entry: Omit<SoulRevisionEntry, "revision">): number {
@@ -648,12 +702,20 @@ export class SoulStore {
   /** Ensure `SOUL.md` exists on disk with all 6 sections initialized. */
   ensureInitialized(): void {
     if (!existsSync(this.soulPath)) {
-      this.withWriteLock(() => {
+      let committedState: PersistedSoulState | null = null;
+      this.runSerialized(() => {
         if (!existsSync(this.soulPath)) {
           const state = this.readState();
-          this.writeStateAndMarkdown(state);
+          this.writeStateOnly(state);
+          committedState = state;
+          if (!this.db) {
+            this.syncSoulMarkdown(state);
+          }
         }
       });
+      if (this.db && committedState) {
+        this.syncSoulMarkdown(committedState);
+      }
     }
   }
 
@@ -789,8 +851,14 @@ export class SoulStore {
     const ruleId = input.id?.trim() || computeRuleId(section, input.appliesWhen, input.action);
     const now = input.timestamp ?? new Date().toISOString();
 
-    const applyLocked = (): SoulMutationResult => {
-      const state = this.readState();
+    const computeMutation = (
+      state: PersistedSoulState,
+    ): {
+      beforeRules: StoredSoulRule[];
+      nextRules: StoredSoulRule[];
+      nextRule: StoredSoulRule;
+      action: "add" | "update";
+    } => {
       const beforeRules = structuredClone(state.rules);
       const existingIdx = state.rules.findIndex((r) => r.id === ruleId);
 
@@ -805,7 +873,10 @@ export class SoulStore {
         );
         const nextConfidence = Math.min(
           0.99,
-          Math.max(existing.confidence, input.confidence ?? Math.min(0.95, 0.55 + mergedEvidence.length * 0.1)),
+          Math.max(
+            existing.confidence,
+            input.confidence ?? Math.min(0.95, 0.55 + mergedEvidence.length * 0.1),
+          ),
         );
         const nextStatus = deriveRuleStatus(mergedEvidence, mergedProjects, input.status);
 
@@ -853,16 +924,24 @@ export class SoulStore {
         action = "add";
       }
 
-      if (options.dryRun) {
-        return { applied: false, action: "dry_run", rule: nextRule };
-      }
-
       const nextRules = structuredClone(state.rules);
       if (existingIdx >= 0) {
         nextRules[existingIdx] = nextRule;
       } else {
         nextRules.push(nextRule);
       }
+      return { beforeRules, nextRules, nextRule, action };
+    };
+
+    if (options.dryRun) {
+      const { nextRule } = computeMutation(this.readState());
+      return { applied: false, action: "dry_run", rule: nextRule };
+    }
+
+    let committedState: PersistedSoulState | null = null;
+    const result = this.runSerialized(() => {
+      const state = this.readState();
+      const { beforeRules, nextRules, nextRule, action } = computeMutation(state);
 
       const revision = this.appendRevision({
         action,
@@ -873,33 +952,46 @@ export class SoulStore {
         createdAt: now,
       });
 
-      this.writeStateAndMarkdown({
+      const nextState: PersistedSoulState = {
         version: 1,
         revision,
         rules: nextRules,
         updatedAt: now,
-      });
+      };
+      this.writeStateOnly(nextState);
+      committedState = nextState;
+      if (!this.db) {
+        this.syncSoulMarkdown(nextState);
+      }
 
       return {
         applied: true,
         action,
         rule: nextRule,
         revision,
-      };
-    };
+      } satisfies SoulMutationResult;
+    });
 
-    return options.dryRun ? applyLocked() : this.withWriteLock(applyLocked);
+    if (this.db && committedState) {
+      this.syncSoulMarkdown(committedState);
+    }
+    return result;
   }
 
   /**
    * Revert (remove) a specific managed rule by ID and record a revision entry.
    */
   revertRule(ruleId: string, reason = "user reverted rule"): SoulMutationResult {
-    return this.withWriteLock(() => {
+    let committedState: PersistedSoulState | null = null;
+    const result = this.runSerialized(() => {
       const state = this.readState();
       const idx = state.rules.findIndex((r) => r.id === ruleId);
       if (idx === -1) {
-        return { applied: false, action: "rejected", rejectionReasons: ["rule_not_found"] };
+        return {
+          applied: false,
+          action: "rejected",
+          rejectionReasons: ["rule_not_found"],
+        } satisfies SoulMutationResult;
       }
 
       const beforeRules = structuredClone(state.rules);
@@ -916,26 +1008,53 @@ export class SoulStore {
         createdAt: now,
       });
 
-      this.writeStateAndMarkdown({
+      const nextState: PersistedSoulState = {
         version: 1,
         revision,
         rules: nextRules,
         updatedAt: now,
-      });
+      };
+      this.writeStateOnly(nextState);
+      committedState = nextState;
+      if (!this.db) {
+        this.syncSoulMarkdown(nextState);
+      }
 
-      return { applied: true, action: "revert", rule: removed, revision };
+      return {
+        applied: true,
+        action: "revert",
+        rule: removed,
+        revision,
+      } satisfies SoulMutationResult;
     });
+
+    if (this.db && committedState) {
+      this.syncSoulMarkdown(committedState);
+    }
+    return result;
   }
 
   /**
-   * Undo the most recent `SOUL.md` mutation by restoring its recorded `before` snapshot.
+   * Undo the most recent un-undone `SOUL.md` mutation by restoring its recorded `before` snapshot.
    */
   undoLastChange(): SoulUndoResult {
-    return this.withWriteLock(() => {
-      const revisions = this.listRevisions(20);
-      const target = revisions.find((r) => r.action !== "undo" && r.before !== null);
+    let committedState: PersistedSoulState | null = null;
+    const result = this.runSerialized(() => {
+      const revisions = this.listRevisions(200);
+      const undoneRevisions = new Set<number>();
+      for (const rev of revisions) {
+        if (rev.action === "undo") {
+          const match = /^undo revision #(\d+)\b/.exec(rev.summary);
+          if (match?.[1]) {
+            undoneRevisions.add(Number.parseInt(match[1], 10));
+          }
+        }
+      }
+      const target = revisions.find(
+        (r) => r.action !== "undo" && r.before !== null && !undoneRevisions.has(r.revision),
+      );
       if (!target || !target.before) {
-        return { undone: false };
+        return { undone: false } satisfies SoulUndoResult;
       }
 
       const state = this.readState();
@@ -952,19 +1071,29 @@ export class SoulStore {
         createdAt: now,
       });
 
-      this.writeStateAndMarkdown({
+      const nextState: PersistedSoulState = {
         version: 1,
         revision: rev,
         rules: restoredRules,
         updatedAt: now,
-      });
+      };
+      this.writeStateOnly(nextState);
+      committedState = nextState;
+      if (!this.db) {
+        this.syncSoulMarkdown(nextState);
+      }
 
       return {
         undone: true,
         restoredRevision: rev,
         summary: `Reverted revision #${target.revision}: ${target.summary}`,
-      };
+      } satisfies SoulUndoResult;
     });
+
+    if (this.db && committedState) {
+      this.syncSoulMarkdown(committedState);
+    }
+    return result;
   }
 
   /** Return recent `SOUL.md` audit revisions (newest first). */

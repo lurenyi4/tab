@@ -224,7 +224,7 @@ export class HistoryStore {
    */
   ingestMessage(
     input: IngestMessageInput,
-    options: { generatedDigests?: ReadonlySet<string> } = {},
+    options?: { generatedDigests?: ReadonlySet<string> },
   ): IngestMessageResult {
     if (input.isToolOrSystem) {
       return { inserted: false, skippedReason: "tool_or_system_excluded" };
@@ -271,7 +271,7 @@ export class HistoryStore {
         };
       }
 
-      const generatedSet = options.generatedDigests ?? this.getGeneratedDigestSet();
+      const generatedSet = options?.generatedDigests ?? this.getGeneratedDigestSet();
       const classification = classifyUserInputForLearning(redacted, {
         title: input.title,
         generatedDigests: generatedSet,
@@ -332,21 +332,19 @@ export class HistoryStore {
 
   /**
    * Bulk-ingest deterministic visible turns from a parsed native transcript
-   * inside a single SQLite transaction with a single `generated_digests` snapshot.
+   * inside a single atomic SQLite transaction with one generated-digest snapshot.
    */
   ingestVisibleTurns(
     session: SessionRef,
     turns: readonly VisibleTurn[],
     options: { title?: string } = {},
   ): { inserted: number; skipped: number } {
-    if (turns.length === 0) {
-      return { inserted: 0, skipped: 0 };
-    }
+    if (turns.length === 0) return { inserted: 0, skipped: 0 };
 
     return this.db.transaction(() => {
-      const generatedDigests = this.getGeneratedDigestSet();
       let inserted = 0;
       let skipped = 0;
+      const generatedDigests = this.getGeneratedDigestSet();
 
       for (const turn of turns) {
         const msgIndex = turn.messageIndex ?? turn.turnIndex;

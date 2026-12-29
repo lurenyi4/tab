@@ -14,8 +14,9 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import * as zlib from "node:zlib";
 import type { VisibleTurn } from "../../core/index.ts";
 import { deriveProjectIdentity } from "../../core/index.ts";
 import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
@@ -38,8 +39,32 @@ export interface CodexDiscoverOptions {
 const DEFAULT_ZSTD_MAX_BUFFER = 64 * 1024 * 1024;
 const ROLLOUT_FILE_RE = /^rollout-.*\.jsonl(?:\.zst)?$/;
 
+function decompressZstdWithNodeZlib(filePath: string): string | null {
+  const fn = (
+    zlib as {
+      zstdDecompressSync?: (
+        buf: Buffer,
+        options?: { maxOutputLength?: number },
+      ) => Buffer;
+    }
+  ).zstdDecompressSync;
+  if (typeof fn !== "function") return null;
+  const st = statSync(filePath);
+  if (st.size > DEFAULT_ZSTD_MAX_BUFFER) {
+    throw new Error(`Compressed rollout exceeds maximum allowed size (${DEFAULT_ZSTD_MAX_BUFFER} bytes)`);
+  }
+  const compressed = readFileSync(filePath);
+  const decompressed = fn(compressed, { maxOutputLength: DEFAULT_ZSTD_MAX_BUFFER });
+  if (decompressed.byteLength > DEFAULT_ZSTD_MAX_BUFFER) {
+    throw new Error(`Decompressed rollout exceeds maximum allowed size (${DEFAULT_ZSTD_MAX_BUFFER} bytes)`);
+  }
+  return decompressed.toString("utf8");
+}
+
 function defaultZstdDecompress(filePath: string): string {
-  return execFileSync("zstd", ["-dc", filePath], {
+  const viaNode = decompressZstdWithNodeZlib(filePath);
+  if (viaNode !== null) return viaNode;
+  return execFileSync("zstd", ["-dc", "--", filePath], {
     encoding: "utf8",
     maxBuffer: DEFAULT_ZSTD_MAX_BUFFER,
     timeout: 10_000,
@@ -455,23 +480,43 @@ export async function parseCodexTranscript(
   };
 }
 
+function readFirstLineFast(filePath: string, maxBytes = 64 * 1024): string {
+  const fd = openSync(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    if (bytesRead <= 0) return "";
+    const chunk = buf.subarray(0, bytesRead).toString("utf8");
+    const nl = chunk.indexOf("\n");
+    return (nl === -1 ? chunk : chunk.slice(0, nl)).trim();
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function peekRolloutSessionCwd(
   filePath: string,
-  zstdDecompress: ZstdDecompressFn = defaultZstdDecompress,
+  zstdDecompress?: ZstdDecompressFn,
 ): string | null {
   try {
-    const content = filePath.endsWith(".zst")
-      ? zstdDecompress(filePath)
-      : readFileSync(filePath, "utf8");
-    const firstNewline = content.indexOf("\n");
-    const firstLine = (firstNewline === -1 ? content : content.slice(0, firstNewline)).trim();
+    let firstLine: string;
+    if (filePath.endsWith(".zst")) {
+      const content = zstdDecompress
+        ? zstdDecompress(filePath)
+        : defaultZstdDecompress(filePath);
+      const firstNewline = content.indexOf("\n");
+      firstLine = (firstNewline === -1 ? content : content.slice(0, firstNewline)).trim();
+    } else {
+      firstLine = readFirstLineFast(filePath);
+    }
     if (!firstLine) return null;
     const parsed: unknown = JSON.parse(firstLine);
     if (!isRecord(parsed) || parsed.type !== "session_meta" || !isRecord(parsed.payload)) {
       return null;
     }
-    const cwd = typeof parsed.payload.cwd === "string" ? parsed.payload.cwd.trim() : "";
-    return cwd.length > 0 ? cwd : null;
+    return typeof parsed.payload.cwd === "string" && parsed.payload.cwd.trim().length > 0
+      ? parsed.payload.cwd
+      : null;
   } catch {
     return null;
   }

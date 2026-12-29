@@ -228,7 +228,9 @@ export async function handleStopHookCommand(
       };
     }
 
-    const runSync = options.sync === true || config.v2.enabled === true;
+    const supportsV2Inject = adapter.capabilities.supportsV2ContinuationInject === true;
+    const effectiveSyncV2 = config.v2.enabled === true && supportsV2Inject;
+    const runSync = options.sync === true || effectiveSyncV2;
 
     // 2. Default V1 fast-ack path: write temp payload + spawn detached worker + exit 0 immediately!
     if (!runSync) {
@@ -283,7 +285,7 @@ export async function handleStopHookCommand(
 
     try {
       const result = await orchestrator.handleStopEvent(stopEvent, {
-        syncV2: config.v2.enabled,
+        syncV2: effectiveSyncV2,
       });
       const formatted = adapter.formatStopHookOutput?.(result.stopHookDecision) ?? {
         exitCode: 0,

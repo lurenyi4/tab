@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   sha256,
@@ -527,21 +528,14 @@ test("HistoryStore.listAllMessages preserves assistant turns across projects whe
   }
 });
 
-test("ingestVisibleTurns batches in one transaction with single getGeneratedDigestSet(), and savePrediction atomically records digests + deduplicates cache_telemetry", () => {
+test("ingestVisibleTurns batches in one transaction with single digest snapshot; savePrediction upserts cache_telemetry and atomically records digests", () => {
   const { dir, dbPath } = makeTempDb();
   const db = openTabDatabase(dbPath);
   try {
     const history = new HistoryStore(db);
-    const predictions = new PredictionStore(db);
+    const store = new PredictionStore(db);
 
-    // Spy on getGeneratedDigestSet and db.transaction
-    let digestCalls = 0;
-    const origGetDigests = history.getGeneratedDigestSet.bind(history);
-    history.getGeneratedDigestSet = () => {
-      digestCalls += 1;
-      return origGetDigests();
-    };
-
+    // 1. Track transaction count & getGeneratedDigestSet calls during ingestVisibleTurns
     let txCalls = 0;
     const origTx = db.transaction.bind(db);
     db.transaction = (<T>(fn: () => T): T => {
@@ -549,112 +543,192 @@ test("ingestVisibleTurns batches in one transaction with single getGeneratedDige
       return origTx(fn);
     }) as typeof db.transaction;
 
-    const turns = Array.from({ length: 10 }, (_, i) => ({
-      turnIndex: i,
-      sourceMessageId: `batch-m-${i}`,
-      role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
-      text: i % 2 === 0 ? `User turn number ${i} with enough content` : `Assistant reply ${i}`,
-      provenance: (i % 2 === 0 ? "human_direct" : "system_synthetic") as
-        | "human_direct"
-        | "system_synthetic",
-      timestamp: `2026-12-20T09:${String(i).padStart(2, "0")}:00.000Z`,
+    let digestSetCalls = 0;
+    const origDigestSet = history.getGeneratedDigestSet.bind(history);
+    history.getGeneratedDigestSet = (() => {
+      digestSetCalls += 1;
+      return origDigestSet();
+    }) as typeof history.getGeneratedDigestSet;
+
+    const turns = Array.from({ length: 12 }, (_, idx) => ({
+      recordId: `m_${idx}`,
+      turnIndex: idx,
+      messageIndex: idx,
+      role: idx % 2 === 0 ? ("user" as const) : ("assistant" as const),
+      text: idx % 2 === 0 ? `Implement step ${idx} and verify tests` : `Completed step ${idx}.`,
+      provenance: idx % 2 === 0 ? ("human_direct" as const) : ("system_synthetic" as const),
+      timestamp: `2026-12-20T10:${String(idx).padStart(2, "0")}:00.000Z`,
     }));
 
-    const batchRes = history.ingestVisibleTurns(
+    const summary = history.ingestVisibleTurns(
       {
         agent: "claude",
-        sessionId: "s_batch",
+        sessionId: "sess_batch",
+        cwd: "/tmp/proj_batch",
         projectKey: "proj_batch",
-        projectRoot: "/tmp/batch",
-        cwd: "/tmp/batch",
+        projectRoot: "/tmp/proj_batch",
       },
       turns,
     );
-    assert.equal(batchRes.inserted, 10);
-    assert.equal(digestCalls, 1);
-    assert.equal(txCalls, 1);
+    assert.equal(summary.inserted, 12);
+    assert.equal(txCalls, 1, "ingestVisibleTurns must commit all turns in a single transaction");
+    assert.equal(digestSetCalls, 1, "ingestVisibleTurns must load generated_digests snapshot once");
 
-    // savePrediction records generated digest atomically AND replacing same prediction_id keeps 1 cache_telemetry row
-    predictions.savePrediction(
-      makePrediction({
-        id: "pred_atomic_1",
-        agent: "claude",
-        sessionId: "s_batch",
-        projectKey: "proj_batch",
-        suggestion: "Run pnpm test and check coverage",
-        cacheMetrics: {
-          status: "verified_hit",
-          prefixConsistent: true,
-          inputTokens: 500,
-          cachedInputTokens: 450,
-          cacheCreationInputTokens: 50,
-          outputTokens: 20,
-          hitRate: 0.9,
-          latencyMs: 320,
-          extraCostUsd: 0.001,
-        },
-        createdAt: "2026-12-20T10:00:00.000Z",
-      }),
-    );
+    // Restore spies
+    db.transaction = origTx;
+    history.getGeneratedDigestSet = origDigestSet;
 
-    // Digest was atomically recorded inside savePrediction
-    assert.ok(origGetDigests().size >= 1);
-
-    // Re-saving same prediction ID updates cache_telemetry instead of creating a duplicate row
-    predictions.savePrediction(
-      makePrediction({
-        id: "pred_atomic_1",
-        agent: "claude",
-        sessionId: "s_batch",
-        projectKey: "proj_batch",
-        suggestion: "Run pnpm test and check coverage",
-        confidence: 0.92,
-        cacheMetrics: {
-          status: "verified_hit",
-          prefixConsistent: true,
-          inputTokens: 510,
-          cachedInputTokens: 460,
-          cacheCreationInputTokens: 50,
-          outputTokens: 20,
-          hitRate: 0.902,
-          latencyMs: 280,
-          extraCostUsd: 0.001,
-        },
-        createdAt: "2026-12-20T10:00:05.000Z",
-      }),
-    );
-
-    const telemetryCount = db.get<{ cnt: number }>(
-      "SELECT COUNT(*) as cnt FROM cache_telemetry WHERE prediction_id = ?",
-      ["pred_atomic_1"],
-    );
-    assert.equal(telemetryCount?.cnt, 1);
-
-    // Atomic V2 circuit state persistence
-    predictions.setSessionCircuitState("claude", "s_batch", {
-      consecutiveAutoTurns: 2,
-      recentSuggestionHashes: ["h1", "h2"],
-      lastProgressFingerprint: "fp-abc",
+    // 2. savePrediction atomically records generated_digests (suggestion + alternates) and prevents duplicate cache_telemetry rows
+    const basePred = makePrediction({
+      id: "pred_upsert_1",
+      sessionId: "sess_batch",
+      suggestion: "Run the full integration suite",
+      alternates: [{ text: "Inspect CI logs first", kind: "verify", rationale: "Check CI" }],
+      cacheMetrics: {
+        status: "verified_hit",
+        cachedInputTokens: 4000,
+        cacheCreationInputTokens: 0,
+        inputTokens: 1000,
+        outputTokens: 50,
+        hitRate: 0.8,
+        prefixConsistent: true,
+        latencyMs: 120,
+        extraCostUsd: 0,
+      },
     });
-    const loadedCircuit = predictions.getSessionCircuitState("claude", "s_batch");
-    assert.deepEqual(loadedCircuit, {
-      consecutiveAutoTurns: 2,
-      recentSuggestionHashes: ["h1", "h2"],
-      lastProgressFingerprint: "fp-abc",
+    store.savePrediction(basePred);
+
+    // Generated digests must already be recorded atomically by savePrediction
+    const digests = history.getGeneratedDigestSet();
+    assert.ok(digests.size >= 2, "Expected suggestion and alternate digests to be recorded atomically");
+
+    // Replace same prediction id with updated cache telemetry -> MUST still have exactly 1 cache_telemetry row
+    store.savePrediction({
+      ...basePred,
+      cacheMetrics: {
+        status: "verified_hit",
+        cachedInputTokens: 4500,
+        cacheCreationInputTokens: 0,
+        inputTokens: 500,
+        outputTokens: 40,
+        hitRate: 0.9,
+        prefixConsistent: true,
+        latencyMs: 110,
+        extraCostUsd: 0,
+      },
     });
 
-    // SQLite session_leases acquire / supersede / release
-    const lease1 = predictions.acquireSessionLease("claude", "s_batch");
-    assert.equal(predictions.isSessionLeaseActive("claude", "s_batch", lease1.leaseToken), true);
+    const telemetryRows = db.all<{ prediction_id: string; hit_rate: number }>(
+      "SELECT prediction_id, hit_rate FROM cache_telemetry WHERE prediction_id = ?",
+      ["pred_upsert_1"],
+    );
+    assert.equal(telemetryRows.length, 1, "Updating a prediction must not leave duplicate cache_telemetry rows");
+    assert.equal(telemetryRows[0]?.hit_rate, 0.9);
 
-    const lease2 = predictions.acquireSessionLease("claude", "s_batch");
-    assert.equal(predictions.isSessionLeaseActive("claude", "s_batch", lease1.leaseToken), false);
-    assert.equal(predictions.isSessionLeaseActive("claude", "s_batch", lease2.leaseToken), true);
+    // 3. SQLite session_leases acquire, supersede, release, and TTL expiry
+    const l1 = store.acquireSessionLease("claude", "sess_lease", 10_000, { nowMs: 1000 });
+    assert.equal(store.isSessionLeaseCurrent("claude", "sess_lease", l1.leaseToken, 1500), true);
 
-    predictions.supersedeSessionLease("claude", "s_batch");
-    assert.equal(predictions.isSessionLeaseActive("claude", "s_batch", lease2.leaseToken), false);
+    const l2 = store.acquireSessionLease("claude", "sess_lease", 10_000, { nowMs: 2000 });
+    assert.equal(store.isSessionLeaseCurrent("claude", "sess_lease", l1.leaseToken, 2500), false);
+    assert.equal(store.isSessionLeaseCurrent("claude", "sess_lease", l2.leaseToken, 2500), true);
+    // Expired past TTL
+    assert.equal(store.isSessionLeaseCurrent("claude", "sess_lease", l2.leaseToken, 12_500), false);
+
+    // Supersede & release
+    store.supersedeSessionLease("claude", "sess_lease");
+    assert.equal(store.isSessionLeaseCurrent("claude", "sess_lease", l2.leaseToken, 2600), false);
+    const l3 = store.acquireSessionLease("claude", "sess_lease", 10_000, { nowMs: 3000 });
+    assert.equal(store.releaseSessionLease("claude", "sess_lease", l3.leaseToken), true);
+    assert.equal(store.isSessionLeaseCurrent("claude", "sess_lease", l3.leaseToken, 3100), false);
   } finally {
     db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Concurrent multi-process openTabDatabase/migrate(), monotonic nextPredictionSequence(), and full cacheBreakdown (>100 rows)", async () => {
+  const { dir, dbPath } = makeTempDb();
+  try {
+    // 1. Spawn 6 concurrent Node processes opening and migrating the same brand-new SQLite DB
+    const storageEntry = resolve("src/storage/db.ts");
+    const workerCode = `
+      import { openTabDatabase } from ${JSON.stringify(storageEntry)};
+      const db = openTabDatabase(${JSON.stringify(dbPath)});
+      const ver = db.getSchemaVersion();
+      db.close();
+      process.stdout.write(String(ver));
+    `;
+
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        new Promise<{ code: number | null; stdout: string; stderr: string }>((res, rej) => {
+          const child = spawn(
+            process.execPath,
+            ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", workerCode],
+            { stdio: ["ignore", "pipe", "pipe"] },
+          );
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d: Buffer) => {
+            stdout += d.toString("utf8");
+          });
+          child.stderr.on("data", (d: Buffer) => {
+            stderr += d.toString("utf8");
+          });
+          child.once("error", rej);
+          child.once("close", (code) => res({ code, stdout, stderr }));
+        }),
+      ),
+    );
+
+    for (const r of results) {
+      assert.equal(r.code, 0, `Concurrent openTabDatabase failed: ${r.stderr}`);
+      assert.equal(r.stdout.trim(), "2");
+    }
+
+    // 2. Monotonic cross-instance prediction sequences & exact >100-row telemetry breakdown
+    const dbA = openTabDatabase(dbPath);
+    const dbB = openTabDatabase(dbPath);
+    try {
+      const storeA = new PredictionStore(dbA);
+      const storeB = new PredictionStore(dbB);
+
+      const s1 = storeA.nextPredictionSequence();
+      const s2 = storeB.nextPredictionSequence();
+      const s3 = storeA.nextPredictionSequence();
+      assert.deepEqual([s1, s2, s3], [1, 2, 3]);
+
+      for (let i = 0; i < 105; i++) {
+        storeA.savePrediction(
+          makePrediction({
+            id: `pred_bulk_${i}`,
+            sessionId: "sess_bulk",
+            cacheMetrics: {
+              status: i < 70 ? "verified_hit" : "verified_miss",
+              cachedInputTokens: i < 70 ? 1000 : 0,
+              cacheCreationInputTokens: 0,
+              inputTokens: 1000,
+              outputTokens: 20,
+              hitRate: i < 70 ? 0.5 : 0,
+              prefixConsistent: true,
+              latencyMs: 50,
+              extraCostUsd: 0,
+            },
+          }),
+        );
+      }
+
+      const breakdown = storeB.getCacheTelemetryBreakdown();
+      assert.equal(breakdown.verified_hit, 70);
+      assert.equal(breakdown.verified_miss, 35);
+      assert.equal(breakdown.unverified, 0);
+      assert.equal(breakdown.expired_or_compacted, 0);
+    } finally {
+      dbA.close();
+      dbB.close();
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

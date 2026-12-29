@@ -189,7 +189,7 @@ function buildDesiredSettings(
   const next: Record<string, unknown> = structuredClone(existing);
   const existingHooks = isRecord(next.hooks) ? { ...next.hooks } : {};
 
-  // 1. Stop hook (V1 non-blocking `async: true` by default; synchronous when `syncStop` is enabled for V2)
+  // 1. Stop hook (V1 non-blocking `async: true` by default; synchronous when V2 enabled)
   const syncStop = options.syncStop ?? installerOptions.syncStop ?? false;
   const stopCommand = buildClaudeHookCommand(options.tabBinPath, CLAUDE_STOP_HOOK_ARGS);
   const stopHandler: ClaudeHookHandler = {

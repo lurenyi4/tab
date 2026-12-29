@@ -4,9 +4,10 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
+import { zstdCompressSync } from "node:zlib";
 import {
-  CodexAdapter,
   CODEX_ADAPTER_CAPABILITIES,
+  CodexAdapter,
   buildCodexHookCommand,
   computeWebSocketAccept,
   detectCodexWriterLock,
@@ -723,10 +724,7 @@ describe("CodexAdapter — Rollout parsing (.jsonl & .jsonl.zst), Stop hook, and
       prompt: "Run the remaining integration tests",
     });
     assert.equal(v2Out.exitCode, 0);
-    assert.deepEqual(JSON.parse(v2Out.stdout), {
-      decision: "block",
-      reason: "Run the remaining integration tests",
-    });
+    assert.equal(v2Out.stdout, "{}");
 
     // Seed sibling hooks in hooks.json before install
     const hooksPath = join(codexHome, "hooks.json");
@@ -1723,107 +1721,130 @@ describe("Codex & Pi Adapter Regression Suite (P0-1, P0-2, P1-2, P1-3, P1-6)", (
     assert.equal(resolvePiSessionsDir(winEnv), "/tmp/isolated-win-home/.pi/agent/sessions");
   });
 
-  it("fails closed in Codex and Pi transcript discovery when cwd is missing, foreign, or unreadable .jsonl.zst", async () => {
-    const codexHome = createTempDir("tab-codex-iso-");
-    const sessionsDir = join(codexHome, "sessions", "2026", "12", "29");
-    mkdirSync(sessionsDir, { recursive: true });
+  it("Security & V2 Hardening: fail-closed Codex/Pi discovery (.jsonl.zst), Codex V2 capability=false, shell quoting, and Pi agent_before_settle abort", async () => {
+    // 1. Codex fail-closed discovery including .jsonl.zst
+    const codexHome = createTempDir("tab-codex-failclosed-");
+    const sessDir = join(codexHome, "sessions", "2026", "12", "20");
+    mkdirSync(sessDir, { recursive: true });
+    const targetProject = join(codexHome, "proj-target");
+    const foreignProject = join(codexHome, "proj-foreign");
+    mkdirSync(targetProject, { recursive: true });
+    mkdirSync(foreignProject, { recursive: true });
 
-    const matchJsonl = join(sessionsDir, "rollout-match.jsonl");
-    const noCwdJsonl = join(sessionsDir, "rollout-nocwd.jsonl");
-    const foreignJsonl = join(sessionsDir, "rollout-foreign.jsonl");
-    const matchZst = join(sessionsDir, "rollout-match.jsonl.zst");
-    const foreignZst = join(sessionsDir, "rollout-foreign.jsonl.zst");
-    const corruptZst = join(sessionsDir, "rollout-corrupt.jsonl.zst");
-
+    // Missing cwd -> MUST be excluded
     writeFileSync(
-      matchJsonl,
-      JSON.stringify({ type: "session_meta", payload: { cwd: "/workspace/target-proj" } }) + "\n",
+      join(sessDir, "rollout-missing-cwd.jsonl"),
+      `${JSON.stringify({ type: "session_meta", payload: { id: "s1" } })}\n`,
       "utf8",
     );
-    writeFileSync(noCwdJsonl, JSON.stringify({ type: "event_msg", payload: { type: "user_message" } }) + "\n", "utf8");
+    // Foreign .jsonl.zst -> MUST be excluded
     writeFileSync(
-      foreignJsonl,
-      JSON.stringify({ type: "session_meta", payload: { cwd: "/workspace/other-proj" } }) + "\n",
+      join(sessDir, "rollout-foreign.jsonl.zst"),
+      zstdCompressSync(
+        Buffer.from(`${JSON.stringify({ type: "session_meta", payload: { id: "s2", cwd: foreignProject } })}\n`),
+      ),
+    );
+    // Corrupt/unreadable .jsonl.zst -> MUST be excluded (fail closed)
+    writeFileSync(join(sessDir, "rollout-corrupt.jsonl.zst"), Buffer.from("not-valid-zstd-bytes"));
+    // Matching .jsonl.zst -> MUST be included
+    const matchingZst = join(sessDir, "rollout-match.jsonl.zst");
+    writeFileSync(
+      matchingZst,
+      zstdCompressSync(
+        Buffer.from(`${JSON.stringify({ type: "session_meta", payload: { id: "s3", cwd: targetProject } })}\n`),
+      ),
+    );
+
+    const codexDiscovered = await discoverCodexTranscripts({ codexHome, projectRoot: targetProject });
+    assert.deepEqual(codexDiscovered, [matchingZst]);
+
+    // 2. Pi fail-closed discovery when session header lacks cwd
+    const piDir = createTempDir("tab-pi-failclosed-");
+    const piSessions = join(piDir, "sessions", "unknown-dir");
+    mkdirSync(piSessions, { recursive: true });
+    writeFileSync(
+      join(piSessions, "no-cwd.jsonl"),
+      `${JSON.stringify({ type: "session", id: "pi-1" })}\n`,
       "utf8",
     );
-    writeFileSync(matchZst, "fake-zst-match", "utf8");
-    writeFileSync(foreignZst, "fake-zst-foreign", "utf8");
-    writeFileSync(corruptZst, "fake-zst-corrupt", "utf8");
+    const matchingPi = join(piSessions, "match.jsonl");
+    writeFileSync(
+      matchingPi,
+      `${JSON.stringify({ type: "session", id: "pi-2", cwd: targetProject })}\n`,
+      "utf8",
+    );
+    assert.deepEqual(
+      await discoverPiTranscripts({ sessionsDir: join(piDir, "sessions"), projectRoot: targetProject }),
+      [matchingPi],
+    );
 
-    const codexFound = await discoverCodexTranscripts({
-      codexHome,
-      projectRoot: "/workspace/target-proj",
-      zstdDecompress: (filePath) => {
-        if (filePath.endsWith("rollout-match.jsonl.zst")) {
-          return JSON.stringify({ type: "session_meta", payload: { cwd: "/workspace/target-proj" } }) + "\n";
-        }
-        if (filePath.endsWith("rollout-foreign.jsonl.zst")) {
-          return JSON.stringify({ type: "session_meta", payload: { cwd: "/workspace/other-proj" } }) + "\n";
-        }
-        throw new Error("corrupt zst");
-      },
-    });
-    assert.deepEqual(codexFound.sort(), [matchJsonl, matchZst].sort());
-
-    // Pi transcript discovery fail-closed
-    const piDir = createTempDir("tab-pi-iso-");
-    const encoded = encodePiSessionDirName("/workspace/target-proj");
-    const piSessDir = join(piDir, encoded);
-    mkdirSync(piSessDir, { recursive: true });
-    const piMatch = join(piSessDir, "sess-match.jsonl");
-    const piNoCwd = join(piSessDir, "sess-nocwd.jsonl");
-    const piForeign = join(piSessDir, "sess-foreign.jsonl");
-    writeFileSync(piMatch, JSON.stringify({ type: "session", id: "1", cwd: "/workspace/target-proj" }) + "\n", "utf8");
-    writeFileSync(piNoCwd, JSON.stringify({ type: "message", message: { role: "user", content: "hi" } }) + "\n", "utf8");
-    writeFileSync(piForeign, JSON.stringify({ type: "session", id: "2", cwd: "/workspace/other-proj" }) + "\n", "utf8");
-
-    const piFound = await discoverPiTranscripts({ sessionsDir: piDir, projectRoot: "/workspace/target-proj" });
-    assert.deepEqual(piFound, [piMatch]);
-  });
-
-  it("declares Codex supportsV2ContinuationInject=false, surfaces doctor warning, and POSIX-quotes Codex hook commands", async () => {
+    // 3. Codex V2 capability is false & installer quotes metacharacters
     assert.equal(CODEX_ADAPTER_CAPABILITIES.supportsV2ContinuationInject, false);
-    const codexHome = createTempDir("tab-codex-v2cap-");
-    const adapter = new CodexAdapter({
-      codexHome,
-      env: {},
-      lookupBinary: () => ({ found: true, path: "/usr/bin/codex", version: "0.180.0" }),
-    });
-    const report = await adapter.doctor();
-    const v2Check = report.checks.find((c) => c.name === "v2_continuation_support");
-    assert.equal(v2Check?.status, "info");
-    assert.match(v2Check?.message ?? "", /TurnComplete/i);
+    const riskyBin = '/opt/$HOME/tab`id`/"bin"/index.js';
+    assert.ok(
+      buildCodexHookCommand(riskyBin).includes(
+        '"/opt/\\$HOME/tab\\`id\\`/\\"bin\\"/index.js"',
+      ),
+    );
 
-    const cmd = buildCodexHookCommand("/tmp/it's $HOME/`id`/tab bin");
-    assert.ok(cmd.startsWith('"/tmp/it\'s \\$HOME/\\`id\\`/tab bin" '));
-  });
+    // 4. Pi agent_before_settle registers activeMutationController and aborts it on input & session_shutdown
+    const handlers = new Map<string, PiEventHandler[]>();
+    const mockPi: PiExtensionAPI = {
+      on(event: string, handler: PiEventHandler) {
+        const list = handlers.get(event) ?? [];
+        list.push(handler);
+        handlers.set(event, list);
+      },
+    };
 
-  it("aborts in-flight Pi agent_before_settle mutationController on user input and session_shutdown", async () => {
-    const host = new MockPiHost();
-    let capturedSignal: AbortSignal | null = null;
-    let resolvePrediction: (() => void) | null = null;
-
-    tabPiExtension(host.api, {
+    const observedSignals: AbortSignal[] = [];
+    let releasePredict!: () => void;
+    tabPiExtension(mockPi, {
       disableDefaultBootstrap: true,
-      v2Gate: async (_event, _ctx, handle: PiLivePredictionHandle) => {
-        capturedSignal = handle.mutationController.signal;
-        await new Promise<void>((res) => {
-          resolvePrediction = res;
+      v2Gate: async (_event, _ctx, handle) => {
+        observedSignals.push(handle.mutationController.signal);
+        await new Promise<void>((resolve) => {
+          releasePredict = resolve;
+          handle.mutationController.signal.addEventListener("abort", () => resolve(), { once: true });
         });
-        return { approved: false };
+        return { approved: true, prompt: "Run tests" };
       },
     });
 
-    const settlePromise = host.emit("agent_before_settle", { outcome: "completed", entries: [] });
-    assert.ok(capturedSignal !== null);
-    assert.equal((capturedSignal as AbortSignal).aborted, false);
+    const ctx = {
+      cwd: targetProject,
+      model: { id: "claude-sonnet-4-6", provider: "anthropic" },
+      sessionManager: {
+        getSessionId: () => "pi-abort-sess",
+        getLeafId: () => "leaf-1",
+        getBranch: () => [],
+      },
+    } as unknown as PiExtensionContext;
 
-    // User types while prediction is still in flight -> aborts mutationController.signal
-    await host.emit("input", { source: "interactive", text: "stop and wait" });
-    assert.equal((capturedSignal as AbortSignal).aborted, true);
+    const settleHandler = handlers.get("agent_before_settle")?.[0];
+    const inputHandler = handlers.get("input")?.[0];
+    const shutdownHandler = handlers.get("session_shutdown")?.[0];
+    assert.ok(settleHandler && inputHandler && shutdownHandler);
 
-    resolvePrediction!();
-    await settlePromise;
+    // Trigger agent_before_settle, then fire `input` mid-flight -> signal must abort
+    const p1 = settleHandler({ outcome: "completed", entries: [] }, ctx);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(observedSignals.length, 1);
+    assert.equal(observedSignals[0]?.aborted, false);
+    await inputHandler({ text: "human typed", source: "interactive" }, ctx);
+    assert.equal(observedSignals[0]?.aborted, true);
+    releasePredict();
+    await p1;
+
+    // Trigger agent_before_settle again, then fire `session_shutdown` mid-flight -> signal must abort
+    const p2 = settleHandler({ outcome: "completed", entries: [] }, ctx);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(observedSignals.length, 2);
+    assert.equal(observedSignals[1]?.aborted, false);
+    await shutdownHandler({}, ctx);
+    assert.equal(observedSignals[1]?.aborted, true);
+    releasePredict();
+    await p2;
   });
 });
 

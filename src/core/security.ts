@@ -434,16 +434,10 @@ export function sanitizeSingleLine(text: string, maxChars = 1000): string {
 }
 
 /**
- * Quote a single argument safely for POSIX `/bin/sh -c` execution.
- *
- * Unquoted allowlist permits only shell-inert path characters. All other
- * values are wrapped in double quotes with `"`, `\`, `$`, and `` ` ``
- * escaped so POSIX variable and command substitution cannot execute.
+ * Quote a POSIX shell argument safely, blocking `$`, backtick, quote, and
+ * backslash expansion inside double quotes.
  */
 export function quotePosixShellArg(value: string): string {
-  if (/^[A-Za-z0-9_./:@+-]+$/.test(value)) {
-    return value;
-  }
+  if (/^[A-Za-z0-9_./:@+-]+$/.test(value)) return value;
   return `"${value.replace(/(["\\$`])/g, "\\$1")}"`;
 }
-
