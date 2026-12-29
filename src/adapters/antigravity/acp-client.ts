@@ -108,6 +108,9 @@ function defaultSpawnAcp(params: AcpProcessLaunchParams): ChildProcess {
 }
 
 function terminateChildProcessTree(child: ChildProcess): void {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
   const pid = child.pid;
   if (process.platform !== "win32" && typeof pid === "number" && pid > 1) {
     try {
@@ -120,6 +123,9 @@ function terminateChildProcessTree(child: ChildProcess): void {
       }
     }
     const timer = setTimeout(() => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return;
+      }
       try {
         process.kill(-pid, "SIGKILL");
       } catch {
@@ -127,6 +133,11 @@ function terminateChildProcessTree(child: ChildProcess): void {
       }
     }, 1000);
     timer.unref();
+    const cancelKillTimer = (): void => {
+      clearTimeout(timer);
+    };
+    child.once("exit", cancelKillTimer);
+    child.once("close", cancelKillTimer);
     return;
   }
   try {
@@ -202,12 +213,14 @@ function parseUsageObject(raw: unknown): ExtractedUsage | null {
     asFiniteNumber(raw.thoughtTokens) ?? asFiniteNumber(raw.thinking_tokens);
   const totalTokens =
     asFiniteNumber(raw.totalTokens) ?? asFiniteNumber(raw.total_tokens);
+  const model = asNonEmptyString(raw.model);
 
   if (
     inputTokens === null &&
     outputTokens === null &&
     cachedReadTokens === null &&
-    totalTokens === null
+    totalTokens === null &&
+    !model
   ) {
     return null;
   }
@@ -219,6 +232,7 @@ function parseUsageObject(raw: unknown): ExtractedUsage | null {
     cachedWriteTokens,
     thoughtTokens,
     totalTokens,
+    ...(model ? { model } : {}),
   };
 }
 

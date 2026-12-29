@@ -28,6 +28,7 @@ import {
   createPiRuntimeDeps,
   deriveProjectIdentity,
   handleHookWorkerCommand,
+  loadConfig,
   openTabDatabase,
   parseClaudeTranscript,
   resolveTabPaths,
@@ -1822,5 +1823,209 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     const ingestJson = JSON.parse(ingestOut.stdout) as { filesProcessed: number; turnsInserted: number };
     assert.equal(ingestJson.filesProcessed, 1);
     assert.equal(ingestJson.turnsInserted, 1);
+  });
+
+  it("P0/P1/P2 CLI E2E: multi-turn detached tab hook worker V1 clipboard delivery (Turns 1-3), fail-closed pre-tool-guard, cmdIngest missing-cwd skip, and v2 enable --force override", async () => {
+    const tabHome = makeTempDir("tab-v1-multiturn-home-");
+    const repoDir = initTempGitRepo("tab-v1-multiturn-repo-");
+    const fakeBinDir = makeTempDir("tab-fake-bin-");
+    const clipLogPath = join(tabHome, "clipboard-writes.log");
+    const turnCounterPath = join(tabHome, "turn-counter.txt");
+    writeFileSync(turnCounterPath, "0", "utf8");
+
+    // Fake `claude` CLI emitting a fresh SUGGEST JSON per turn
+    const fakeClaudePath = join(fakeBinDir, "claude");
+    writeFileSync(
+      fakeClaudePath,
+      [
+        "#!/usr/bin/env node",
+        'import { readFileSync, writeFileSync } from "node:fs";',
+        `const counterPath = ${JSON.stringify(turnCounterPath)};`,
+        'const n = Number(readFileSync(counterPath, "utf8").trim()) + 1;',
+        'writeFileSync(counterPath, String(n), "utf8");',
+        "process.stdout.write(JSON.stringify({",
+        '  type: "result",',
+        '  subtype: "success",',
+        "  is_error: false,",
+        "  result: JSON.stringify({",
+        '    decision: "SUGGEST",',
+        '    suggestion: `Run multi-turn verification step ${n}`,',
+        '    kind: "verify",',
+        "    confidence: 0.91,",
+        '    reasoning: `Turn ${n} deterministic prediction`,',
+        "  }),",
+        "  usage: { input_tokens: 100, cache_read_input_tokens: 900, cache_creation_input_tokens: 0, output_tokens: 25 },",
+        "}));",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    );
+
+    // Fake `xclip` binary that records stdin to clipLogPath and exits 0 cleanly
+    const fakeXclipPath = join(fakeBinDir, "xclip");
+    writeFileSync(
+      fakeXclipPath,
+      `#!/bin/sh\ncat >> ${JSON.stringify(clipLogPath)}\nprintf '\\n' >> ${JSON.stringify(clipLogPath)}\nexit 0\n`,
+      { mode: 0o755 },
+    );
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      TAB_HOME: tabHome,
+      DISPLAY: ":0",
+      PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+    };
+    delete env[TAB_PREDICT_BRANCH_ENV];
+    delete env.SSH_CONNECTION;
+    delete env.SSH_CLIENT;
+    delete env.SSH_TTY;
+    delete env.WAYLAND_DISPLAY;
+
+    await invokeCli(["init"], { env, cwd: repoDir });
+    const paths = resolveTabPaths(undefined, env);
+    // Use mode="always" so fake short-lived xclip doesn't need to stay resident as a daemon
+    const cfg = loadConfig(paths);
+    cfg.clipboard.mode = "always";
+    saveConfig(cfg, paths);
+
+    const cliDist = resolve("dist/cli/index.js");
+    const runDist = (args: string[], extraEnv?: NodeJS.ProcessEnv) =>
+      new Promise<{ code: number | null; stdout: string; stderr: string }>((res, rej) => {
+        const child = spawn(
+          process.execPath,
+          ["--disable-warning=ExperimentalWarning", cliDist, ...args],
+          { cwd: repoDir, env: { ...env, ...extraEnv }, stdio: ["pipe", "pipe", "pipe"] },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d: Buffer) => {
+          stdout += d.toString("utf8");
+        });
+        child.stderr.on("data", (d: Buffer) => {
+          stderr += d.toString("utf8");
+        });
+        child.once("error", rej);
+        child.once("close", (code) => res({ code, stdout, stderr }));
+      });
+
+    // 1. Multi-turn detached `tab hook worker` (Turn 1 -> Turn 2 -> Turn 3)
+    const sequences: number[] = [];
+    for (let turn = 1; turn <= 3; turn++) {
+      const payloadFile = join(paths.locksDir, `worker-turn-${turn}.json`);
+      writeFileSync(
+        payloadFile,
+        JSON.stringify({
+          hook_event_name: "Stop",
+          session_id: "sess-v1-multi",
+          cwd: repoDir,
+          stop_hook_active: false,
+          last_assistant_message: `Completed step ${turn}.`,
+        }),
+        "utf8",
+      );
+      const out = await runDist(["hook", "worker", "claude", "--payload-file", payloadFile]);
+      assert.equal(out.code, 0, out.stderr);
+
+      const dbCheck = openTabDatabase(paths.dbPath);
+      try {
+        const ownerRow = dbCheck.get<{ state_json: string }>(
+          "SELECT state_json FROM clipboard_owner WHERE id = 1",
+        );
+        assert.ok(ownerRow, `Turn ${turn}: clipboard_owner must be persisted`);
+        const parsedOwner = JSON.parse(ownerRow.state_json) as { predictionSequence: number | null };
+        sequences.push(parsedOwner.predictionSequence ?? -1);
+      } finally {
+        dbCheck.close();
+      }
+    }
+
+    assert.deepEqual(sequences, [1, 2, 3], "Detached hook workers must strictly advance predictionSequence 1 -> 2 -> 3");
+    const clipLines = readFileSync(clipLogPath, "utf8").trim().split("\n");
+    assert.deepEqual(clipLines, [
+      "Run multi-turn verification step 1",
+      "Run multi-turn verification step 2",
+      "Run multi-turn verification step 3",
+    ]);
+
+    const dbVerify = openTabDatabase(paths.dbPath);
+    try {
+      const rows = dbVerify.all<{ delivery_status: string }>(
+        "SELECT delivery_status FROM predictions WHERE session_id = 'sess-v1-multi' ORDER BY created_at ASC",
+      );
+      assert.equal(rows.length, 3);
+      assert.deepEqual(
+        rows.map((r) => r.delivery_status),
+        ["clipboard", "clipboard", "clipboard"],
+      );
+    } finally {
+      dbVerify.close();
+    }
+
+    // 2. Fail-closed `cmdHook` pre-tool-guard on invalid flags & unknown agent under TAB_PREDICT_BRANCH=1
+    const badFlagAgy = await invokeCli(
+      ["hook", "pre-tool-guard", "antigravity", "--bogus-flag"],
+      { env: { ...env, TAB_PREDICT_BRANCH: "1" }, cwd: repoDir },
+    );
+    assert.equal(badFlagAgy.code, 0);
+    assert.equal((JSON.parse(badFlagAgy.stdout) as { decision?: string }).decision, "deny");
+
+    const badFlagClaude = await invokeCli(
+      ["hook", "claude", "pretool-guard", "--unknown-flag"],
+      { env: { ...env, TAB_PREDICT_BRANCH: "1" }, cwd: repoDir },
+    );
+    assert.equal(badFlagClaude.code, 0);
+    assert.equal(
+      (JSON.parse(badFlagClaude.stdout) as { hookSpecificOutput?: { permissionDecision?: string } })
+        .hookSpecificOutput?.permissionDecision,
+      "deny",
+    );
+
+    const unknownAgentGuard = await invokeCli(
+      ["hook", "pre-tool-guard", "unknown-agent"],
+      { env: { ...env, TAB_PREDICT_BRANCH: "1" }, cwd: repoDir },
+    );
+    assert.equal(unknownAgentGuard.code, 0);
+    assert.equal((JSON.parse(unknownAgentGuard.stdout) as { decision?: string }).decision, "deny");
+
+    // 3. `cmdIngest` skips discovered transcripts with missing `cwd` (fail closed)
+    const fakeNoCwdFile = join(tabHome, "discovered-no-cwd.jsonl");
+    writeFileSync(fakeNoCwdFile, "{}\n", "utf8");
+    const baseClaude = new ClaudeAdapter({ env });
+    const noCwdAdapter: AgentAdapter = Object.assign(Object.create(Object.getPrototypeOf(baseClaude)), baseClaude, {
+      discoverTranscripts: async () => [fakeNoCwdFile],
+      parseTranscript: async () => ({
+        agent: "claude" as const,
+        sessionId: "sess-no-cwd",
+        turns: [{ turnIndex: 0, role: "user" as const, text: "Should not be ingested", provenance: "human_direct" as const }],
+        lastAssistantReply: null,
+        totalRecordsParsed: 1,
+        compacted: false,
+        warnings: [],
+      }),
+    });
+    const ingestNoCwd = await invokeCli(["ingest", "--agent", "claude", "--json"], {
+      env,
+      cwd: repoDir,
+      registry: new AdapterRegistry([noCwdAdapter]),
+    });
+    assert.equal(ingestNoCwd.code, 0, ingestNoCwd.stderr);
+    const ingestNoCwdJson = JSON.parse(ingestNoCwd.stdout) as {
+      filesProcessed: number;
+      warnings: string[];
+    };
+    assert.equal(ingestNoCwdJson.filesProcessed, 0);
+    assert.ok(ingestNoCwdJson.warnings.some((w) => w.includes("missing cwd")));
+
+    // 4. `tab v2 enable --confirm --force --reason` persists v1ReliabilityOverride in config.json
+    const forceEnable = await invokeCli(
+      ["v2", "enable", "--confirm", "--force", "--reason", "pilot override", "--json"],
+      { env, cwd: repoDir },
+    );
+    assert.equal(forceEnable.code, 0, forceEnable.stderr);
+    const reloadedCfg = loadConfig(paths);
+    assert.equal(reloadedCfg.v2.enabled, true);
+    assert.deepEqual(reloadedCfg.v2.v1ReliabilityOverride, {
+      acknowledged: true,
+      reason: "pilot override",
+    });
   });
 });

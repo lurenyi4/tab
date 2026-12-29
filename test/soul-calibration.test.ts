@@ -623,3 +623,55 @@ test("SoulStore SQLite transactional state preserves concurrent rules and manual
   }
 });
 
+test("SoulStore repeated undoLastChange() walks back through distinct revisions instead of repeating the same revision", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const db = openTabDatabase(dbPath);
+  try {
+    const store = new SoulStore({ soulPath, db });
+    const ev = (id: string) => [
+      { agent: "claude" as const, sessionId: `s_${id}_1`, messageIndex: 1, projectKey: "p1", timestamp: "2026-12-20T01:00:00.000Z" },
+      { agent: "codex" as const, sessionId: `s_${id}_2`, messageIndex: 2, projectKey: "p2", timestamp: "2026-12-20T02:00:00.000Z" },
+    ];
+
+    store.proposeOrApplyRule({
+      id: "rule_first",
+      section: "testing_verification",
+      appliesWhen: "After editing backend",
+      judgment: "Run unit tests first",
+      action: "Suggest unit tests",
+      evidence: ev("1"),
+      timestamp: "2026-12-20T03:00:00.000Z",
+    });
+    store.proposeOrApplyRule({
+      id: "rule_second",
+      section: "code_quality",
+      appliesWhen: "Before refactoring",
+      judgment: "Keep diffs minimal",
+      action: "Suggest minimal diff",
+      evidence: ev("2"),
+      timestamp: "2026-12-20T04:00:00.000Z",
+    });
+
+    assert.equal(store.listRules().length, 2);
+
+    // 1st undo removes rule_second
+    const u1 = store.undoLastChange();
+    assert.equal(u1.undone, true);
+    assert.equal(store.getRule("rule_second"), null);
+    assert.ok(store.getRule("rule_first"));
+
+    // 2nd undo removes rule_first (does NOT repeat undo of rev 2)
+    const u2 = store.undoLastChange();
+    assert.equal(u2.undone, true);
+    assert.equal(store.getRule("rule_first"), null);
+    assert.equal(store.listRules().length, 0);
+
+    // 3rd undo has nothing left to undo
+    const u3 = store.undoLastChange();
+    assert.equal(u3.undone, false);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+

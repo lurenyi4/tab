@@ -236,6 +236,17 @@ export function normalizeConfig(raw: unknown): TabConfig {
   if (allowedAgents !== undefined) {
     v2.allowedAgents = allowedAgents;
   }
+  if (
+    isRecord(rawV2.v1ReliabilityOverride) &&
+    rawV2.v1ReliabilityOverride.acknowledged === true &&
+    typeof rawV2.v1ReliabilityOverride.reason === "string" &&
+    rawV2.v1ReliabilityOverride.reason.trim().length > 0
+  ) {
+    v2.v1ReliabilityOverride = {
+      acknowledged: true,
+      reason: rawV2.v1ReliabilityOverride.reason.trim(),
+    };
+  }
 
   return {
     version: 1,

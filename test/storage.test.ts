@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   sha256,
@@ -642,6 +643,92 @@ test("ingestVisibleTurns batches in one transaction with single digest snapshot;
     assert.equal(store.isSessionLeaseCurrent("claude", "sess_lease", l3.leaseToken, 3100), false);
   } finally {
     db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Concurrent multi-process openTabDatabase/migrate(), monotonic nextPredictionSequence(), and full cacheBreakdown (>100 rows)", async () => {
+  const { dir, dbPath } = makeTempDb();
+  try {
+    // 1. Spawn 6 concurrent Node processes opening and migrating the same brand-new SQLite DB
+    const storageEntry = resolve("src/storage/db.ts");
+    const workerCode = `
+      import { openTabDatabase } from ${JSON.stringify(storageEntry)};
+      const db = openTabDatabase(${JSON.stringify(dbPath)});
+      const ver = db.getSchemaVersion();
+      db.close();
+      process.stdout.write(String(ver));
+    `;
+
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        new Promise<{ code: number | null; stdout: string; stderr: string }>((res, rej) => {
+          const child = spawn(
+            process.execPath,
+            ["--disable-warning=ExperimentalWarning", "--input-type=module", "-e", workerCode],
+            { stdio: ["ignore", "pipe", "pipe"] },
+          );
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d: Buffer) => {
+            stdout += d.toString("utf8");
+          });
+          child.stderr.on("data", (d: Buffer) => {
+            stderr += d.toString("utf8");
+          });
+          child.once("error", rej);
+          child.once("close", (code) => res({ code, stdout, stderr }));
+        }),
+      ),
+    );
+
+    for (const r of results) {
+      assert.equal(r.code, 0, `Concurrent openTabDatabase failed: ${r.stderr}`);
+      assert.equal(r.stdout.trim(), "2");
+    }
+
+    // 2. Monotonic cross-instance prediction sequences & exact >100-row telemetry breakdown
+    const dbA = openTabDatabase(dbPath);
+    const dbB = openTabDatabase(dbPath);
+    try {
+      const storeA = new PredictionStore(dbA);
+      const storeB = new PredictionStore(dbB);
+
+      const s1 = storeA.nextPredictionSequence();
+      const s2 = storeB.nextPredictionSequence();
+      const s3 = storeA.nextPredictionSequence();
+      assert.deepEqual([s1, s2, s3], [1, 2, 3]);
+
+      for (let i = 0; i < 105; i++) {
+        storeA.savePrediction(
+          makePrediction({
+            id: `pred_bulk_${i}`,
+            sessionId: "sess_bulk",
+            cacheMetrics: {
+              status: i < 70 ? "verified_hit" : "verified_miss",
+              cachedInputTokens: i < 70 ? 1000 : 0,
+              cacheCreationInputTokens: 0,
+              inputTokens: 1000,
+              outputTokens: 20,
+              hitRate: i < 70 ? 0.5 : 0,
+              prefixConsistent: true,
+              latencyMs: 50,
+              extraCostUsd: 0,
+            },
+          }),
+        );
+      }
+
+      const breakdown = storeB.getCacheTelemetryBreakdown();
+      assert.equal(breakdown.verified_hit, 70);
+      assert.equal(breakdown.verified_miss, 35);
+      assert.equal(breakdown.unverified, 0);
+      assert.equal(breakdown.expired_or_compacted, 0);
+    } finally {
+      dbA.close();
+      dbB.close();
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

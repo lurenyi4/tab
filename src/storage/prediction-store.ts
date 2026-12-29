@@ -1060,4 +1060,93 @@ export class PredictionStore {
     const res = this.db.run("DELETE FROM v2_state WHERE state_key = ?", [key]);
     return res.changes > 0;
   }
+
+  /** Run a callback inside the underlying SQLite `BEGIN IMMEDIATE` transaction. */
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn);
+  }
+
+  /**
+   * Allocate a strictly increasing cross-process prediction sequence number
+   * inside a `BEGIN IMMEDIATE` SQLite transaction so fresh detached hook workers
+   * always advance past previously persisted `clipboard_owner` sequences.
+   */
+  nextPredictionSequence(): number {
+    return this.db.transaction(() => {
+      const row = this.db.get<{ payload_json: string }>(
+        "SELECT payload_json FROM v2_state WHERE state_key = 'prediction_sequence'",
+      );
+      let current = 0;
+      if (row) {
+        const parsed = parseJsonOrUndefined<{ value?: number }>(row.payload_json);
+        if (
+          typeof parsed?.value === "number" &&
+          Number.isFinite(parsed.value) &&
+          parsed.value >= 0
+        ) {
+          current = Math.floor(parsed.value);
+        }
+      }
+      if (current === 0) {
+        const ownerRow = this.db.get<{ state_json: string }>(
+          "SELECT state_json FROM clipboard_owner WHERE id = 1",
+        );
+        if (ownerRow) {
+          const ownerParsed = parseJsonOrUndefined<{ predictionSequence?: number | null }>(
+            ownerRow.state_json,
+          );
+          if (
+            typeof ownerParsed?.predictionSequence === "number" &&
+            Number.isFinite(ownerParsed.predictionSequence) &&
+            ownerParsed.predictionSequence > 0
+          ) {
+            current = Math.max(current, Math.floor(ownerParsed.predictionSequence));
+          }
+        }
+      }
+      const next = current + 1;
+      this.db.run(
+        `INSERT OR REPLACE INTO v2_state (state_key, kind, payload_json, updated_at)
+         VALUES ('prediction_sequence', 'sequence', ?, ?)`,
+        [JSON.stringify({ value: next }), new Date().toISOString()],
+      );
+      return next;
+    });
+  }
+
+  /**
+   * Compute exact cache telemetry status counts across ALL matching rows
+   * (consistent with `computeEvaluationMetrics` totals).
+   */
+  getCacheTelemetryBreakdown(
+    options: { agent?: AgentId; projectKey?: string } = {},
+  ): Record<CacheVerificationStatus, number> {
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (options.agent) {
+      where.push("agent = ?");
+      params.push(options.agent);
+    }
+    if (options.projectKey) {
+      where.push("project_key = ?");
+      params.push(options.projectKey);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const rows = this.db.all<{ status: string; cnt: number }>(
+      `SELECT status, COUNT(*) AS cnt FROM cache_telemetry ${whereSql} GROUP BY status`,
+      params,
+    );
+    const breakdown: Record<CacheVerificationStatus, number> = {
+      verified_hit: 0,
+      verified_miss: 0,
+      expired_or_compacted: 0,
+      unverified: 0,
+    };
+    for (const row of rows) {
+      if (row.status in breakdown) {
+        breakdown[row.status as CacheVerificationStatus] = Number(row.cnt) || 0;
+      }
+    }
+    return breakdown;
+  }
 }

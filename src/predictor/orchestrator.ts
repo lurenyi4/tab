@@ -203,6 +203,9 @@ function createPredictionStoreV2Persistence(store: PredictionStore): V2StatePers
     loadDisarmedScopes(): DisarmedScope[] {
       return store.listDisarmedScopes();
     },
+    runInTransaction<T>(fn: () => T): T {
+      return store.transaction(fn);
+    },
   };
 }
 
@@ -260,7 +263,6 @@ export class TabOrchestrator {
   private readonly now: () => Date;
   private readonly activeSlots = new Map<string, SessionSlot>();
   private generationCounter = 0;
-  private predictionSequenceCounter = 0;
 
   constructor(options: TabOrchestratorOptions) {
     this.registry = options.registry;
@@ -447,7 +449,7 @@ export class TabOrchestrator {
     };
 
     const session: SessionRef = { ...sessionInput };
-    const predictionSequence = ++this.predictionSequenceCounter;
+    const predictionSequence = this.predictionStore.nextPredictionSequence();
 
     try {
       // 1. Freeze pre-prediction session fingerprint & content-free clipboard state
@@ -788,7 +790,8 @@ export class TabOrchestrator {
             predictionId,
             prediction: parsed,
             evaluationMetrics: metrics,
-            v1ReliabilityOverride: options.v1ReliabilityOverride,
+            v1ReliabilityOverride:
+              options.v1ReliabilityOverride ?? this.config.v2.v1ReliabilityOverride,
             extraDisarmedScopes: options.extraDisarmedScopes,
             sessionMutated: false,
             stopHookActive: options.stopHookActive,

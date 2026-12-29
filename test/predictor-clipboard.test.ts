@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -37,6 +37,7 @@ import {
   WINDOWS_SET_CLIPBOARD_PS,
   detectClipboardBackend,
   encodeOsc52,
+  isLinuxProcOwnerAlive,
   type ClipboardRuntimeDeps,
   type CommandExecOptions,
   type CommandExecResult,
@@ -1242,6 +1243,112 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
         stateBefore: before,
       });
       assert.equal(w2.status, "skipped_user_owns_clipboard");
+    } finally {
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("P1/P2 regression: Linux zombie/EACCES/empty-cmdline fail closed, persistOwnership does not clobber newer sequence, and reset() unlinks ownerStatePath", async () => {
+    // 1. Linux procfs owner PID liveness checks
+    assert.equal(
+      isLinuxProcOwnerAlive(1234, "xclip", (p) =>
+        p.endsWith("/stat") ? "1234 (xclip) S 1 1234 1234 0 -1" : "xclip\0-selection\0clipboard\0",
+      ),
+      true,
+    );
+    // Zombie process (state Z) -> MUST return false
+    assert.equal(
+      isLinuxProcOwnerAlive(1234, "xclip", (p) =>
+        p.endsWith("/stat") ? "1234 (xclip) Z 1 1234 1234 0 -1" : "",
+      ),
+      false,
+    );
+    // Empty cmdline -> MUST return false
+    assert.equal(
+      isLinuxProcOwnerAlive(1234, "xclip", (p) =>
+        p.endsWith("/stat") ? "1234 (xclip) S 1 1234 1234 0 -1" : "",
+      ),
+      false,
+    );
+    // EACCES / unreadable procfs -> MUST fail closed to false
+    assert.equal(
+      isLinuxProcOwnerAlive(1234, "xclip", () => {
+        const err = new Error("EACCES: permission denied") as NodeJS.ErrnoException;
+        err.code = "EACCES";
+        throw err;
+      }),
+      false,
+    );
+    // Reused PID running unrelated binary -> MUST return false
+    assert.equal(
+      isLinuxProcOwnerAlive(1234, "xclip", (p) =>
+        p.endsWith("/stat") ? "1234 (python3) S 1 1234 1234 0 -1" : "/usr/bin/python3\0app.py\0",
+      ),
+      false,
+    );
+
+    // 2. Concurrent post-write persistOwnership does NOT clobber newer sequence & reset() unlinks ownerStatePath
+    const tmpDir = mkdtempSync(join(tmpdir(), "tab-clip-race-"));
+    const db = openTabDatabase(join(tmpDir, "tab.db"));
+    const ownerFile = join(tmpDir, "clipboard-owner.json");
+    try {
+      let mgrFastRef: ClipboardManager | null = null;
+      const slowDeps = makeMockDeps({
+        platform: "linux",
+        env: { DISPLAY: ":0" },
+        commands: ["xclip"],
+        isOwnerProcessAlive: () => true,
+        onRun: (_cmd, _args, opts) => {
+          // Simulate a newer process writing seq=2 while seq=1 is executing xclip
+          if (opts?.input === "older-seq-1" && mgrFastRef) {
+            void mgrFastRef.writeSuggestion({
+              text: "newer-seq-2",
+              predictionId: "p-2",
+              predictionTimestampMs: 2000,
+              predictionSequence: 2,
+            });
+          }
+          return { ok: true, exitCode: 0, stdout: "", pid: 77777 };
+        },
+      });
+      const fastDeps = makeMockDeps({
+        platform: "linux",
+        env: { DISPLAY: ":0" },
+        commands: ["xclip"],
+        isOwnerProcessAlive: () => true,
+        onRun: () => ({ ok: true, exitCode: 0, stdout: "", pid: 88888 }),
+      });
+
+      const mgrSlow = new ClipboardManager({ deps: slowDeps.deps, config: { mode: "always" }, db });
+      const mgrFast = new ClipboardManager({ deps: fastDeps.deps, config: { mode: "always" }, db });
+      mgrFastRef = mgrFast;
+
+      await mgrSlow.writeSuggestion({
+        text: "older-seq-1",
+        predictionId: "p-1",
+        predictionTimestampMs: 1000,
+        predictionSequence: 1,
+      });
+
+      // Persisted ownership MUST retain seq=2 (not overwritten by seq=1)
+      assert.equal(mgrFast.getLastOwnership()?.predictionSequence, 2);
+      assert.equal(mgrFast.getLastOwnership()?.predictionId, "p-2");
+
+      // File-fallback mode reset() unlinks ownerStatePath
+      const fileMgr = new ClipboardManager({
+        deps: fastDeps.deps,
+        config: { mode: "always" },
+        ownerStatePath: ownerFile,
+      });
+      await fileMgr.writeSuggestion({
+        text: "file-backed",
+        predictionTimestampMs: 3000,
+        predictionSequence: 3,
+      });
+      assert.equal(existsSync(ownerFile), true);
+      fileMgr.reset();
+      assert.equal(existsSync(ownerFile), false);
     } finally {
       db.close();
       rmSync(tmpDir, { recursive: true, force: true });

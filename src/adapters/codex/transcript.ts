@@ -40,16 +40,31 @@ const DEFAULT_ZSTD_MAX_BUFFER = 64 * 1024 * 1024;
 const ROLLOUT_FILE_RE = /^rollout-.*\.jsonl(?:\.zst)?$/;
 
 function decompressZstdWithNodeZlib(filePath: string): string | null {
-  const fn = (zlib as { zstdDecompressSync?: (buf: Buffer) => Buffer }).zstdDecompressSync;
+  const fn = (
+    zlib as {
+      zstdDecompressSync?: (
+        buf: Buffer,
+        options?: { maxOutputLength?: number },
+      ) => Buffer;
+    }
+  ).zstdDecompressSync;
   if (typeof fn !== "function") return null;
+  const st = statSync(filePath);
+  if (st.size > DEFAULT_ZSTD_MAX_BUFFER) {
+    throw new Error(`Compressed rollout exceeds maximum allowed size (${DEFAULT_ZSTD_MAX_BUFFER} bytes)`);
+  }
   const compressed = readFileSync(filePath);
-  return fn(compressed).toString("utf8");
+  const decompressed = fn(compressed, { maxOutputLength: DEFAULT_ZSTD_MAX_BUFFER });
+  if (decompressed.byteLength > DEFAULT_ZSTD_MAX_BUFFER) {
+    throw new Error(`Decompressed rollout exceeds maximum allowed size (${DEFAULT_ZSTD_MAX_BUFFER} bytes)`);
+  }
+  return decompressed.toString("utf8");
 }
 
 function defaultZstdDecompress(filePath: string): string {
   const viaNode = decompressZstdWithNodeZlib(filePath);
   if (viaNode !== null) return viaNode;
-  return execFileSync("zstd", ["-dc", filePath], {
+  return execFileSync("zstd", ["-dc", "--", filePath], {
     encoding: "utf8",
     maxBuffer: DEFAULT_ZSTD_MAX_BUFFER,
     timeout: 10_000,
@@ -488,8 +503,7 @@ function peekRolloutSessionCwd(
     if (filePath.endsWith(".zst")) {
       const content = zstdDecompress
         ? zstdDecompress(filePath)
-        : decompressZstdWithNodeZlib(filePath);
-      if (content === null) return null;
+        : defaultZstdDecompress(filePath);
       const firstNewline = content.indexOf("\n");
       firstLine = (firstNewline === -1 ? content : content.slice(0, firstNewline)).trim();
     } else {

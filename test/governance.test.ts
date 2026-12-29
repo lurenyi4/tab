@@ -663,4 +663,54 @@ describe("governance/v2-gate: V2 opt-in auto-hook injection governance", () => {
       true,
     );
   });
+
+  it("P1/P2 regression: isDisarmed() honors config.v2.disarmedScopes even with SQLite persistence wired and serializes evaluateInjection via runInTransaction", () => {
+    let txCalls = 0;
+    const gate = new V2GovernanceGate({
+      persistence: {
+        loadDisarmedScopes: () => [],
+        runInTransaction<T>(fn: () => T): T {
+          txCalls += 1;
+          return fn();
+        },
+      },
+    });
+
+    // Manual kill-switch in config.v2.disarmedScopes MUST still disarm when SQLite returns []
+    const configKillSwitch: DisarmedScope[] = [
+      {
+        scope: "*",
+        forbidden: true,
+        reason: "Manual config kill switch",
+        createdAt: "2026-12-29T00:00:00.000Z",
+      },
+    ];
+    const check = gate.isDisarmed(
+      { agent: "claude", sessionId: "s1", projectKey: "p1" },
+      configKillSwitch,
+    );
+    assert.equal(check.disarmed, true);
+    assert.equal(check.matchedScope, "*");
+
+    const denied = gate.evaluateInjection(
+      makeRequest({
+        config: makeEnabledConfig({ disarmedScopes: configKillSwitch }),
+        turnId: "turn-killswitch-1",
+      }),
+    );
+    assert.equal(denied.allowed, false);
+    if (!denied.allowed) {
+      assert.equal(denied.reason, "scope_disarmed");
+    }
+
+    // Allowed injection executes read-check-admit-write inside runInTransaction
+    const allowed = gate.evaluateInjection(
+      makeRequest({
+        config: makeEnabledConfig({ disarmedScopes: [] }),
+        turnId: "turn-tx-1",
+      }),
+    );
+    assert.equal(allowed.allowed, true);
+    assert.equal(txCalls, 1);
+  });
 });

@@ -354,6 +354,7 @@ export class TabDatabase {
       mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
     }
     this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA busy_timeout = 5000;");
     if (dbPath !== ":memory:") {
       try {
         chmodSync(dbPath, 0o600);
@@ -363,35 +364,34 @@ export class TabDatabase {
       this.db.exec("PRAGMA journal_mode = WAL;");
       this.db.exec("PRAGMA synchronous = NORMAL;");
     }
-    this.db.exec("PRAGMA busy_timeout = 3000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrate();
   }
 
   private migrate(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        version INTEGER PRIMARY KEY,
-        name TEXT NOT NULL,
-        applied_at TEXT NOT NULL
+    this.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          version INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          applied_at TEXT NOT NULL
+        );
+      `);
+
+      const appliedRows = this.all<{ version: number }>(
+        "SELECT version FROM schema_migrations ORDER BY version ASC",
       );
-    `);
+      const applied = new Set<number>(appliedRows.map((r) => r.version));
 
-    const appliedRows = this.all<{ version: number }>(
-      "SELECT version FROM schema_migrations ORDER BY version ASC",
-    );
-    const applied = new Set<number>(appliedRows.map((r) => r.version));
-
-    for (const migration of MIGRATIONS) {
-      if (applied.has(migration.version)) continue;
-      this.transaction(() => {
+      for (const migration of MIGRATIONS) {
+        if (applied.has(migration.version)) continue;
         this.db.exec(migration.sql);
         this.run(
           "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
           [migration.version, migration.name, new Date().toISOString()],
         );
-      });
-    }
+      }
+    });
   }
 
   getSchemaVersion(): number {

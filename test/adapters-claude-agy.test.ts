@@ -15,6 +15,7 @@ import {
   ClaudeAdapter,
   buildClaudeForkArgs,
   buildClaudeHookCommand,
+  discoverClaudeTranscripts,
   evaluateClaudePreToolGuard,
   getClaudeConfigDir,
   parseClaudeHeadlessJsonOutput,
@@ -957,6 +958,24 @@ rl.on("line", (line) => {
       return;
     }
 
+    if (scenario === "prompt_usage_model_mismatch") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 15000,
+            outputTokens: 60,
+            cachedReadTokens: 12000,
+            totalTokens: 15060,
+            model: "wrong-prompt-model"
+          }
+        }
+      });
+      return;
+    }
+
     if (scenario === "unverified_no_usage") {
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       return;
@@ -1692,6 +1711,84 @@ describe("Claude & Antigravity verifier regression tests (P1-2, P1-3, P1-6)", ()
     const agyCmd = buildAntigravityHookCommand(riskyBin, ["hook", "antigravity", "stop"]);
     assert.ok(claudeCmd.includes('"/opt/\\$HOME/tab\\`id\\`/\\"bin\\"/index.js"'));
     assert.ok(agyCmd.includes('"/opt/\\$HOME/tab\\`id\\`/\\"bin\\"/index.js"'));
+  });
+
+  it("P0/P1 regression: Claude discovery blocks sibling prefix collisions (-work-app vs -work-app-secret) via JSON cwd parsing, and ACP parseUsageObject rejects PromptResponse.usage.model mismatch", async () => {
+    // 1. Claude transcript discovery prefix-collision & JSON cwd verification
+    const claudeCfg = makeTempDir("tab-claude-prefix-");
+    const targetDir = join(claudeCfg, "projects", "-work-app");
+    const siblingDir = join(claudeCfg, "projects", "-work-app-secret");
+    mkdirSync(targetDir, { recursive: true });
+    mkdirSync(siblingDir, { recursive: true });
+
+    const validPath = join(targetDir, "valid.jsonl");
+    // Put valid cwd AFTER >16 KiB of earlier JSON lines to ensure full JSON line parsing works
+    const padding = "x".repeat(18_000);
+    writeFileSync(
+      validPath,
+      [
+        JSON.stringify({ type: "system", message: { content: padding } }),
+        JSON.stringify({
+          type: "user",
+          uuid: "u-valid",
+          cwd: "/work/app",
+          message: { role: "user", content: "Run tests" },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // Sibling project sharing `-work-app` prefix MUST NOT match `/work/app`
+    const siblingPath = join(siblingDir, "secret.jsonl");
+    writeFileSync(
+      siblingPath,
+      `${JSON.stringify({
+        type: "user",
+        uuid: "u-secret",
+        cwd: "/work/app-secret",
+        message: { role: "user", content: "Secret prompt" },
+      })}\n`,
+      "utf8",
+    );
+
+    // Missing top-level cwd (even with fake `"cwd":"/work/app"` inside message text) MUST fail closed
+    const missingCwdPath = join(targetDir, "missing-cwd.jsonl");
+    writeFileSync(
+      missingCwdPath,
+      `${JSON.stringify({
+        type: "user",
+        uuid: "u-nocwd",
+        message: { role: "user", content: 'Fake text mentioning "cwd": "/work/app"' },
+      })}\n`,
+      "utf8",
+    );
+
+    const discovered = await discoverClaudeTranscripts({
+      claudeConfigDir: claudeCfg,
+      projectRoot: "/work/app",
+    });
+    assert.deepEqual(discovered, [validPath]);
+
+    // 2. ACP parseUsageObject extracts raw.model and rejects PromptResponse.usage.model mismatch
+    const mockDir = makeTempDir("tab-agy-prompt-model-");
+    const mockScript = createMockAcpServerScript(mockDir);
+    const promptMismatchRes = await runAgyAcpForkPrediction({
+      binary: "agy",
+      sessionId: "conv-prompt-model",
+      cwd: mockDir,
+      prompt: "predict",
+      expectedModel: "gemini-4-neon",
+      timeoutMs: 10_000,
+      spawnProcess: makeMockAcpSpawner(
+        mockScript,
+        "prompt_usage_model_mismatch",
+        join(mockDir, "prompt-model.jsonl"),
+      ),
+    });
+    assert.equal(promptMismatchRes.rawText, null);
+    assert.equal(promptMismatchRes.model, "wrong-prompt-model");
+    assert.equal(promptMismatchRes.cacheMetrics.prefixConsistent, false);
+    assert.match(promptMismatchRes.error ?? "", /Active model mismatch.*wrong-prompt-model/);
   });
 });
 

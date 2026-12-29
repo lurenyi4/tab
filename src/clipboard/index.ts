@@ -13,7 +13,7 @@
  * - Never throws unhandled errors or disrupts the host coding agent
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import {
   DEFAULT_CLIPBOARD_CONFIG,
   writeFileAtomic,
@@ -181,16 +181,56 @@ export class ClipboardManager {
     return this.lastOwnership ?? null;
   }
 
+  private isExistingNewer(
+    existing: ClipboardOwnershipState | null,
+    incoming: ClipboardOwnershipState,
+  ): boolean {
+    if (!existing) return false;
+    if (
+      existing.predictionSequence !== null &&
+      incoming.predictionSequence !== null
+    ) {
+      if (existing.predictionSequence > incoming.predictionSequence) {
+        return true;
+      }
+      if (
+        existing.predictionSequence === incoming.predictionSequence &&
+        existing.writtenAtMs > incoming.writtenAtMs
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (existing.predictionTimestampMs > incoming.predictionTimestampMs) {
+      return true;
+    }
+    if (
+      existing.predictionTimestampMs === incoming.predictionTimestampMs &&
+      existing.writtenAtMs > incoming.writtenAtMs
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   private persistOwnership(state: ClipboardOwnershipState): void {
-    this.lastOwnership = state;
     if (this.db) {
       try {
         this.db.transaction(() => {
+          const row = this.db!.get<{ state_json: string }>(
+            "SELECT state_json FROM clipboard_owner WHERE id = 1",
+          );
+          const existing = row ? parseOwnerStateObject(JSON.parse(row.state_json)) : null;
+          if (this.isExistingNewer(existing, state)) {
+            this.lastOwnership = existing;
+            return;
+          }
           this.db!.run(
             `INSERT OR REPLACE INTO clipboard_owner (id, state_json, updated_at)
              VALUES (1, ?, ?)`,
             [JSON.stringify(state), new Date(state.writtenAtMs).toISOString()],
           );
+          this.lastOwnership = state;
         });
       } catch {
         // Non-fatal: never disrupt host agent if DB write fails.
@@ -198,7 +238,17 @@ export class ClipboardManager {
       return;
     }
     if (this.ownerStatePath) {
+      const existing = loadOwnerState(this.ownerStatePath);
+      if (this.isExistingNewer(existing, state)) {
+        this.lastOwnership = existing;
+        return;
+      }
+      this.lastOwnership = state;
       saveOwnerState(this.ownerStatePath, state);
+      return;
+    }
+    if (!this.isExistingNewer(this.lastOwnership, state)) {
+      this.lastOwnership = state;
     }
   }
 
@@ -227,6 +277,13 @@ export class ClipboardManager {
         this.db.run("DELETE FROM clipboard_owner WHERE id = 1");
       } catch {
         // Ignore cleanup failure
+      }
+    }
+    if (this.ownerStatePath) {
+      try {
+        unlinkSync(this.ownerStatePath);
+      } catch {
+        // Ignore missing file or cleanup failure
       }
     }
   }

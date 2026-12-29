@@ -28,6 +28,7 @@ import {
   createDefaultAdapterRegistry,
   type AdapterRegistry,
 } from "../adapters/registry.ts";
+import { isPredictionBranchProcess } from "../adapters/types.ts";
 import {
   ClipboardManager,
   createDefaultClipboardDeps,
@@ -413,8 +414,14 @@ async function cmdIngest(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
       for (const filePath of files) {
         try {
           const parsed = await adapter.parseTranscript(filePath);
+          if (!values.file && (!parsed.cwd || !parsed.cwd.trim())) {
+            warnings.push(
+              `${adapter.id}:${filePath}: skipped discovered transcript with missing cwd (expected=${identity.projectKey})`,
+            );
+            continue;
+          }
           const sessionIdentity = parsed.cwd ? deriveProjectIdentity(parsed.cwd) : identity;
-          if (!values.file && parsed.cwd && sessionIdentity.projectKey !== identity.projectKey) {
+          if (!values.file && sessionIdentity.projectKey !== identity.projectKey) {
             warnings.push(
               `${adapter.id}:${filePath}: skipped foreign project transcript (projectKey=${sessionIdentity.projectKey}, expected=${identity.projectKey})`,
             );
@@ -790,17 +797,7 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
   try {
     const predictionStore = new PredictionStore(db);
     const metrics = predictionStore.computeEvaluationMetrics({ agent, projectKey });
-    const recentTelemetry = predictionStore.getRecentCacheTelemetry({ agent, projectKey, limit: 100 });
-
-    const cacheBreakdown = {
-      verified_hit: 0,
-      verified_miss: 0,
-      expired_or_compacted: 0,
-      unverified: 0,
-    };
-    for (const row of recentTelemetry) {
-      cacheBreakdown[row.status] += 1;
-    }
+    const cacheBreakdown = predictionStore.getCacheTelemetryBreakdown({ agent, projectKey });
 
     const payload = {
       filter: { agent: agent ?? "all", projectKey: projectKey ?? "all" },
@@ -1017,14 +1014,24 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         return syncedFiles;
       };
 
+      const forced = Boolean(values.force && (!samplesReady || !adoptionReady));
       config.v2.enabled = true;
+      if (forced && values.reason?.trim()) {
+        config.v2.v1ReliabilityOverride = {
+          acknowledged: true,
+          reason: values.reason.trim(),
+        };
+      } else {
+        delete config.v2.v1ReliabilityOverride;
+      }
       saveConfig(config, paths);
       const syncedHooks = await syncInstalledClaudeHooks(true);
 
       const res = {
         enabled: true,
-        forced: Boolean(values.force && (!samplesReady || !adoptionReady)),
-        reason: values.reason ?? undefined,
+        forced,
+        reason: values.reason?.trim() || undefined,
+        v1ReliabilityOverride: config.v2.v1ReliabilityOverride ?? undefined,
         syncedHooks,
       };
       if (values.json) {
@@ -1108,15 +1115,68 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
   }
 }
 
-async function cmdHook(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
-  const { values, positionals } = parseArgs({
-    args,
-    options: {
-      sync: { type: "boolean", default: false },
-      "payload-file": { type: "string" },
-    },
-    allowPositionals: true,
+function emitFailClosedPreToolDeny(io: CliIo, agentHint?: string): number {
+  if (agentHint === "claude") {
+    writeOut(
+      io,
+      `${JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          permissionDecisionReason:
+            "tab prediction branch is read-only; blocked tool execution (fail-closed guard).",
+        },
+      })}\n`,
+    );
+    return 0;
+  }
+  writeOut(
+    io,
+    `${JSON.stringify({
+      decision: "deny",
+      reason: "tab prediction branch is read-only; blocked tool execution (fail-closed guard).",
+    })}\n`,
+  );
+  return 0;
+}
+
+function isPreToolGuardInvocation(args: readonly string[]): boolean {
+  return args.some((arg) => {
+    const lower = arg.toLowerCase();
+    return lower === "pre-tool-guard" || lower === "pretool-guard";
   });
+}
+
+async function cmdHook(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
+  const inPredictionBranch = (() => {
+    try {
+      return isPredictionBranchProcess(env);
+    } catch {
+      return false;
+    }
+  })();
+
+  let values: { sync?: boolean; "payload-file"?: string };
+  let positionals: string[];
+  try {
+    const parsed = parseArgs({
+      args,
+      options: {
+        sync: { type: "boolean", default: false },
+        "payload-file": { type: "string" },
+      },
+      allowPositionals: true,
+    });
+    values = parsed.values;
+    positionals = parsed.positionals;
+  } catch {
+    if (inPredictionBranch && isPreToolGuardInvocation(args)) {
+      const agentHint = args.find((a) => isAgentId(a.toLowerCase()))?.toLowerCase();
+      return emitFailClosedPreToolDeny(io, agentHint);
+    }
+    writeOut(io, "{}\n");
+    return 0;
+  }
 
   // Normalize all supported hook calling conventions:
   // 1. `tab hook stop <agent>` | `tab hook pre-tool-guard <agent>` | `tab hook worker <agent> --payload-file <f>`
@@ -1140,6 +1200,9 @@ async function cmdHook(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   }
 
   if (!isAgentId(agentStr)) {
+    if (action === "pre-tool-guard" && inPredictionBranch) {
+      return emitFailClosedPreToolDeny(io);
+    }
     // Fail-safe for host hook callers: always exit 0 with `{}`
     writeOut(io, "{}\n");
     return 0;
