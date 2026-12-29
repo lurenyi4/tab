@@ -108,7 +108,8 @@ Commands:
   uninstall <codex|pi|claude|antigravity|all> [opts]    Remove only tab-owned hooks/extension (--scope user|project, --cwd, --json)
   ingest [--agent <id>] [--file <path>] [--cwd <dir>]   Parse & index transcripts and run deterministic calibration
   soul [show|rules|calibrate|revert <id>|undo|history]  Inspect, calibrate, or revert global SOUL.md preferences
-  clip [latest|list|copy [id]|osc52 [id]]               Recover queued suggestions or copy on demand
+  clip [latest|list|copy [id] [--alt <n>]|osc52 [id] [--alt <n>]]
+                                                        Recover queued suggestions or copy primary/alternate on demand
   history [search <query> --cwd <dir>|stats]            Project-isolated FTS5 history search & stats
   metrics [--agent <id>] [--cwd <dir>] [--json]         Show all 7 calibration metrics & honest KV-Cache telemetry
   eval [--agent <id>] [--cwd <dir>] [--json]            Run leak-free offline masked historical replay (4 baselines)
@@ -586,6 +587,30 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   }
 }
 
+function formatClipHelp(): string {
+  return `Usage:
+  tab clip latest [--alt <n>] [--agent <id>] [--cwd <dir>] [--json]
+  tab clip list [--limit <n>] [--agent <id>] [--cwd <dir>] [--json]
+  tab clip copy [id-or-prefix] [--alt <n>] [--agent <id>] [--cwd <dir>] [--json]
+  tab clip osc52 [id-or-prefix] [--alt <n>] [--agent <id>] [--cwd <dir>] [--json]
+
+Options:
+  --alt <n>        Select 1-based alternate suggestion index (as shown by \`tab clip list\`)
+  --agent <id>     Filter queue by coding agent (codex, pi, claude, antigravity)
+  --cwd <dir>      Filter queue by project directory
+  --limit <n>      Maximum items to display in \`list\` (default: 20)
+  --json           Emit machine-readable JSON output
+  -h, --help       Show help for \`tab clip\`
+`;
+}
+
+function parsePositiveAltIndex(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
+}
+
 async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
   const { values, positionals } = parseArgs({
     args,
@@ -593,12 +618,37 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
       agent: { type: "string" },
       cwd: { type: "string" },
       limit: { type: "string" },
+      alt: { type: "string" },
+      help: { type: "boolean", short: "h", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
   });
 
   const action = positionals[0] ?? "latest";
+  if (values.help || action === "help") {
+    writeOut(io, formatClipHelp());
+    return 0;
+  }
+
+  let altIndex: number | undefined;
+  if (values.alt !== undefined) {
+    const parsedAlt = parsePositiveAltIndex(values.alt);
+    if (parsedAlt === null) {
+      if (values.json) {
+        printJson(io, {
+          ...(action === "copy" || action === "osc52" ? { copied: false } : { item: null }),
+          reason: "invalid_alt_index",
+          alt: values.alt,
+        });
+      } else {
+        writeErr(io, `Invalid --alt value "${values.alt}". Expected a positive integer (1, 2, ...).\n`);
+      }
+      return 1;
+    }
+    altIndex = parsedAlt;
+  }
+
   const paths = resolveTabPaths(undefined, env);
   ensureTabHome(paths);
   const config = loadConfig(paths);
@@ -620,10 +670,47 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
         agent,
         includeConsumed: true,
       });
+      if (!item) {
+        if (values.json) {
+          printJson(io, { item: null });
+        } else {
+          writeOut(io, "No queued suggestions found.\n");
+        }
+        return 0;
+      }
+
+      if (altIndex !== undefined) {
+        const alternates = item.alternates ?? [];
+        const selectedAlternate = alternates[altIndex - 1];
+        if (!selectedAlternate) {
+          if (values.json) {
+            printJson(io, {
+              item,
+              altIndex,
+              selectedAlternate: null,
+              reason: "alternate_not_found",
+              availableAlternates: alternates.length,
+            });
+          } else if (alternates.length === 0) {
+            writeErr(io, `Suggestion [${item.id.slice(0, 8)}] has no alternate suggestions.\n`);
+          } else {
+            writeErr(
+              io,
+              `Alternate #${altIndex} not found for suggestion [${item.id.slice(0, 8)}] (available: 1..${alternates.length}).\n`,
+            );
+          }
+          return 1;
+        }
+        if (values.json) {
+          printJson(io, { item, altIndex, selectedAlternate, text: selectedAlternate.text });
+        } else {
+          writeOut(io, `${selectedAlternate.text}\n`);
+        }
+        return 0;
+      }
+
       if (values.json) {
         printJson(io, { item });
-      } else if (!item) {
-        writeOut(io, "No queued suggestions found.\n");
       } else {
         writeOut(io, `${item.text}\n`);
       }
@@ -648,6 +735,12 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
             io,
             `[${item.id.slice(0, 8)}] (${item.agent}/${item.kind}, conf=${item.confidence.toFixed(2)}, clip=${item.clipboardStatus}) ${item.text}\n`,
           );
+          if (item.alternates && item.alternates.length > 0) {
+            for (let i = 0; i < item.alternates.length; i++) {
+              const alt = item.alternates[i]!;
+              writeOut(io, `  alt ${i + 1} (${alt.kind}): ${alt.text}\n`);
+            }
+          }
         }
       }
       return 0;
@@ -655,9 +748,36 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
 
     if (action === "copy" || action === "osc52") {
       const id = positionals[1]?.trim();
-      const item = id
-        ? predictionStore.getSuggestionById(id)
-        : predictionStore.getLatestSuggestion({ projectKey, agent, includeConsumed: true });
+      let item = null;
+      if (id) {
+        const lookup = predictionStore.resolveSuggestionByIdOrPrefix(id, { projectKey, agent });
+        if (lookup.status === "ambiguous") {
+          if (values.json) {
+            printJson(io, {
+              copied: false,
+              reason: "ambiguous_suggestion_id",
+              query: id,
+              matches: lookup.matches.map((m) => ({
+                id: m.id,
+                agent: m.agent,
+                text: m.text,
+              })),
+            });
+          } else {
+            const matchSummary = lookup.matches.map((m) => m.id).join(", ");
+            writeErr(
+              io,
+              `Ambiguous suggestion prefix "${id}" matched ${lookup.matches.length} items: ${matchSummary}. Provide a longer ID prefix.\n`,
+            );
+          }
+          return 1;
+        }
+        if (lookup.status === "found") {
+          item = lookup.item;
+        }
+      } else {
+        item = predictionStore.getLatestSuggestion({ projectKey, agent, includeConsumed: true });
+      }
 
       if (!item) {
         if (values.json) {
@@ -668,6 +788,30 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
         return 1;
       }
 
+      const alternates = item.alternates ?? [];
+      const selectedAlternate = altIndex !== undefined ? alternates[altIndex - 1] : undefined;
+      if (altIndex !== undefined && !selectedAlternate) {
+        if (values.json) {
+          printJson(io, {
+            copied: false,
+            reason: "alternate_not_found",
+            id: item.id,
+            altIndex,
+            availableAlternates: alternates.length,
+          });
+        } else if (alternates.length === 0) {
+          writeErr(io, `Suggestion [${item.id.slice(0, 8)}] has no alternate suggestions.\n`);
+        } else {
+          writeErr(
+            io,
+            `Alternate #${altIndex} not found for suggestion [${item.id.slice(0, 8)}] (available: 1..${alternates.length}).\n`,
+          );
+        }
+        return 1;
+      }
+
+      const textToCopy = selectedAlternate ? selectedAlternate.text : item.text;
+
       const clipboard =
         io.clipboard ??
         new ClipboardManager({
@@ -676,7 +820,7 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
           db,
           ownerStatePath: paths.clipboardOwnerPath,
         });
-      const result = await clipboard.writeManual(item.text, {
+      const result = await clipboard.writeManual(textToCopy, {
         osc52: action === "osc52",
         predictionId: item.predictionId,
       });
@@ -685,16 +829,27 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
       }
 
       if (values.json) {
-        printJson(io, { copied: result.status === "written", item, result });
+        printJson(io, {
+          copied: result.status === "written",
+          item,
+          result,
+          copiedText: textToCopy,
+          altIndex: altIndex ?? null,
+          selectedAlternate: selectedAlternate ?? null,
+        });
       } else if (result.status === "written") {
-        writeOut(io, `Copied suggestion [${item.id.slice(0, 8)}] via ${result.backend}.\n`);
+        const altLabel = altIndex !== undefined ? ` alt #${altIndex}` : "";
+        writeOut(io, `Copied suggestion [${item.id.slice(0, 8)}]${altLabel} via ${result.backend}.\n`);
       } else {
-        writeErr(io, `Clipboard copy skipped/failed (${result.status}): ${result.reason ?? "unavailable"}\n${item.text}\n`);
+        writeErr(io, `Clipboard copy skipped/failed (${result.status}): ${result.reason ?? "unavailable"}\n${textToCopy}\n`);
       }
       return result.status === "written" ? 0 : 1;
     }
 
-    writeErr(io, `Unknown clip subcommand "${action}". Expected: latest, list, copy [id], osc52 [id].\n`);
+    writeErr(
+      io,
+      `Unknown clip subcommand "${action}". Expected: latest, list, copy [id] [--alt <n>], osc52 [id] [--alt <n>].\n`,
+    );
     return 1;
   } finally {
     db.close();
