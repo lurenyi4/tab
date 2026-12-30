@@ -87,9 +87,11 @@ export interface ListLearningCandidatesOptions {
   sinceTimestamp?: string;
   /** Strictly exclude messages at or after this ISO timestamp (leak-free offline replay). */
   beforeTimestamp?: string;
-  /** Keyset cursor: resume strictly after `(afterTimestamp, afterId)` in ascending order. */
+  /** Keyset cursor: resume strictly after `(afterTimestamp, afterId)` when `orderBy === "timestamp"`, or `id > afterId` when `orderBy === "id"`. */
   afterTimestamp?: string;
   afterId?: number;
+  /** Ordering strategy: `"id"` for monotonic live incremental calibration, `"timestamp"` (default) for chronological replay. */
+  orderBy?: "timestamp" | "id";
   limit?: number;
 }
 
@@ -552,14 +554,21 @@ export class HistoryStore {
       where.push("timestamp < ?");
       params.push(options.beforeTimestamp);
     }
-    if (options.afterTimestamp !== undefined && options.afterId !== undefined) {
+    const orderById = options.orderBy === "id";
+    if (orderById) {
+      if (options.afterId !== undefined) {
+        where.push("id > ?");
+        params.push(options.afterId);
+      }
+    } else if (options.afterTimestamp !== undefined && options.afterId !== undefined) {
       where.push("(timestamp > ? OR (timestamp = ? AND id > ?))");
       params.push(options.afterTimestamp, options.afterTimestamp, options.afterId);
     }
     params.push(limit);
 
+    const orderSql = orderById ? "ORDER BY id ASC" : "ORDER BY timestamp ASC, id ASC";
     const rows = this.db.all<RawMessageRow>(
-      `SELECT * FROM messages WHERE ${where.join(" AND ")} ORDER BY timestamp ASC, id ASC LIMIT ?`,
+      `SELECT * FROM messages WHERE ${where.join(" AND ")} ${orderSql} LIMIT ?`,
       params,
     );
     return rows.map(mapMessageRow);

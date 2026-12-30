@@ -15,9 +15,11 @@ import {
   createDefaultConfig,
   createLiveAdapterReplayRunner,
   createPiRuntimeDeps,
+  hasPiTabExtension,
   HistoryStore,
   openTabDatabase,
   PiAdapter,
+  planPiUninstall,
   PredictionStore,
   quotePowerShellArg,
   quoteShellArg,
@@ -29,6 +31,7 @@ import {
   SoulCalibrator,
   SoulStore,
   TabOrchestrator,
+  uninstallPiExtension,
   type AgentAdapter,
   type BranchPredictionRequest,
   type BranchPredictionResponse,
@@ -1123,5 +1126,74 @@ describe("P1.4 + Pass 2: Windows quoteShellArg semantics (cmd.exe vs PowerShell)
       encoding: "utf8",
     });
     assert.equal(echoedUnc, uncPayload);
+  });
+
+  it("symmetrically removes tab-owned Pi packages entries (e.g. npm:tab-intent), preserves dry-run read-only, and passes hasPiTabExtension readback", async () => {
+    const dir = makeTempDir("tab-pi-symmetric-uninstall-");
+    try {
+      const piAgentDir = join(dir, "pi-agent");
+      mkdirSync(piAgentDir, { recursive: true });
+      const settingsPath = join(piAgentDir, "settings.json");
+
+      // Case 1: Only `packages` contains `npm:tab-intent` alongside a sibling package
+      const initialRaw = `${JSON.stringify(
+        {
+          packages: ["npm:tab-intent", "npm:sibling-pkg"],
+          theme: "dark",
+        },
+        null,
+        2,
+      )}\n`;
+      writeFileSync(settingsPath, initialRaw, "utf8");
+      assert.equal(hasPiTabExtension(settingsPath), true);
+
+      // Dry-run via planPiUninstall AND CLI `--dry-run` MUST NOT mutate disk
+      const dryPlan = await planPiUninstall({ scope: "user" }, { piAgentDir });
+      assert.equal(dryPlan.plan.changes[0]?.action, "update");
+      assert.equal(readFileSync(settingsPath, "utf8"), initialRaw);
+
+      let cliDryOut = "";
+      const dryExit = await runCli(["uninstall", "pi", "--scope", "user", "--dry-run", "--json"], {
+        env: { ...process.env, PI_AGENT_DIR: piAgentDir },
+        cwd: dir,
+        stdout: (c) => {
+          cliDryOut += c;
+        },
+      });
+      assert.equal(dryExit, 0);
+      assert.equal(readFileSync(settingsPath, "utf8"), initialRaw, "--dry-run must be strictly read-only");
+      const parsedDry = JSON.parse(cliDryOut);
+      assert.equal(parsedDry.plans[0].changes[0].action, "update");
+
+      // Real uninstall removes `npm:tab-intent`, preserves `npm:sibling-pkg` and `theme`, and passes readback
+      const uninstallPlan = await uninstallPiExtension({ scope: "user" }, { piAgentDir });
+      assert.equal(uninstallPlan.changes[0]?.action, "update");
+      assert.equal(hasPiTabExtension(settingsPath), false);
+      const after1 = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+      assert.deepEqual(after1.packages, ["npm:sibling-pkg"]);
+      assert.equal(after1.theme, "dark");
+
+      // Case 2: Both `extensions` and `packages` contain tab-owned entries (including versioned specifier)
+      writeFileSync(
+        settingsPath,
+        `${JSON.stringify(
+          {
+            extensions: ["tab-intent/pi-extension", "user-ext"],
+            packages: ["npm:tab-intent@0.1.0"],
+          },
+          null,
+          2,
+        )}\n`,
+        "utf8",
+      );
+      assert.equal(hasPiTabExtension(settingsPath), true);
+      await uninstallPiExtension({ scope: "user" }, { piAgentDir });
+      assert.equal(hasPiTabExtension(settingsPath), false);
+      const after2 = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+      assert.deepEqual(after2.extensions, ["user-ext"]);
+      assert.equal("packages" in after2, false, "Empty packages array should be removed cleanly");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

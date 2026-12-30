@@ -60,7 +60,16 @@ jobs:
           node ./dist/cli/index.js clip --help
           node ./dist/cli/index.js verify --help
           node ./dist/cli/index.js doctor --json
-          node ./dist/cli/index.js verify --json
+          # With 0 agent CLIs installed on ubuntu-latest, `tab verify` MUST fail closed (exit 1, passed: false).
+          node -e '
+            const { spawnSync } = require("node:child_process");
+            const res = spawnSync(process.execPath, ["./dist/cli/index.js", "verify", "--json"], { encoding: "utf8" });
+            const report = JSON.parse(res.stdout);
+            if (res.status !== 1 || report.passed !== false || report.summary.passed !== 0) {
+              console.error("Expected fail-closed verify report with 0 installed agents", { status: res.status, report });
+              process.exit(1);
+            }
+          '
 
   live-verify:
     name: Live CLI Verification (Manual Dispatch)
@@ -83,5 +92,15 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Run isolated live CLI verification
-        run: npm run verify -- --json
+      - name: Run isolated live CLI verification (fail-closed)
+        run: |
+          set -o pipefail
+          npm run verify -- --json | tee /tmp/tab-live-verify.json
+          node -e '
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync("/tmp/tab-live-verify.json", "utf8"));
+            if (!report.passed || report.summary.passed < 1 || report.summary.failed > 0) {
+              console.error("Live verification failed closed:", report.summary);
+              process.exit(1);
+            }
+          '

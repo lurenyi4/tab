@@ -161,6 +161,7 @@ export interface OrchestratorRunResult {
   cacheMetrics: CacheMetrics | null;
   stale: boolean;
   skipReason?: string;
+  adapterError?: string;
 }
 
 interface SessionSlot {
@@ -850,6 +851,7 @@ export class TabOrchestrator {
           calibrationOutcome,
           cacheMetrics: effectiveCacheMetrics,
           stale: true,
+          ...(response.error ? { adapterError: response.error } : {}),
         };
       }
 
@@ -1090,6 +1092,7 @@ export class TabOrchestrator {
         calibrationOutcome,
         cacheMetrics: parsed.cacheMetrics,
         stale: false,
+        ...(response.error ? { adapterError: response.error } : {}),
       };
     } finally {
       options.signal?.removeEventListener("abort", onExternalAbort);

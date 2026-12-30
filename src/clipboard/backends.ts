@@ -69,11 +69,17 @@ export interface ClipboardRuntimeDeps {
   now?: () => number;
 }
 
+export type ClipboardOwnershipCapability =
+  | "change_token"
+  | "linux_owner_pid"
+  | "write_only_no_ownership";
+
 export interface DetectedClipboardBackend {
   backend: ClipboardBackend;
   isRemoteSsh: boolean;
   isHeadless: boolean;
   supportsChangeToken: boolean;
+  ownershipCapability: ClipboardOwnershipCapability;
   reason?: string;
 }
 
@@ -405,6 +411,7 @@ export function detectClipboardBackend(
       isRemoteSsh: true,
       isHeadless: false,
       supportsChangeToken: false,
+      ownershipCapability: "write_only_no_ownership",
       reason: "Remote SSH session detected; skipping host clipboard write",
     };
   }
@@ -416,6 +423,7 @@ export function detectClipboardBackend(
         isRemoteSsh: false,
         isHeadless: true,
         supportsChangeToken: false,
+        ownershipCapability: "write_only_no_ownership",
         reason: "pbcopy not found on macOS PATH",
       };
     }
@@ -424,6 +432,7 @@ export function detectClipboardBackend(
       isRemoteSsh: false,
       isHeadless: false,
       supportsChangeToken: true,
+      ownershipCapability: "change_token",
     };
   }
 
@@ -435,6 +444,7 @@ export function detectClipboardBackend(
         isRemoteSsh: false,
         isHeadless: false,
         supportsChangeToken: true,
+        ownershipCapability: "change_token",
       };
     }
     const hasClip = deps.hasCommand("clip.exe") || deps.hasCommand("clip");
@@ -444,6 +454,7 @@ export function detectClipboardBackend(
         isRemoteSsh: false,
         isHeadless: false,
         supportsChangeToken: false,
+        ownershipCapability: "write_only_no_ownership",
       };
     }
     return {
@@ -451,6 +462,7 @@ export function detectClipboardBackend(
       isRemoteSsh: false,
       isHeadless: true,
       supportsChangeToken: false,
+      ownershipCapability: "write_only_no_ownership",
       reason: "Neither powershell.exe nor clip.exe found on Windows PATH",
     };
   }
@@ -465,6 +477,7 @@ export function detectClipboardBackend(
         isRemoteSsh: false,
         isHeadless: true,
         supportsChangeToken: false,
+        ownershipCapability: "write_only_no_ownership",
         reason: "Headless Linux environment (neither WAYLAND_DISPLAY nor DISPLAY set)",
       };
     }
@@ -475,6 +488,7 @@ export function detectClipboardBackend(
         isRemoteSsh: false,
         isHeadless: false,
         supportsChangeToken: false,
+        ownershipCapability: "linux_owner_pid",
       };
     }
 
@@ -484,6 +498,7 @@ export function detectClipboardBackend(
         isRemoteSsh: false,
         isHeadless: false,
         supportsChangeToken: false,
+        ownershipCapability: "linux_owner_pid",
       };
     }
 
@@ -493,6 +508,7 @@ export function detectClipboardBackend(
         isRemoteSsh: false,
         isHeadless: false,
         supportsChangeToken: false,
+        ownershipCapability: "linux_owner_pid",
       };
     }
 
@@ -501,6 +517,7 @@ export function detectClipboardBackend(
       isRemoteSsh: false,
       isHeadless: true,
       supportsChangeToken: false,
+      ownershipCapability: "write_only_no_ownership",
       reason: "No supported Linux clipboard utility (wl-copy, xclip, xsel) available",
     };
   }
@@ -510,6 +527,7 @@ export function detectClipboardBackend(
     isRemoteSsh: false,
     isHeadless: true,
     supportsChangeToken: false,
+    ownershipCapability: "write_only_no_ownership",
     reason: `Unsupported clipboard platform: ${deps.platform}`,
   };
 }

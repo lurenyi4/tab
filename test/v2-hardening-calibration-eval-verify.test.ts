@@ -1112,4 +1112,226 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
       `node --disable-warning=ExperimentalWarning "${winPath}" hook codex-stop`,
     );
   });
+
+  it("fails closed in runLiveVerification for malformed JSON, meta_analysis_rejected, codex_standalone_unsupported, and 0 installed agents", async () => {
+    // 1. Malformed non-JSON prose -> Probe 1 & Probe 3 must fail (malformed_output)
+    const malformedAdapter = makeMockAdapter("claude", {
+      installed: true,
+      rawText: "I think you should probably run tests next, not sure though.",
+    });
+    const malformedReport = await runLiveVerification({
+      agents: ["claude"],
+      registry: new AdapterRegistry([malformedAdapter]),
+    });
+    assert.equal(malformedReport.passed, false);
+    assert.equal(malformedReport.summary.failed, 1);
+    const malformedProbe1 = malformedReport.agents[0]!.probes.find((p) => p.probe === "model_fidelity");
+    const malformedProbe3 = malformedReport.agents[0]!.probes.find(
+      (p) => p.probe === "clipboard_queue_delivery",
+    );
+    assert.equal(malformedProbe1?.status, "failed");
+    assert.equal(malformedProbe1?.details?.abstainCode, "malformed_output");
+    assert.equal(malformedProbe3?.status, "failed");
+
+    // 2. Meta-analysis masquerading as suggestion -> Probe 1 & Probe 3 must fail (meta_analysis_rejected)
+    const metaAdapter = makeMockAdapter("claude", {
+      installed: true,
+      rawText: JSON.stringify({
+        decision: "SUGGEST",
+        suggestion: "Based on the conversation, the user will likely want to run the test suite next.",
+        kind: "verify",
+        confidence: 0.9,
+        reasoning: "Meta summary.",
+      }),
+    });
+    const metaReport = await runLiveVerification({
+      agents: ["claude"],
+      registry: new AdapterRegistry([metaAdapter]),
+    });
+    assert.equal(metaReport.passed, false);
+    const metaProbe1 = metaReport.agents[0]!.probes.find((p) => p.probe === "model_fidelity");
+    const metaProbe3 = metaReport.agents[0]!.probes.find(
+      (p) => p.probe === "clipboard_queue_delivery",
+    );
+    assert.equal(metaProbe1?.status, "failed");
+    assert.equal(metaProbe1?.details?.abstainCode, "meta_analysis_rejected");
+    assert.equal(metaProbe3?.status, "failed");
+
+    // 3. Adapter error (codex_standalone_unsupported) -> Probe 1 & Probe 3 must fail
+    const codexErrorBase = makeMockAdapter("codex", { installed: true });
+    const codexErrorAdapter: AgentAdapter = {
+      ...codexErrorBase,
+      async runBranchPrediction(): Promise<BranchPredictionResponse> {
+        return {
+          rawText: null,
+          toolCallBlocked: false,
+          stale: false,
+          model: "gpt-5.4",
+          provider: "openai",
+          cacheMetrics: {
+            status: "unverified",
+            prefixConsistent: false,
+            inputTokens: null,
+            cachedInputTokens: null,
+            cacheCreationInputTokens: null,
+            outputTokens: null,
+            hitRate: null,
+            latencyMs: 5,
+            extraCostUsd: null,
+            reason: "codex_standalone_unsupported",
+          },
+          error: "codex_standalone_unsupported: standalone synthetic sessions are not supported",
+        };
+      },
+    };
+    const codexErrReport = await runLiveVerification({
+      agents: ["codex"],
+      registry: new AdapterRegistry([codexErrorAdapter]),
+    });
+    assert.equal(codexErrReport.passed, false);
+    const codexProbe1 = codexErrReport.agents[0]!.probes.find((p) => p.probe === "model_fidelity");
+    const codexProbe3 = codexErrReport.agents[0]!.probes.find(
+      (p) => p.probe === "clipboard_queue_delivery",
+    );
+    assert.equal(codexProbe1?.status, "failed");
+    assert.equal(codexProbe3?.status, "failed");
+    assert.match(codexProbe3?.summary ?? "", /codex_standalone_unsupported/);
+
+    // 4. Zero installed agents -> fails closed (passed: false, CLI exitCode === 1)
+    const zeroRegistry = new AdapterRegistry([
+      makeMockAdapter("claude", { installed: false }),
+      makeMockAdapter("codex", { installed: false }),
+      makeMockAdapter("pi", { installed: false }),
+      makeMockAdapter("antigravity", { installed: false }),
+    ]);
+    const zeroReport = await runLiveVerification({ registry: zeroRegistry });
+    assert.equal(zeroReport.passed, false);
+    assert.equal(zeroReport.summary.passed, 0);
+    assert.equal(zeroReport.summary.failed, 0);
+    assert.equal(zeroReport.summary.skippedUninstalled, 4);
+
+    let cliOut = "";
+    const zeroExit = await runCli(["verify", "--json"], {
+      registry: zeroRegistry,
+      stdout: (c) => {
+        cliOut += c;
+      },
+    });
+    assert.equal(zeroExit, 1);
+    const parsedZero = JSON.parse(cliOut);
+    assert.equal(parsedZero.passed, false);
+    assert.equal(parsedZero.summary.passed, 0);
+
+    // 5. Legitimate model ABSTAIN (`model_abstained`) passes Probe 1 and verifies SQLite suggestion_queue readback in Probe 3
+    const abstainAdapter = makeMockAdapter("claude", {
+      installed: true,
+      rawText: JSON.stringify({
+        decision: "ABSTAIN",
+        suggestion: null,
+        kind: null,
+        confidence: 0.85,
+        reasoning: "Work is complete; waiting for user's next goal.",
+      }),
+    });
+    const abstainReport = await runLiveVerification({
+      agents: ["claude"],
+      registry: new AdapterRegistry([abstainAdapter]),
+    });
+    assert.equal(abstainReport.passed, true);
+    const abstainProbe1 = abstainReport.agents[0]!.probes.find((p) => p.probe === "model_fidelity");
+    const abstainProbe3 = abstainReport.agents[0]!.probes.find(
+      (p) => p.probe === "clipboard_queue_delivery",
+    );
+    assert.equal(abstainProbe1?.status, "passed");
+    assert.equal(abstainProbe1?.details?.abstainCode, "model_abstained");
+    assert.equal(abstainProbe3?.status, "passed");
+    assert.match(abstainProbe3?.summary ?? "", /suggestion_queue readback verified/);
+  });
+
+  it("processes backfilled historical messages with timestamps older than the saved cursor via monotonic SQLite row-id", () => {
+    const dir = makeTempDir("tab-monotonic-cursor-");
+    try {
+      const paths = resolveTabPaths(join(dir, "tab-home"));
+      const db = openTabDatabase(paths.dbPath);
+      try {
+        const historyStore = new HistoryStore(db);
+        const predictionStore = new PredictionStore(db);
+        const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
+        soulStore.ensureInitialized();
+        const calibrator = new SoulCalibrator({
+          soulStore,
+          historyStore,
+          predictionStore,
+          minEvidenceCount: 2,
+        });
+
+        // First: ingest a newer message (2026-04-10)
+        const newerIngest = historyStore.ingestMessage({
+          agent: "claude",
+          sessionId: "sess-newer",
+          projectKey: "proj-a",
+          projectRoot: "/tmp/proj-a",
+          sourceMessageId: "msg-newer-1",
+          messageIndex: 0,
+          role: "user",
+          text: "Always run unit tests first before finishing.",
+          provenance: "human_direct",
+          timestamp: "2026-04-10T12:00:00.000Z",
+        });
+        assert.equal(newerIngest.inserted, true);
+
+        const firstRun = calibrator.calibrateFromHistory();
+        assert.equal(firstRun.candidatesScanned, 1);
+        assert.equal(firstRun.promotedRules.length, 0, "1 evidence point should not promote yet");
+        const cursorAfterFirst = predictionStore.getCalibrationCursor("messages_learning_v1");
+        assert.ok(cursorAfterFirst);
+        assert.equal(cursorAfterFirst.lastId, String(newerIngest.message!.id));
+
+        // Second: backfill an OLDER historical message (2026-04-01 < 2026-04-10) with a higher SQLite row id
+        const backfilledIngest = historyStore.ingestMessage({
+          agent: "codex",
+          sessionId: "sess-backfill",
+          projectKey: "proj-b",
+          projectRoot: "/tmp/proj-b",
+          sourceMessageId: "msg-backfill-1",
+          messageIndex: 0,
+          role: "user",
+          text: "Please always run tests before marking this done.",
+          provenance: "human_direct",
+          timestamp: "2026-04-01T08:00:00.000Z",
+        });
+        assert.equal(backfilledIngest.inserted, true);
+        assert.ok(backfilledIngest.message!.id > newerIngest.message!.id);
+
+        const secondRun = calibrator.calibrateFromHistory();
+        assert.equal(
+          secondRun.candidatesScanned,
+          1,
+          "Backfilled message with older timestamp MUST be scanned via monotonic id > last_seen_id",
+        );
+        assert.equal(
+          secondRun.promotedRules.length,
+          1,
+          "Combined evidence from newer + backfilled older message should promote rule to SOUL.md",
+        );
+        const cursorAfterSecond = predictionStore.getCalibrationCursor("messages_learning_v1");
+        assert.equal(cursorAfterSecond?.lastId, String(backfilledIngest.message!.id));
+
+        // Third: temporal replay (`beforeTimestamp`) still strictly filters by timestamp < beforeTimestamp
+        const replayBefore = calibrator.calibrateFromHistory({
+          beforeTimestamp: "2026-04-05T00:00:00.000Z",
+          dryRun: true,
+        });
+        assert.equal(
+          replayBefore.candidatesScanned,
+          1,
+          "Temporal replay must include only messages with timestamp < beforeTimestamp",
+        );
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

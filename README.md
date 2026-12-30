@@ -71,16 +71,16 @@ See [docs/architecture.md](docs/architecture.md) for the full 12-section archite
 
 ### Prerequisites
 - **Node.js `>= 22.13.0`** (uses built-in `node:sqlite` + FTS5; tested on Node `v22.23.5`)
-- **pnpm** (for building from source)
+- **npm** (or `pnpm`, for building from source)
 
 ### Install & Build
 
 ```bash
-pnpm install
-pnpm run build
+npm ci
+npm run build
 ```
 
-You can run the built CLI via `node ./dist/cli/index.js` (or link globally with `pnpm link --global` to invoke `tab`).
+You can run the built CLI via `node ./dist/cli/index.js` (or install/link globally with `npm link` to invoke `tab`).
 
 ### Setup & Daily Workflow
 
@@ -91,9 +91,10 @@ tab init
 # 2. Check installed coding agents, hooks, SQLite/FTS5, clipboard backend & caveats
 tab doctor
 
-# 3. Preview and install hooks/extensions (idempotent; preserves all existing user hooks)
+# 3. Preview, install, or uninstall hooks/extensions (idempotent; preserves all existing user hooks)
 tab install all --dry-run
 tab install claude      # or: codex | pi | antigravity | all
+tab uninstall all --dry-run
 
 # 4. Inspect or copy queued predictions (essential over SSH / headless Linux)
 tab clip list
@@ -112,10 +113,11 @@ tab soul revert <ruleId>
 # 6. Project-isolated history search (bilingual EN + CJK BM25)
 tab history search "重构 middleware" --cwd .
 
-# 7. Passive calibration metrics, offline replay (+ anti-overfitting gate) & KV-Cache acceptance
+# 7. Passive calibration metrics, offline/live replay, live CLI verification & KV-Cache acceptance
 tab metrics
 tab eval
-pnpm run accept:cache   # or: tab accept cache [--mode offline|db|file] [--telemetry <path>]
+tab verify              # isolated 4-probe live CLI verification (fails closed on 0 verified agents)
+npm run accept:cache    # or: tab accept cache [--mode offline|db|file] [--telemetry <path>]
 ```
 
 ---
@@ -172,7 +174,7 @@ Reports all 7 canonical metrics (`verbatimAdoptionRate`, `avgEditDistance`, `sub
 
 ### Prefix-Cache Acceptance (`accept:cache`) & Weak-Model `SOUL.md` Drift Testing
 
-- **`pnpm run accept:cache` / `tab accept cache`**: Enforces byte-stable prefix discipline (static instructions + LF-normalized `SOUL.md` strictly before dynamic turn/git state, zero volatile leaks) and verifies KV-Cache prefix reuse in both deterministic offline mode (including an adversarial volatile-leak self-check) and live provider telemetry mode (`--mode db` or `--mode file --telemetry <usage.json>`).
+- **`npm run accept:cache` / `tab accept cache`**: Enforces byte-stable prefix discipline (static instructions + LF-normalized `SOUL.md` strictly before dynamic turn/git state, zero volatile leaks) and verifies KV-Cache prefix reuse in both deterministic offline mode (including an adversarial volatile-leak self-check) and live provider telemetry mode (`--mode db` or `--mode file --telemetry <usage.json>`).
 - **`tab soul drift`**: Evaluates distilled `SOUL.md` rules against a bilingual positive/negative (`goodOutputs`/`badOutputs`) calibration fixture suite and a pluggable weak-model adapter, auditing platitude degeneration and verifying measurable lift over both an empty baseline and a platitude-only `SOUL.md`.
 
 ---
@@ -180,10 +182,10 @@ Reports all 7 canonical metrics (`verbatimAdoptionRate`, `avgEditDistance`, `sub
 ## Development & Testing
 
 ```bash
-pnpm install
-pnpm run typecheck
-pnpm run build
-pnpm test
+npm ci
+npm run typecheck
+npm run build
+npm test
 ```
 
 All tests use Node.js's built-in test runner (`node --disable-warning=ExperimentalWarning --test`) against isolated temporary `TAB_HOME` directories — running tests never touches your real `~/.tab`, `~/.claude`, `~/.codex`, `~/.gemini`, or `~/.pi` configs.

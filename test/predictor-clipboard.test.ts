@@ -1465,4 +1465,124 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("models explicit ownershipCapability, fails closed on null changeToken, and succeeds across 2+ consecutive Windows clip.exe guard writes", async () => {
+    // 1. Explicit ownershipCapability per platform backend
+    assert.equal(
+      detectClipboardBackend(
+        makeMockDeps({ platform: "darwin", commands: ["pbcopy"], onRun: () => ({ ok: true, exitCode: 0, stdout: "" }) }).deps,
+        { allowRemoteSsh: false },
+      ).ownershipCapability,
+      "change_token",
+    );
+    assert.equal(
+      detectClipboardBackend(
+        makeMockDeps({ platform: "win32", commands: ["powershell.exe"], onRun: () => ({ ok: true, exitCode: 0, stdout: "" }) }).deps,
+        { allowRemoteSsh: false },
+      ).ownershipCapability,
+      "change_token",
+    );
+    assert.equal(
+      detectClipboardBackend(
+        makeMockDeps({
+          platform: "linux",
+          env: { WAYLAND_DISPLAY: "wayland-0" },
+          commands: ["wl-copy"],
+          onRun: () => ({ ok: true, exitCode: 0, stdout: "" }),
+        }).deps,
+        { allowRemoteSsh: false },
+      ).ownershipCapability,
+      "linux_owner_pid",
+    );
+    assert.equal(
+      detectClipboardBackend(
+        makeMockDeps({ platform: "win32", commands: ["clip.exe"], onRun: () => ({ ok: true, exitCode: 0, stdout: "" }) }).deps,
+        { allowRemoteSsh: false },
+      ).ownershipCapability,
+      "write_only_no_ownership",
+    );
+
+    // 2. macOS: osascript failure -> currentToken === null -> fail closed, NEVER invoke pbcopy
+    let macPbcopyCalls = 0;
+    const macNullDeps = makeMockDeps({
+      platform: "darwin",
+      commands: ["pbcopy", "osascript"],
+      onRun: (cmd) => {
+        if (cmd === "osascript") {
+          return { ok: false, exitCode: 1, stdout: "", errorMessage: "osascript denied" };
+        }
+        if (cmd === "pbcopy") {
+          macPbcopyCalls++;
+          return { ok: true, exitCode: 0, stdout: "" };
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      },
+    }).deps;
+    const macMgr = new ClipboardManager({ deps: macNullDeps, config: { mode: "guard" } });
+    const macRes = await macMgr.writeSuggestion({
+      text: "Do not overwrite user clipboard",
+      predictionTimestampMs: 1000,
+    });
+    assert.equal(macRes.status, "skipped_user_owns_clipboard");
+    assert.equal(macRes.clipboardStatus, "skipped_user_owns_clipboard");
+    assert.equal(macRes.queuedOnly, true);
+    assert.equal(macPbcopyCalls, 0);
+
+    // 3. Windows PowerShell: GetClipboardSequenceNumber failure -> currentToken === null -> fail closed
+    let psSetCalls = 0;
+    const psNullDeps = makeMockDeps({
+      platform: "win32",
+      commands: ["powershell.exe"],
+      onRun: (_cmd, args) => {
+        const script = args[args.length - 1] ?? "";
+        if (script === WINDOWS_SEQ_NUMBER_PS) {
+          return { ok: false, exitCode: 1, stdout: "", errorMessage: "powershell blocked" };
+        }
+        if (script === WINDOWS_SET_CLIPBOARD_PS) {
+          psSetCalls++;
+          return { ok: true, exitCode: 0, stdout: "" };
+        }
+        throw new Error(`Unexpected script: ${script}`);
+      },
+    }).deps;
+    const psMgr = new ClipboardManager({ deps: psNullDeps, config: { mode: "guard" } });
+    const psRes = await psMgr.writeSuggestion({
+      text: "Do not overwrite Windows user clipboard",
+      predictionTimestampMs: 1000,
+    });
+    assert.equal(psRes.status, "skipped_user_owns_clipboard");
+    assert.equal(psRes.clipboardStatus, "skipped_user_owns_clipboard");
+    assert.equal(psRes.queuedOnly, true);
+    assert.equal(psSetCalls, 0);
+
+    // 4. Windows clip.exe fallback: 3 consecutive writes in default `guard` mode succeed without Linux ownerPid errors
+    const clipWrites: string[] = [];
+    const clipDeps = makeMockDeps({
+      platform: "win32",
+      commands: ["clip.exe"],
+      onRun: (cmd, _args, opts) => {
+        assert.equal(cmd, "clip.exe");
+        clipWrites.push(opts?.input ?? "");
+        return { ok: true, exitCode: 0, stdout: "" };
+      },
+    }).deps;
+    const clipMgr = new ClipboardManager({ deps: clipDeps, config: { mode: "guard" } });
+    for (let i = 1; i <= 3; i++) {
+      const res = await clipMgr.writeSuggestion({
+        text: `Windows clip suggestion #${i}`,
+        predictionId: `clip-${i}`,
+        predictionTimestampMs: 1000 * i,
+        predictionSequence: i,
+      });
+      assert.equal(res.status, "written", `Write #${i} via clip.exe must succeed in guard mode`);
+      assert.equal(res.backend, "clip");
+      assert.equal(res.queuedOnly, false);
+      assert.ok(!(res.reason ?? "").includes("ownerPid"));
+    }
+    assert.deepEqual(clipWrites, [
+      "Windows clip suggestion #1",
+      "Windows clip suggestion #2",
+      "Windows clip suggestion #3",
+    ]);
+  });
 });
