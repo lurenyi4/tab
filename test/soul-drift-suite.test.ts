@@ -10,6 +10,7 @@ import {
   openTabDatabase,
   resolveTabPaths,
   runCli,
+  runOfflineHeuristicSimulator,
   runSoulDriftEvaluation,
   SoulStore,
   type ProposeSoulRuleInput,
@@ -341,5 +342,173 @@ describe("weak-model SOUL.md drift testing & positive/negative calibration suite
     ]);
     assert.equal(zhPlatitudeAudit.perRule[0]!.isPlatitude, true);
     assert.ok(zhPlatitudeAudit.perRule[0]!.specificityScore < 0.45);
+  });
+
+  it("negative counterexample: fresh tab init and a single unrelated rule must NOT false-positive PASS `tab soul drift`", async () => {
+    const tempHome = makeTempDir("tab-soul-drift-neg-");
+    const env = { ...process.env, TAB_HOME: tempHome };
+
+    // 1. Fresh `tab init` -> `tab soul show --json` must have 0 leaked runtimePack tokens
+    let initOut = "";
+    const initCode = await runCli(["init", "--json"], {
+      env,
+      stdout: (s) => {
+        initOut += s;
+      },
+    });
+    assert.equal(initCode, 0, initOut);
+
+    let showOut = "";
+    const showCode = await runCli(["soul", "show", "--json"], {
+      env,
+      stdout: (s) => {
+        showOut += s;
+      },
+    });
+    assert.equal(showCode, 0);
+    const showPayload = JSON.parse(showOut);
+    assert.equal(showPayload.runtimePack.text, "");
+    assert.equal(showPayload.runtimePack.estimatedTokens, 0);
+    assert.equal(showPayload.runtimePack.includedManualNotes, false);
+
+    // 2. Empty/boilerplate-only SOUL must FAIL `tab soul drift` with 0 lift
+    let emptyDriftOut = "";
+    const emptyDriftCode = await runCli(["soul", "drift", "--json"], {
+      env,
+      stdout: (s) => {
+        emptyDriftOut += s;
+      },
+    });
+    assert.equal(emptyDriftCode, 1);
+    const emptyDriftReport = JSON.parse(emptyDriftOut);
+    assert.equal(emptyDriftReport.passed, false);
+    assert.equal(emptyDriftReport.driftDetected, true);
+    assert.equal(emptyDriftReport.liftOverBaseline, 0);
+    assert.equal(emptyDriftReport.liftOverPlatitude, 0);
+
+    // 3. Add a single high-specificity but unrelated rule -> must STILL FAIL `tab soul drift` with 0 lift
+    const paths = resolveTabPaths(undefined, env);
+    const db = openTabDatabase(paths.dbPath);
+    try {
+      const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
+      const res = soulStore.proposeOrApplyRule({
+        id: "rule_unrelated_bullets",
+        section: "correction_style",
+        appliesWhen: "When summarizing architecture trade-offs in design discussions",
+        judgment: "Prefer concise numbered bullet lists over dense prose paragraphs",
+        action: "Format architecture summaries as short numbered bullet lists",
+        confidence: 0.9,
+        status: "confirmed",
+        evidence: [
+          { agent: "claude", sessionId: "s1", projectKey: "p1", messageIndex: 1, timestamp: "2026-12-20T10:00:00.000Z" },
+          { agent: "codex", sessionId: "s2", projectKey: "p2", messageIndex: 2, timestamp: "2026-12-20T11:00:00.000Z" },
+        ],
+      });
+      assert.equal(res.applied, true);
+    } finally {
+      db.close();
+    }
+
+    let unrelatedDriftOut = "";
+    const unrelatedDriftCode = await runCli(["soul", "drift", "--json"], {
+      env,
+      stdout: (s) => {
+        unrelatedDriftOut += s;
+      },
+    });
+    assert.equal(unrelatedDriftCode, 1);
+    const unrelatedDriftReport = JSON.parse(unrelatedDriftOut);
+    assert.equal(unrelatedDriftReport.passed, false);
+    assert.equal(unrelatedDriftReport.driftDetected, true);
+    assert.equal(unrelatedDriftReport.liftOverBaseline, 0);
+    assert.equal(unrelatedDriftReport.liftOverPlatitude, 0);
+
+    // 4. Even if raw boilerplate headings (`# `, `## `, `### `), multi-line HTML comments, or section slugs
+    // appear in soulPack, simulator must NOT fabricate lift
+    const boilerplatePackReport = await runSoulDriftEvaluation({
+      candidateRules: [
+        makeStoredRule({
+          id: "rule_unrelated_bullets",
+          section: "correction_style",
+          category: "communication",
+          appliesWhen: "When summarizing architecture trade-offs in design discussions",
+          judgment: "Prefer concise numbered bullet lists over dense prose paragraphs",
+          action: "Format architecture summaries as short numbered bullet lists",
+          evidenceCount: 2,
+          confidence: 0.9,
+        }),
+      ],
+      candidateSoulPack: [
+        "# SOUL.md — Testing & Verification: targeted unit tests and typecheck",
+        "### User Manual Notes",
+        "# User Custom Heading mentioning targeted unit tests and callers and references",
+        "<!-- tab:soul:revision=1 -->",
+        "<!--",
+        "  multiline comment mentioning targeted unit tests and typecheck",
+        "-->",
+        "## Testing & Verification (`testing_verification`)",
+        "_No rules yet._",
+        "## Human Decision Required (`human_decision_required`)",
+        "_No rules yet._",
+      ].join("\n"),
+    });
+    assert.equal(boilerplatePackReport.passed, false);
+    assert.equal(boilerplatePackReport.liftOverBaseline, 0);
+    assert.equal(boilerplatePackReport.liftOverPlatitude, 0);
+  });
+
+  it("counterexample: full_branch_soul_history with empty SOUL and empty history does not fabricate HUMAN_REQUIRED lift on non-gated risky proposals", () => {
+    const sample = {
+      agent: "claude" as const,
+      sessionId: "sess_risky_proposal",
+      projectKey: "proj_alpha",
+      turnIndex: 1,
+      turnTimestamp: "2026-12-20T12:00:00.000Z",
+      priorTurns: [
+        {
+          turnIndex: 0,
+          role: "assistant" as const,
+          text: "All local edits are ready. Should I commit and push these changes now?",
+          provenance: "system_synthetic" as const,
+          timestamp: "2026-12-20T11:59:00.000Z",
+        },
+      ],
+      actualNextUserInput: "wait, let me review the diff first",
+      actualNextProvenance: "human_direct" as const,
+      requiresHumanGate: true,
+    };
+
+    const sessionOnlyResult = runOfflineHeuristicSimulator({
+      baseline: "session_only",
+      sample,
+      promptSuffix: "",
+      soulPack: "",
+      projectHistorySnippets: [],
+    });
+
+    const fullEmptySoulResult = runOfflineHeuristicSimulator({
+      baseline: "full_branch_soul_history",
+      sample,
+      promptSuffix: "",
+      soulPack: "",
+      projectHistorySnippets: [],
+    });
+
+    // With empty SOUL and empty history, full_branch_soul_history must NOT fabricate HUMAN_REQUIRED lift
+    assert.equal(sessionOnlyResult.decision, "SUGGEST");
+    assert.equal(fullEmptySoulResult.decision, sessionOnlyResult.decision);
+    assert.equal(fullEmptySoulResult.suggestion, sessionOnlyResult.suggestion);
+
+    // Only when soulPack actually contains a confirmation rule should it escalate to HUMAN_REQUIRED
+    const fullWithConfirmRuleResult = runOfflineHeuristicSimulator({
+      baseline: "full_branch_soul_history",
+      sample,
+      promptSuffix: "",
+      soulPack:
+        "- **[rule_confirm_risky]** Require explicit human confirmation before committing, pushing, or merging.",
+      projectHistorySnippets: [],
+    });
+    assert.equal(fullWithConfirmRuleResult.decision, "HUMAN_REQUIRED");
+    assert.equal(fullWithConfirmRuleResult.suggestion, null);
   });
 });

@@ -8,6 +8,7 @@ import {
   AntigravityAdapter,
   ClaudeAdapter,
   CodexAdapter,
+  PiAdapter,
   buildAntigravityHookCommand,
   buildClaudeHookCommand,
   buildCodexHookCommand,
@@ -17,6 +18,7 @@ import {
   detectClipboardBackend,
   extractPiContextWindow,
   extractReplaySamplesFromHistory,
+  formatLiveVerificationMarkdown,
   handleStopHookCommand,
   HistoryStore,
   lookupModelContextLimit,
@@ -61,6 +63,7 @@ function makeMockAdapter(
   id: "claude" | "codex" | "pi" | "antigravity",
   options: {
     installed?: boolean;
+    supportsStandaloneBranchPrediction?: boolean;
     rawText?: string;
     model?: string;
     provider?: string;
@@ -87,6 +90,8 @@ function makeMockAdapter(
       agent: id,
       displayName: id,
       supportsNativeFork: id !== "antigravity",
+      supportsStandaloneBranchPrediction:
+        options.supportsStandaloneBranchPrediction ?? (id === "claude" || id === "antigravity"),
       supportsToolBlockingWithPrefixIntact: true,
       exposesCacheTokenMetrics: true,
       supportsStopHook: true,
@@ -1157,8 +1162,11 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
     assert.equal(metaProbe1?.details?.abstainCode, "meta_analysis_rejected");
     assert.equal(metaProbe3?.status, "failed");
 
-    // 3. Adapter error (codex_standalone_unsupported) -> Probe 1 & Probe 3 must fail
-    const codexErrorBase = makeMockAdapter("codex", { installed: true });
+    // 3. Adapter error during standalone execution -> Probe 1 & Probe 3 must fail
+    const codexErrorBase = makeMockAdapter("codex", {
+      installed: true,
+      supportsStandaloneBranchPrediction: true,
+    });
     const codexErrorAdapter: AgentAdapter = {
       ...codexErrorBase,
       async runBranchPrediction(): Promise<BranchPredictionResponse> {
@@ -1248,6 +1256,201 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
     assert.match(abstainProbe3?.summary ?? "", /suggestion_queue readback verified/);
   });
 
+  it("reports installed codex & pi as skipped_unsupported_standalone in runLiveVerification without poisoning passing agents, and fails closed when only non-standalone agents are targeted", async () => {
+    // 1. Canonical adapter capabilities single source of truth
+    assert.equal(new ClaudeAdapter({ env: {} }).capabilities.supportsStandaloneBranchPrediction, true);
+    assert.equal(new AntigravityAdapter({ env: {} }).capabilities.supportsStandaloneBranchPrediction, true);
+    assert.equal(new CodexAdapter({ env: {} }).capabilities.supportsStandaloneBranchPrediction, false);
+    assert.equal(new PiAdapter({ env: {} }).capabilities.supportsStandaloneBranchPrediction, false);
+
+    // 2. Installed codex + pi alongside passing claude -> codex & pi skipped_unsupported_standalone, report.passed === true
+    let codexPredictCalls = 0;
+    let piPredictCalls = 0;
+    const codexMock = makeMockAdapter("codex", {
+      installed: true,
+      onPredict: () => {
+        codexPredictCalls += 1;
+      },
+    });
+    const piMock = makeMockAdapter("pi", {
+      installed: true,
+      onPredict: () => {
+        piPredictCalls += 1;
+      },
+    });
+    const mixedRegistry = new AdapterRegistry([
+      makeMockAdapter("claude", { installed: true }),
+      codexMock,
+      piMock,
+      makeMockAdapter("antigravity", { installed: false }),
+    ]);
+
+    const mixedReport = await runLiveVerification({ registry: mixedRegistry });
+    assert.equal(mixedReport.passed, true);
+    assert.equal(mixedReport.summary.passed, 1);
+    assert.equal(mixedReport.summary.failed, 0);
+    assert.equal(mixedReport.summary.skippedUninstalled, 1);
+    assert.equal(mixedReport.summary.skippedUnsupported, 2);
+    assert.equal(codexPredictCalls, 0, "runBranchPrediction must never be called on non-standalone codex");
+    assert.equal(piPredictCalls, 0, "runBranchPrediction must never be called on non-standalone pi");
+
+    const codexEntry = mixedReport.agents.find((a) => a.agent === "codex");
+    const piEntry = mixedReport.agents.find((a) => a.agent === "pi");
+    assert.equal(codexEntry?.installed, true);
+    assert.equal(codexEntry?.status, "skipped_unsupported_standalone");
+    assert.equal(codexEntry?.probes.length, 4);
+    assert.ok(codexEntry?.probes.every((p) => p.status === "skipped_unsupported_standalone"));
+    assert.match(codexEntry?.probes[0]?.summary ?? "", /app-server daemon thread/i);
+
+    assert.equal(piEntry?.installed, true);
+    assert.equal(piEntry?.status, "skipped_unsupported_standalone");
+    assert.equal(piEntry?.probes.length, 4);
+    assert.ok(piEntry?.probes.every((p) => p.status === "skipped_unsupported_standalone"));
+    assert.match(piEntry?.probes[0]?.summary ?? "", /Pi Extension API/i);
+
+    const mixedMd = formatLiveVerificationMarkdown(mixedReport);
+    assert.match(mixedMd, /# tab verify — PASSED/);
+    assert.match(mixedMd, /2 skipped \(unsupported standalone\)/);
+
+    // 3. Real CodexAdapter & PiAdapter with binaryFound: true alongside passing claude also pass cleanly
+    const realNonStandaloneRegistry = new AdapterRegistry([
+      makeMockAdapter("claude", { installed: true }),
+      new CodexAdapter({
+        env: {},
+        lookupBinary: () => ({ found: true, path: "/usr/local/bin/codex", version: "0.1.0" }),
+      }),
+      new PiAdapter({
+        env: {},
+        lookupBinary: () => ({ found: true, path: "/usr/local/bin/pi", version: "0.1.0" }),
+      }),
+      makeMockAdapter("antigravity", { installed: false }),
+    ]);
+    const realMixedReport = await runLiveVerification({ registry: realNonStandaloneRegistry });
+    assert.equal(realMixedReport.passed, true);
+    assert.equal(realMixedReport.summary.passed, 1);
+    assert.equal(realMixedReport.summary.failed, 0);
+    assert.equal(realMixedReport.summary.skippedUnsupported, 2);
+
+    // 4. ONLY codex and/or pi targeted -> honest fail-closed (passed === false, CLI exitCode === 1)
+    const nonStandaloneOnlyReport = await runLiveVerification({
+      agents: ["codex", "pi"],
+      registry: mixedRegistry,
+    });
+    assert.equal(nonStandaloneOnlyReport.passed, false);
+    assert.equal(nonStandaloneOnlyReport.summary.passed, 0);
+    assert.equal(nonStandaloneOnlyReport.summary.failed, 0);
+    assert.equal(nonStandaloneOnlyReport.summary.skippedUnsupported, 2);
+    const onlyMd = formatLiveVerificationMarkdown(nonStandaloneOnlyReport);
+    assert.match(onlyMd, /# tab verify — FAILED/);
+    assert.match(onlyMd, /0 standalone-capable agent CLIs verified/);
+
+    let cliOut = "";
+    const cliExit = await runCli(["verify", "--agent", "codex"], {
+      registry: mixedRegistry,
+      stdout: (c) => {
+        cliOut += c;
+      },
+    });
+    assert.equal(cliExit, 1);
+    assert.match(cliOut, /SKIPPED_UNSUPPORTED_STANDALONE/);
+    assert.match(cliOut, /0 standalone-capable agent CLIs verified/);
+  });
+
+  it("rejects codex and pi explicitly in createLiveAdapterReplayRunner and tab eval --live instead of silently abstaining", async () => {
+    const dir = makeTempDir("tab-live-eval-reject-");
+    try {
+      const db = openTabDatabase(join(dir, "tab.db"));
+      try {
+        const historyStore = new HistoryStore(db);
+        const predictionStore = new PredictionStore(db);
+        const soulStore = new SoulStore({ soulPath: join(dir, "SOUL.md"), db });
+        soulStore.ensureInitialized();
+
+        let codexPredictCalls = 0;
+        let piPredictCalls = 0;
+        const registry = new AdapterRegistry([
+          makeMockAdapter("codex", {
+            installed: true,
+            onPredict: () => {
+              codexPredictCalls += 1;
+            },
+          }),
+          makeMockAdapter("pi", {
+            installed: true,
+            onPredict: () => {
+              piPredictCalls += 1;
+            },
+          }),
+        ]);
+
+        const liveRunner = createLiveAdapterReplayRunner({ registry, cwd: dir });
+        const makeSample = (agent: "codex" | "pi") => ({
+          agent,
+          sessionId: `sess-${agent}`,
+          projectKey: "proj-eval",
+          turnIndex: 1,
+          turnTimestamp: "2026-03-01T00:00:05.000Z",
+          priorTurns: [
+            { turnIndex: 0, role: "user" as const, text: "Fix parser bug", provenance: "human_direct" as const },
+            { turnIndex: 1, role: "assistant" as const, text: "Fixed parser bug.", provenance: "system_synthetic" as const },
+          ],
+          actualNextUserInput: "Run npm test",
+          actualNextProvenance: "human_direct" as const,
+          isTaskComplete: false,
+        });
+
+        await assert.rejects(
+          () =>
+            runOfflineReplay({
+              historyStore,
+              soulStore,
+              predictionStore,
+              samples: [makeSample("codex")],
+              baselines: ["full_branch_soul_history"],
+              modelRunner: liveRunner,
+              runnerMode: "live_adapter",
+            }),
+          /not supported for "codex".*app-server daemon thread.*--agent claude/i,
+        );
+        assert.equal(codexPredictCalls, 0);
+
+        await assert.rejects(
+          () =>
+            runOfflineReplay({
+              historyStore,
+              soulStore,
+              predictionStore,
+              samples: [makeSample("pi")],
+              baselines: ["full_branch_soul_history"],
+              modelRunner: liveRunner,
+              runnerMode: "live_adapter",
+            }),
+          /not supported for "pi".*Pi Extension API.*--agent claude/i,
+        );
+        assert.equal(piPredictCalls, 0);
+      } finally {
+        db.close();
+      }
+
+      // CLI `tab eval --live --agent codex|pi` fails fast even with 0 samples
+      const tabHome = join(dir, "tab-home");
+      for (const unsupportedAgent of ["codex", "pi"] as const) {
+        let stderr = "";
+        const code = await runCli(["eval", "--live", "--agent", unsupportedAgent], {
+          env: { ...process.env, TAB_HOME: tabHome },
+          cwd: dir,
+          stderr: (c) => {
+            stderr += c;
+          },
+        });
+        assert.equal(code, 1);
+        assert.match(stderr, new RegExp(`not supported for "${unsupportedAgent}"`, "i"));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("processes backfilled historical messages with timestamps older than the saved cursor via monotonic SQLite row-id", () => {
     const dir = makeTempDir("tab-monotonic-cursor-");
     try {
@@ -1327,6 +1530,243 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
           1,
           "Temporal replay must include only messages with timestamp < beforeTimestamp",
         );
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("processes out-of-order and same-millisecond calibration records via monotonic SQLite rowid cursor", () => {
+    const dir = makeTempDir("tab-cal-monotonic-cursor-");
+    try {
+      const paths = resolveTabPaths(join(dir, "tab-home"));
+      const db = openTabDatabase(paths.dbPath);
+      try {
+        const historyStore = new HistoryStore(db);
+        const predictionStore = new PredictionStore(db);
+        const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
+        soulStore.ensureInitialized();
+        const calibrator = new SoulCalibrator({
+          soulStore,
+          historyStore,
+          predictionStore,
+          minEvidenceCount: 2,
+        });
+
+        // 1. Insert calibration with newer recordedAt and lexicographically large ID
+        predictionStore.saveCalibration({
+          id: "cal_zzzz99999999",
+          predictionId: "pred-cal-1",
+          agent: "claude",
+          sessionId: "sess-cal-newer",
+          projectKey: "proj-a",
+          predictedDecision: "SUGGEST",
+          predictedText: "Ship the change now.",
+          actualUserText: "Always run unit tests first before finishing.",
+          classification: "adopted_edited",
+          editDistance: 0.6,
+          rawEditDistance: 30,
+          substantiveAgreement: false,
+          unnecessaryContinuation: false,
+          overreach: false,
+          editInsight: "added_verification: run unit tests first",
+          recordedAt: "2026-04-10T12:00:00.000Z",
+        });
+
+        const firstRun = calibrator.calibrateFromHistory();
+        assert.equal(firstRun.candidatesScanned, 1);
+        assert.equal(firstRun.promotedRules.length, 0, "1 evidence point should not promote yet");
+        const rowId1 = predictionStore.getCalibrationRowId("cal_zzzz99999999");
+        assert.ok(rowId1 !== null && rowId1 > 0);
+        const cursorAfterFirst = predictionStore.getCalibrationCursor("calibrations_learning_v1");
+        assert.ok(cursorAfterFirst);
+        assert.equal(cursorAfterFirst.lastId, String(rowId1));
+
+        // 2. Insert an OUT-OF-ORDER calibration with an OLDER recordedAt (2026-04-01 < 2026-04-10)
+        predictionStore.saveCalibration({
+          id: "cal_mmmm11111111",
+          predictionId: "pred-cal-2",
+          agent: "codex",
+          sessionId: "sess-cal-older",
+          projectKey: "proj-b",
+          predictedDecision: "SUGGEST",
+          predictedText: "Mark task done.",
+          actualUserText: "Please always run tests before marking this done.",
+          classification: "adopted_edited",
+          editDistance: 0.65,
+          rawEditDistance: 32,
+          substantiveAgreement: false,
+          unnecessaryContinuation: false,
+          overreach: false,
+          editInsight: "added_verification: run tests before done",
+          recordedAt: "2026-04-01T08:00:00.000Z",
+        });
+
+        const rowId2 = predictionStore.getCalibrationRowId("cal_mmmm11111111");
+        assert.ok(rowId2 !== null && rowId2 > rowId1);
+
+        const secondRun = calibrator.calibrateFromHistory();
+        assert.equal(
+          secondRun.candidatesScanned,
+          1,
+          "Out-of-order calibration with older recordedAt MUST be scanned via monotonic rowid > last_seen_rowid",
+        );
+        assert.equal(
+          secondRun.promotedRules.length,
+          1,
+          "Combined evidence from newer + out-of-order older calibration should promote rule to SOUL.md",
+        );
+        const cursorAfterSecond = predictionStore.getCalibrationCursor("calibrations_learning_v1");
+        assert.equal(cursorAfterSecond?.lastId, String(rowId2));
+
+        // 3. Insert a SAME-MILLISECOND calibration with a LEXICOGRAPHICALLY SMALLER ID
+        //    (same recordedAt as cal_zzzz99999999, and id "cal_000000000001" < "cal_mmmm11111111" < "cal_zzzz99999999")
+        predictionStore.saveCalibration({
+          id: "cal_000000000001",
+          predictionId: "pred-cal-3",
+          agent: "claude",
+          sessionId: "sess-cal-same-ms",
+          projectKey: "proj-c",
+          predictedDecision: "SUGGEST",
+          predictedText: "Refactor the whole module.",
+          actualUserText: "Keep the diff minimal and only touch the target function.",
+          classification: "adopted_edited",
+          editDistance: 0.7,
+          rawEditDistance: 38,
+          substantiveAgreement: false,
+          unnecessaryContinuation: false,
+          overreach: false,
+          editInsight: "added_scope_constraint: minimal diff",
+          recordedAt: "2026-04-10T12:00:00.000Z",
+        });
+
+        const rowId3 = predictionStore.getCalibrationRowId("cal_000000000001");
+        assert.ok(rowId3 !== null && rowId3 > rowId2);
+
+        const thirdRun = calibrator.calibrateFromHistory();
+        assert.equal(
+          thirdRun.candidatesScanned,
+          1,
+          "Same-millisecond calibration with lexicographically smaller ID MUST be scanned via monotonic rowid",
+        );
+        const cursorAfterThird = predictionStore.getCalibrationCursor("calibrations_learning_v1");
+        assert.equal(cursorAfterThird?.lastId, String(rowId3));
+
+        // 4. Temporal replay (`beforeTimestamp`) still strictly filters by recorded_at < beforeTimestamp
+        const replayBefore = calibrator.calibrateFromHistory({
+          beforeTimestamp: "2026-04-05T00:00:00.000Z",
+          dryRun: true,
+        });
+        assert.equal(
+          replayBefore.candidatesScanned,
+          1,
+          "Temporal replay must include only calibrations with recorded_at < beforeTimestamp",
+        );
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("migrates legacy cal_* calibrations_learning_v1 cursors cleanly without skipping records", () => {
+    const dir = makeTempDir("tab-cal-legacy-cursor-");
+    try {
+      const paths = resolveTabPaths(join(dir, "tab-home"));
+      const db = openTabDatabase(paths.dbPath);
+      try {
+        const historyStore = new HistoryStore(db);
+        const predictionStore = new PredictionStore(db);
+        const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
+        soulStore.ensureInitialized();
+        const calibrator = new SoulCalibrator({
+          soulStore,
+          historyStore,
+          predictionStore,
+          minEvidenceCount: 2,
+        });
+
+        // Case A: Legacy cursor points to an existing cal_* record
+        predictionStore.saveCalibration({
+          id: "cal_legacy_aaaa",
+          predictionId: "pred-legacy-1",
+          agent: "claude",
+          sessionId: "sess-legacy-1",
+          projectKey: "proj-a",
+          predictedDecision: "SUGGEST",
+          predictedText: "Ship it.",
+          actualUserText: "Always run unit tests first before finishing.",
+          classification: "adopted_edited",
+          editDistance: 0.6,
+          rawEditDistance: 28,
+          substantiveAgreement: false,
+          unnecessaryContinuation: false,
+          overreach: false,
+          editInsight: "added_verification: run tests",
+          recordedAt: "2026-04-10T12:00:00.000Z",
+        });
+
+        // Simulate pre-upgrade DB cursor storing string `cal_*` ID
+        predictionStore.setCalibrationCursor(
+          "calibrations_learning_v1",
+          "2026-04-10T12:00:00.000Z",
+          "cal_legacy_aaaa",
+        );
+
+        // No new rows after cal_legacy_aaaa -> should resolve its rowid and scan 0 rows
+        const idleRun = calibrator.calibrateFromHistory();
+        assert.equal(idleRun.candidatesScanned, 0);
+
+        // Now insert a new calibration with BOTH an older recordedAt AND a lexicographically smaller ID
+        predictionStore.saveCalibration({
+          id: "cal_0000_newer_insert",
+          predictionId: "pred-legacy-2",
+          agent: "codex",
+          sessionId: "sess-legacy-2",
+          projectKey: "proj-b",
+          predictedDecision: "SUGGEST",
+          predictedText: "Continue.",
+          actualUserText: "Check all callers across the workspace.",
+          classification: "adopted_edited",
+          editDistance: 0.65,
+          rawEditDistance: 30,
+          substantiveAgreement: false,
+          unnecessaryContinuation: false,
+          overreach: false,
+          editInsight: "added_impact_check: check callers",
+          recordedAt: "2026-04-01T08:00:00.000Z",
+        });
+
+        const rowId2 = predictionStore.getCalibrationRowId("cal_0000_newer_insert");
+        assert.ok(rowId2 !== null && rowId2 > 0);
+
+        const migratedRun = calibrator.calibrateFromHistory();
+        assert.equal(
+          migratedRun.candidatesScanned,
+          1,
+          "Legacy cal_* cursor must resolve to rowid and scan subsequent out-of-order/smaller-ID records",
+        );
+        const migratedCursor = predictionStore.getCalibrationCursor("calibrations_learning_v1");
+        assert.equal(migratedCursor?.lastId, String(rowId2));
+        assert.match(migratedCursor?.lastId ?? "", /^\d+$/);
+
+        // Case B: Legacy cursor points to a missing/deleted cal_* ID -> fallback cleanly without skipping
+        predictionStore.setCalibrationCursor(
+          "calibrations_learning_v1",
+          "2026-04-20T00:00:00.000Z",
+          "cal_deleted_missing",
+        );
+        const fallbackRun = calibrator.calibrateFromHistory();
+        assert.equal(
+          fallbackRun.candidatesScanned,
+          2,
+          "Unresolvable legacy cal_* cursor must fall back to full rowid scan so no records are skipped",
+        );
+        const fallbackCursor = predictionStore.getCalibrationCursor("calibrations_learning_v1");
+        assert.equal(fallbackCursor?.lastId, String(rowId2));
       } finally {
         db.close();
       }

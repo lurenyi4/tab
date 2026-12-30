@@ -280,7 +280,7 @@ async function cmdDoctor(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
   for (const rep of adapters) {
     const caps = rep.capabilities;
     lines.push(
-      `- ${caps.displayName} (${rep.agent}): ${rep.overall.toUpperCase()} | binary=${rep.installStatus.binaryFound ? "found" : "missing"} | hooks=${rep.installStatus.installed ? "installed" : "not-installed"} | fork=${caps.supportsNativeFork} | cacheMetrics=${caps.exposesCacheTokenMetrics}`,
+      `- ${caps.displayName} (${rep.agent}): ${rep.overall.toUpperCase()} | binary=${rep.installStatus.binaryFound ? "found" : "missing"} | hooks=${rep.installStatus.installed ? "installed" : "not-installed"} | fork=${caps.supportsNativeFork} | standalone=${caps.supportsStandaloneBranchPrediction} | cacheMetrics=${caps.exposesCacheTokenMetrics}`,
     );
     for (const check of rep.checks) {
       lines.push(`    [${check.status}] ${check.name}: ${check.message}`);
@@ -1336,6 +1336,7 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
       formatReplayReportMarkdown,
       evaluateAntiOverfittingGate,
       createLiveAdapterReplayRunner,
+      formatUnsupportedStandaloneReplayError,
     },
   ] = await Promise.all([loadStorageModule(), loadSoulModule(), loadEvalModule()]);
   const db = openTabDatabase(paths.dbPath);
@@ -1351,6 +1352,16 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
     let runnerMode: "live_adapter" | undefined;
     if (values.live) {
       const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
+      if (agent) {
+        const targetAdapter = registry.get(agent);
+        if (targetAdapter && !targetAdapter.capabilities.supportsStandaloneBranchPrediction) {
+          writeErr(
+            io,
+            `${formatUnsupportedStandaloneReplayError(agent, targetAdapter.capabilities.displayName)}\n`,
+          );
+          return 1;
+        }
+      }
       modelRunner = createLiveAdapterReplayRunner({
         registry,
         cwd: resolve(values.cwd ?? io.cwd ?? process.cwd()),

@@ -1550,6 +1550,7 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
           agent: "claude",
           displayName: "Claude Mock",
           supportsNativeFork: true,
+          supportsStandaloneBranchPrediction: true,
           supportsToolBlockingWithPrefixIntact: true,
           exposesCacheTokenMetrics: true,
           supportsStopHook: true,

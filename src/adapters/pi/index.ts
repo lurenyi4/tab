@@ -101,6 +101,7 @@ export const PI_ADAPTER_CAPABILITIES: Readonly<AdapterCapabilities> = Object.fre
   agent: "pi",
   displayName: "Pi (earendil-works/pi)",
   supportsNativeFork: true,
+  supportsStandaloneBranchPrediction: false,
   supportsToolBlockingWithPrefixIntact: true,
   exposesCacheTokenMetrics: true,
   supportsStopHook: true,

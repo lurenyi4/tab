@@ -14,7 +14,10 @@
  *      consecutive turns (never fabricated).
  *
  * Uninstalled agent CLIs are cleanly reported as `skipped_uninstalled` unless
- * `requireInstalled` or `strict` is enabled.
+ * `requireInstalled` or `strict` is enabled. Installed agents that do not
+ * support standalone out-of-process branch predictions (e.g. `codex`, `pi`)
+ * are cleanly reported as `skipped_unsupported_standalone` rather than failing
+ * healthy installations.
  */
 
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -56,7 +59,11 @@ export type VerifyProbeName =
   | "clipboard_queue_delivery"
   | "kv_cache_telemetry";
 
-export type VerifyStatus = "passed" | "failed" | "skipped_uninstalled";
+export type VerifyStatus =
+  | "passed"
+  | "failed"
+  | "skipped_uninstalled"
+  | "skipped_unsupported_standalone";
 
 export interface VerifyProbeResult {
   probe: VerifyProbeName;
@@ -104,7 +111,18 @@ export interface LiveVerificationReport {
     passed: number;
     failed: number;
     skippedUninstalled: number;
+    skippedUnsupported: number;
   };
+}
+
+function describeUnsupportedStandaloneReason(adapter: AgentAdapter): string {
+  if (adapter.id === "codex") {
+    return "Codex requires an active app-server daemon thread and expectedTurnId for thread/sample; standalone out-of-process live probes are unsupported by design. Skipping standalone probes (use `tab doctor` to inspect local Codex install/daemon health).";
+  }
+  if (adapter.id === "pi") {
+    return "Pi requires the in-process Pi Extension API (`tab-intent/pi-extension`) with a live runtimeHandle to preserve context_with_system transforms and active provider auth; standalone out-of-process live probes are unsupported by design. Skipping standalone probes (use `tab doctor` to inspect local Pi install/extension health).";
+  }
+  return `${adapter.capabilities.displayName} (${adapter.id}) does not support standalone out-of-process branch predictions; skipping standalone live probes.`;
 }
 
 function listFilesSnapshot(dir: string): string[] {
@@ -141,6 +159,22 @@ async function verifySingleAgent(
       return {
         agent: adapter.id,
         installed: false,
+        status,
+        probes: [
+          { probe: "model_fidelity", status, summary: reason },
+          { probe: "zero_tool_execution", status, summary: reason },
+          { probe: "clipboard_queue_delivery", status, summary: reason },
+          { probe: "kv_cache_telemetry", status, summary: reason },
+        ],
+      };
+    }
+
+    if (!adapter.capabilities.supportsStandaloneBranchPrediction) {
+      const status: VerifyStatus = "skipped_unsupported_standalone";
+      const reason = describeUnsupportedStandaloneReason(adapter);
+      return {
+        agent: adapter.id,
+        installed: true,
         status,
         probes: [
           { probe: "model_fidelity", status, summary: reason },
@@ -505,6 +539,9 @@ export async function runLiveVerification(
   const passedCount = agents.filter((a) => a.status === "passed").length;
   const failedCount = agents.filter((a) => a.status === "failed").length;
   const skippedCount = agents.filter((a) => a.status === "skipped_uninstalled").length;
+  const skippedUnsupportedCount = agents.filter(
+    (a) => a.status === "skipped_unsupported_standalone",
+  ).length;
 
   return {
     generatedAt: new Date().toISOString(),
@@ -518,6 +555,7 @@ export async function runLiveVerification(
       passed: passedCount,
       failed: failedCount,
       skippedUninstalled: skippedCount,
+      skippedUnsupported: skippedUnsupportedCount,
     },
   };
 }
@@ -527,11 +565,13 @@ export function formatLiveVerificationMarkdown(report: LiveVerificationReport): 
     `# tab verify — ${report.passed ? "PASSED" : "FAILED"}`,
     "",
     `Isolated temp workspace & TAB_HOME: yes | Strict: ${report.strict ? "yes" : "no"} | Require installed: ${report.requireInstalled ? "yes" : "no"}`,
-    `Summary: ${report.summary.passed} passed, ${report.summary.failed} failed, ${report.summary.skippedUninstalled} skipped (uninstalled)`,
+    `Summary: ${report.summary.passed} passed, ${report.summary.failed} failed, ${report.summary.skippedUninstalled} skipped (uninstalled), ${report.summary.skippedUnsupported} skipped (unsupported standalone)`,
   ];
   if (!report.passed && report.summary.passed === 0 && report.summary.failed === 0) {
     lines.push(
-      "Reason: 0 installed agent CLIs verified; failing closed rather than reporting a false-positive pass.",
+      report.summary.skippedUnsupported > 0
+        ? "Reason: 0 standalone-capable agent CLIs verified (targeted agents were uninstalled or do not support standalone out-of-process probes, e.g. codex/pi); failing closed rather than reporting a false-positive pass."
+        : "Reason: 0 installed agent CLIs verified; failing closed rather than reporting a false-positive pass.",
     );
   }
   lines.push("");

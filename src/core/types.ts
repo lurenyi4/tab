@@ -300,6 +300,8 @@ export interface CalibrationRecord {
   editInsight?: string | null;
   category?: string;
   recordedAt: string;
+  /** Optional SQLite monotonic rowid populated by rowid-ordered incremental scans. */
+  rowId?: number;
 }
 
 export interface EditInsightSummary {

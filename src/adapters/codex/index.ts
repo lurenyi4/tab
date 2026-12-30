@@ -124,6 +124,7 @@ export const CODEX_ADAPTER_CAPABILITIES: Readonly<AdapterCapabilities> = Object.
   agent: "codex",
   displayName: "OpenAI Codex",
   supportsNativeFork: true,
+  supportsStandaloneBranchPrediction: false,
   supportsToolBlockingWithPrefixIntact: true,
   exposesCacheTokenMetrics: true,
   supportsStopHook: true,

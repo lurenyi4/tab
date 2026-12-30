@@ -62,6 +62,7 @@ export const ANTIGRAVITY_CAPABILITIES: AdapterCapabilities = {
   agent: "antigravity",
   displayName: "Antigravity CLI",
   supportsNativeFork: true,
+  supportsStandaloneBranchPrediction: true,
   supportsToolBlockingWithPrefixIntact: true,
   exposesCacheTokenMetrics: true,
   supportsStopHook: true,

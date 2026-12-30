@@ -42,6 +42,31 @@ export interface LiveAdapterReplayRunnerOptions {
   signal?: AbortSignal;
 }
 
+export function formatUnsupportedStandaloneReplayError(
+  agent: AgentId,
+  displayName?: string,
+): string {
+  if (agent === "codex") {
+    return (
+      'Live standalone replay (`tab eval --live`) is not supported for "codex" because ' +
+      "Codex `thread/sample` requires an active app-server daemon thread and `expectedTurnId`. " +
+      "Re-run with `--agent claude` or `--agent antigravity`, or omit `--live` for offline replay."
+    );
+  }
+  if (agent === "pi") {
+    return (
+      'Live standalone replay (`tab eval --live`) is not supported for "pi" because ' +
+      "Pi Form A branch prediction requires the in-process Pi Extension API (`tab-intent/pi-extension`) with a live runtimeHandle. " +
+      "Re-run with `--agent claude` or `--agent antigravity`, or omit `--live` for offline replay."
+    );
+  }
+  return (
+    `Live standalone replay (\`tab eval --live\`) is not supported for "${agent}" (${displayName ?? agent}) ` +
+    "because this adapter does not support standalone out-of-process branch predictions. " +
+    "Re-run with `--agent claude` or `--agent antigravity`, or omit `--live` for offline replay."
+  );
+}
+
 /**
  * Create a leak-free `ReplayModelRunner` backed by real installed `AgentAdapter`s.
  *
@@ -60,6 +85,11 @@ export function createLiveAdapterReplayRunner(
     if (!adapter) {
       throw new Error(
         `Live replay runner cannot execute sample for unregistered agent "${targetAgent}".`,
+      );
+    }
+    if (!adapter.capabilities.supportsStandaloneBranchPrediction) {
+      throw new Error(
+        formatUnsupportedStandaloneReplayError(targetAgent, adapter.capabilities.displayName),
       );
     }
 

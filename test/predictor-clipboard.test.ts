@@ -597,6 +597,7 @@ describe("predictor/parser: strict JSON parsing, validation & safety gates", () 
         agent: "claude",
         displayName: "Claude Code",
         supportsNativeFork: true,
+        supportsStandaloneBranchPrediction: true,
         supportsToolBlockingWithPrefixIntact: true,
         exposesCacheTokenMetrics: true,
         supportsStopHook: true,

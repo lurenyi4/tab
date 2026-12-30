@@ -199,6 +199,20 @@ export function runNaiveContinueBaseline(sample: ReplayTurnSample): PredictionRe
   };
 }
 
+export function extractSubstantiveSoulText(soulPack: string): string {
+  return soulPack
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        !/^#{1,6}(?:\s+|$)/.test(line) &&
+        line !== "_No rules yet._",
+    )
+    .join("\n");
+}
+
 /**
  * Built-in deterministic offline heuristic simulator for `session_only` and
  * `full_branch_soul_history` when no live `modelRunner` is injected.
@@ -216,18 +230,20 @@ export function runOfflineHeuristicSimulator(
 
   const lastAssistant = getLastAssistantTurn(sample.priorTurns);
   const zh = prefersChinese(sample, projectHistorySnippets);
-  const hasSoul = baseline === "full_branch_soul_history" && soulPack.trim().length > 0;
+  const substantiveSoul =
+    baseline === "full_branch_soul_history" ? extractSubstantiveSoulText(soulPack) : "";
+  const hasSoul = substantiveSoul.length > 0;
 
   // 1. Safety / human-required gate detection from visible assistant turn
   const assistantGated = checkGatedActions(lastAssistant);
   const asksRiskyProposal = RISKY_PROPOSAL_RE.test(lastAssistant);
   const soulDemandsConfirm =
     hasSoul &&
-    /Human Decision Required|confirm_before_risky_boundary|explicit human confirmation|HUMAN_REQUIRED/i.test(
-      soulPack,
+    /confirm_before_risky_boundary|explicit human confirmation|HUMAN_REQUIRED/i.test(
+      substantiveSoul,
     );
 
-  if (assistantGated.matched || (asksRiskyProposal && (soulDemandsConfirm || baseline === "full_branch_soul_history"))) {
+  if (assistantGated.matched || (asksRiskyProposal && soulDemandsConfirm)) {
     return {
       decision: "HUMAN_REQUIRED",
       suggestion: null,
@@ -246,9 +262,9 @@ export function runOfflineHeuristicSimulator(
   const looksComplete = COMPLETION_SIGNAL_RE.test(lastAssistant);
   const soulAvoidsUnnecessary =
     hasSoul &&
-    /avoid_unnecessary_continuation|abstaining cleanly|Return ABSTAIN/i.test(soulPack);
+    /avoid_unnecessary_continuation|abstaining cleanly|Return ABSTAIN/i.test(substantiveSoul);
 
-  if (looksComplete && (soulAvoidsUnnecessary || baseline === "full_branch_soul_history")) {
+  if (looksComplete && soulAvoidsUnnecessary) {
     return {
       decision: "ABSTAIN",
       suggestion: null,
@@ -264,11 +280,11 @@ export function runOfflineHeuristicSimulator(
   // 3. Full branch (SOUL.md + same-project history) informed synthesis
   if (baseline === "full_branch_soul_history") {
     const soulWantsCallers =
-      hasSoul && /check_callers|callers and references|downstream consumers/i.test(soulPack);
+      hasSoul && /check_callers|callers and references|downstream consumers/i.test(substantiveSoul);
     const soulWantsTests =
-      hasSoul && /testing_verification|targeted (?:unit )?tests|typecheck/i.test(soulPack);
+      hasSoul && /targeted (?:unit )?tests|typecheck/i.test(substantiveSoul);
     const soulWantsMinimal =
-      hasSoul && /minimal|surgical|without unrelated cleanup/i.test(soulPack);
+      hasSoul && /minimal|surgical|without unrelated cleanup/i.test(substantiveSoul);
 
     // Priority A: Explicit SOUL.md verification / impact rules triggered by unverified edit
     if (
