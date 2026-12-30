@@ -452,10 +452,8 @@ export class CodexAdapter implements AgentAdapter {
   ): Promise<BranchPredictionResponse> {
     const started = performance.now();
     const { session, prompt, timeoutMs, signal } = request;
-    const expectedTurnId = request.expectedTurnId ?? session.turnId;
 
-    if (!expectedTurnId || !expectedTurnId.trim()) {
-      const isStandalone = request.standalone === true;
+    if (request.standalone === true) {
       return {
         rawText: null,
         toolCallBlocked: false,
@@ -464,11 +462,27 @@ export class CodexAdapter implements AgentAdapter {
         provider: session.provider,
         cacheMetrics: buildUnverifiedCodexCacheMetrics(
           Math.round(performance.now() - started),
-          isStandalone ? "codex_standalone_unsupported" : "codex_missing_expected_turn_id",
+          "codex_standalone_unsupported",
         ),
-        error: isStandalone
-          ? "Codex thread/sample requires an active app-server daemon thread and expectedTurnId; standalone synthetic sessions are not supported without switching models."
-          : "Codex thread/sample requires a non-empty expectedTurnId for mutation safety.",
+        error:
+          "Codex thread/sample requires an active app-server daemon thread and expectedTurnId; standalone synthetic sessions are not supported without switching models.",
+      };
+    }
+
+    const expectedTurnId = request.expectedTurnId ?? session.turnId;
+
+    if (!expectedTurnId || !expectedTurnId.trim()) {
+      return {
+        rawText: null,
+        toolCallBlocked: false,
+        stale: false,
+        model: session.model,
+        provider: session.provider,
+        cacheMetrics: buildUnverifiedCodexCacheMetrics(
+          Math.round(performance.now() - started),
+          "codex_missing_expected_turn_id",
+        ),
+        error: "Codex thread/sample requires a non-empty expectedTurnId for mutation safety.",
       };
     }
 

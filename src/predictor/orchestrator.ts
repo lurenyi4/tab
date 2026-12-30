@@ -738,7 +738,8 @@ export class TabOrchestrator {
         visibleTurns,
         visibleTurnsLimit: this.config.prediction.visibleTurnsLimit,
         remainingContextTokens,
-        nativeBranchHasFullContext: adapter.capabilities.supportsNativeFork,
+        nativeBranchHasFullContext:
+          adapter.capabilities.supportsNativeFork && !options.standalone,
         objectiveProjectState,
         pendingDialog: options.pendingDialog,
         maxContextChars: this.config.prediction.maxContextChars,

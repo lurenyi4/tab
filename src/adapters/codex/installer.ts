@@ -16,7 +16,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { quoteShellArg, writeFileAtomic } from "../../core/index.ts";
+import { quoteShellArg, writeFileAtomic, type QuoteShellArgOptions } from "../../core/index.ts";
 import type { HookFileChange, HookInstallOptions, HookInstallPlan } from "../types.ts";
 import { resolveCodexHome } from "./protocol.ts";
 
@@ -87,11 +87,14 @@ export function isTabOwnedCodexHandler(handler: unknown): boolean {
  * prefix with `node --disable-warning=ExperimentalWarning` so `/bin/sh -c`
  * executes reliably regardless of file mode bits and emits zero stderr warnings.
  */
-export function buildCodexHookCommand(tabBinPath: string): string {
+export function buildCodexHookCommand(
+  tabBinPath: string,
+  quoteOptions?: NodeJS.Platform | QuoteShellArgOptions,
+): string {
   const trimmed = tabBinPath.trim();
   const base = /\.(?:m?js|cjs|ts)$/i.test(trimmed)
-    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed)}`
-    : quoteShellArg(trimmed);
+    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed, quoteOptions)}`
+    : quoteShellArg(trimmed, quoteOptions);
   return `${base} ${CODEX_STOP_SUBCOMMAND}`;
 }
 

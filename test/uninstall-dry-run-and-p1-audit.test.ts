@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
-import type { ChildProcess } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import {
   AdapterRegistry,
   AntigravityAdapter,
@@ -358,9 +358,16 @@ describe("P1.1: live-runner / tab verify standalone mode for synthetic sessionId
     assert.deepEqual(cleanedSessions, ["agy-standalone-ephemeral-1"]);
   });
 
-  it("CodexAdapter returns honest codex_standalone_unsupported on standalone synthetic sessions", async () => {
-    const codexAdapter = new CodexAdapter({ env: {} });
-    const res = await codexAdapter.runBranchPrediction({
+  it("CodexAdapter returns honest codex_standalone_unsupported on standalone synthetic sessions even when turnId is populated", async () => {
+    let transportDialed = false;
+    const codexAdapter = new CodexAdapter({
+      env: {},
+      connectTransport: async () => {
+        transportDialed = true;
+        throw new Error("should not dial transport in standalone mode");
+      },
+    });
+    const resWithoutTurn = await codexAdapter.runBranchPrediction({
       session: {
         agent: "codex",
         sessionId: "tab-verify-codex-1",
@@ -372,8 +379,152 @@ describe("P1.1: live-runner / tab verify standalone mode for synthetic sessionId
       timeoutMs: 5_000,
       standalone: true,
     });
-    assert.equal(res.rawText, null);
-    assert.equal(res.cacheMetrics.reason, "codex_standalone_unsupported");
+    assert.equal(resWithoutTurn.rawText, null);
+    assert.equal(resWithoutTurn.cacheMetrics.reason, "codex_standalone_unsupported");
+
+    // Even if both session.turnId and request.expectedTurnId are populated, standalone MUST still return codex_standalone_unsupported
+    const resWithTurn = await codexAdapter.runBranchPrediction({
+      session: {
+        agent: "codex",
+        sessionId: "tab-verify-codex-2",
+        turnId: "synthetic-turn-1",
+        cwd: "/tmp/proj",
+        projectKey: "proj",
+        projectRoot: "/tmp/proj",
+      },
+      expectedTurnId: "synthetic-turn-1",
+      prompt: "Predict next step",
+      timeoutMs: 5_000,
+      standalone: true,
+    });
+    assert.equal(resWithTurn.rawText, null);
+    assert.equal(resWithTurn.cacheMetrics.reason, "codex_standalone_unsupported");
+    assert.equal(transportDialed, false, "Standalone Codex requests must never dial transport");
+  });
+
+  it("TabOrchestrator sets nativeBranchHasFullContext=false when standalone: true on native-fork adapters", async () => {
+    const dir = makeTempDir("tab-orch-standalone-ctx-");
+    try {
+      const paths = resolveTabPaths(join(dir, "tab-home"));
+      const db = openTabDatabase(paths.dbPath);
+      try {
+        const cfg = createDefaultConfig();
+        cfg.prediction.includeGitState = false;
+
+        // Build a visible dialogue large enough to be truncated under COMPACT_NATIVE_BRANCH_DIALOGUE_TOKENS (768 tokens)
+        // but preserved when nativeBranchHasFullContext is false.
+        const longUserText = `USER_MARKER_START ${"refactor authentication middleware and preserve session cookies ".repeat(60)} USER_MARKER_END`;
+        const longAssistantText = `ASSISTANT_MARKER_START ${"updated middleware handler and added cookie validation tests ".repeat(60)} ASSISTANT_MARKER_END`;
+
+        const seenPrompts: string[] = [];
+        const mockAdapter: AgentAdapter = {
+          id: "claude",
+          capabilities: {
+            agent: "claude",
+            displayName: "Claude Code",
+            supportsNativeFork: true,
+            supportsToolBlockingWithPrefixIntact: true,
+            exposesCacheTokenMetrics: true,
+            supportsStopHook: true,
+            supportsAsyncStopHook: true,
+            supportsV2ContinuationInject: true,
+            knownCaveats: [],
+          },
+          detect: async () => ({ agent: "claude", installed: true, hookFiles: [], binaryFound: true }),
+          doctor: async () => ({
+            agent: "claude",
+            capabilities: mockAdapter.capabilities,
+            installStatus: { agent: "claude", installed: true, hookFiles: [], binaryFound: true },
+            checks: [],
+            overall: "ready",
+          }),
+          planInstall: async () => ({ agent: "claude", changes: [] }),
+          install: async () => ({ agent: "claude", changes: [] }),
+          planUninstall: async () => ({ agent: "claude", changes: [] }),
+          uninstall: async () => ({ agent: "claude", changes: [] }),
+          parseStopEvent: () => null,
+          parseTranscript: async () => ({
+            agent: "claude",
+            sessionId: "sess-ctx",
+            turns: [
+              { turnIndex: 0, role: "user", text: longUserText, provenance: "human_direct", timestamp: "2026-03-01T00:00:00.000Z" },
+              { turnIndex: 1, role: "assistant", text: longAssistantText, provenance: "system_synthetic", timestamp: "2026-03-01T00:00:01.000Z" },
+            ],
+            lastAssistantReply: longAssistantText,
+            totalRecordsParsed: 2,
+            compacted: false,
+            warnings: [],
+          }),
+          snapshotSessionFingerprint: async () => "fp-ctx",
+          runBranchPrediction: async (req): Promise<BranchPredictionResponse> => {
+            seenPrompts.push(req.prompt);
+            return {
+              rawText: JSON.stringify({
+                decision: "SUGGEST",
+                suggestion: "Run npm test",
+                kind: "verify",
+                confidence: 0.9,
+                reasoning: "Verify changes",
+              }),
+              toolCallBlocked: false,
+              stale: false,
+              model: "claude-sonnet-4-5",
+              provider: "anthropic",
+              cacheMetrics: {
+                status: "verified_hit",
+                prefixConsistent: true,
+                inputTokens: 100,
+                cachedInputTokens: 900,
+                cacheCreationInputTokens: 0,
+                outputTokens: 30,
+                hitRate: 0.9,
+                latencyMs: 10,
+                extraCostUsd: 0,
+              },
+            };
+          },
+        };
+
+        const registry = new AdapterRegistry([mockAdapter]);
+        const orchestrator = new TabOrchestrator({
+          registry,
+          db,
+          config: cfg,
+          paths,
+          env: { TAB_HOME: paths.home },
+        });
+
+        const transcriptPath = join(dir, "transcript.jsonl");
+        writeFileSync(transcriptPath, "{}\n");
+
+        const stopEvent = {
+          agent: "claude" as const,
+          sessionId: "sess-ctx",
+          cwd: dir,
+          transcriptPath,
+          lastAssistantMessage: longAssistantText,
+          lastUserInput: longUserText,
+          stopHookActive: false,
+          isSubagent: false,
+          hasBackgroundWork: false,
+          receivedAt: "2026-03-01T00:00:02.000Z",
+        };
+
+        await orchestrator.handleStopEvent(stopEvent, { standalone: false });
+        await orchestrator.handleStopEvent(stopEvent, { standalone: true });
+
+        assert.equal(seenPrompts.length, 2);
+        const [nativeForkPrompt, standalonePrompt] = seenPrompts as [string, string];
+        assert.ok(
+          standalonePrompt.length > nativeForkPrompt.length,
+          `Expected standalone prompt (${standalonePrompt.length} chars) to carry fuller dialogue context than compact native-fork prompt (${nativeForkPrompt.length} chars)`,
+        );
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("passes standalone: true from both createLiveAdapterReplayRunner and runLiveVerification (Probes 1 & 3)", async () => {
@@ -819,59 +970,101 @@ describe("P1.3: Pi adapter v2Gate receives lastUserInput for full human-turn gov
   });
 });
 
-describe("P1.4: Windows quoteShellArg semantics (cmd.exe vs PowerShell)", () => {
-  it("quotes cmd.exe arguments safely with CRT backslash rules, %VAR%/!VAR! neutralization, and metacharacters", () => {
+function assertSafeCmdExeQuoting(quoted: string, label: string): void {
+  // Simulate cmd.exe quote parity & caret-escape rules:
+  // - Inside "...", cmd.exe does NOT treat \ or ^ as escaping "; any raw " closes the quote.
+  // - Outside "...", ^ escapes the immediately following character (including ", %, !).
+  // - Outside "...", unescaped &, |, <, >, (, ), %, ! must NEVER appear.
+  let inQuotes = false;
+  for (let i = 0; i < quoted.length; i++) {
+    const ch = quoted[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        inQuotes = false;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === "^") {
+      assert.ok(i + 1 < quoted.length, `${label}: trailing unescaped caret in ${quoted}`);
+      i++; // consume escaped char
+    } else {
+      assert.equal(
+        /[&|<>()%!]/.test(ch),
+        false,
+        `${label}: unquoted cmd.exe metacharacter '${ch}' at index ${i} in ${quoted}`,
+      );
+    }
+  }
+  assert.equal(inQuotes, false, `${label}: unbalanced double quotes in ${quoted}`);
+}
+
+describe("P1.4 + Pass 2: Windows quoteShellArg semantics (cmd.exe vs PowerShell) and strict POSIX gating", () => {
+  it("quotes cmd.exe arguments safely without quote-breakout injection, with balanced quotes and CRT backslash rules", () => {
     // Simple path stays unquoted
     assert.equal(quoteWindowsCmdArg("C:\\tools\\tab\\index.js"), "C:\\tools\\tab\\index.js");
     // Empty string
     assert.equal(quoteWindowsCmdArg(""), '""');
     // Spaces preserve internal backslashes
     assert.equal(
-      quoteShellArg("C:\\Program Files\\tab intent\\index.js", "win32"),
+      quoteShellArg("C:\\Program Files\\tab intent\\index.js", { platform: "win32" }),
       '"C:\\Program Files\\tab intent\\index.js"',
     );
     // Trailing backslash before closing quote MUST be doubled for CommandLineToArgvW
     assert.equal(
-      quoteShellArg("C:\\Program Files\\tab\\", "win32"),
+      quoteShellArg("C:\\Program Files\\tab\\", { platform: "win32" }),
       '"C:\\Program Files\\tab\\\\"',
     );
     assert.equal(
-      quoteShellArg("C:\\Program Files\\tab\\\\", "win32"),
+      quoteShellArg("C:\\Program Files\\tab\\\\", { platform: "win32" }),
       '"C:\\Program Files\\tab\\\\\\\\"',
     );
-    // Embedded quotes and backslashes preceding quotes
-    assert.equal(
-      quoteShellArg('C:\\tmp\\a"b\\tab.js', "win32"),
-      '"C:\\tmp\\a\\"b\\tab.js"',
-    );
-    assert.equal(
-      quoteShellArg('C:\\tmp\\a\\"b\\tab.js', "win32"),
-      '"C:\\tmp\\a\\\\\\"b\\tab.js"',
-    );
+    // Embedded quotes NEVER emit \" inside "..." (which breaks cmd.exe quote parity);
+    // instead emit \^" outside balanced double-quoted segments!
+    const embeddedQuote = quoteShellArg('C:\\tmp\\a"b\\tab.js', { platform: "win32" });
+    assert.equal(embeddedQuote, '"C:\\tmp\\a"\\^""b\\tab.js"');
+    assertSafeCmdExeQuoting(embeddedQuote, 'C:\\tmp\\a"b\\tab.js');
+
+    const backslashBeforeQuote = quoteShellArg('a\\"b', { platform: "win32" });
+    assert.equal(backslashBeforeQuote, '"a\\\\"\\^""b"');
+    assertSafeCmdExeQuoting(backslashBeforeQuote, 'a\\"b');
+
+    const pathBackslashBeforeQuote = quoteShellArg('C:\\tmp\\a\\"b\\tab.js', { platform: "win32" });
+    assert.equal(pathBackslashBeforeQuote, '"C:\\tmp\\a\\\\"\\^""b\\tab.js"');
+    assertSafeCmdExeQuoting(pathBackslashBeforeQuote, 'C:\\tmp\\a\\"b\\tab.js');
+
+    // P0 regression: quote-breakout command injection payload MUST keep & and | quoted!
+    const injectionPayload = 'C:\\tmp\\foo" & calc.exe & "bar';
+    const quotedInjection = quoteShellArg(injectionPayload, { platform: "win32" });
+    assert.equal(quotedInjection, '"C:\\tmp\\foo"\\^"" & calc.exe & "\\^""bar"');
+    assertSafeCmdExeQuoting(quotedInjection, injectionPayload);
+
+    const pipePayload = 'C:\\tmp\\foo" | calc.exe | "bar';
+    assertSafeCmdExeQuoting(quoteWindowsCmdArg(pipePayload), pipePayload);
+
     // cmd.exe %VAR% and delayed !VAR! expansion broken outside quotes
-    assert.equal(
-      quoteShellArg("C:\\Users\\%USERNAME%\\tab.js", "win32"),
-      '"C:\\Users\\\\"^%"USERNAME"^%"\\tab.js"',
-    );
-    assert.equal(
-      quoteShellArg("C:\\Users\\!TEMP!\\tab.js", "win32"),
-      '"C:\\Users\\\\"^!"TEMP"^!"\\tab.js"',
-    );
+    const pctQuoted = quoteShellArg("C:\\Users\\%USERNAME%\\tab.js", { platform: "win32" });
+    assert.equal(pctQuoted, '"C:\\Users\\\\"^%"USERNAME"^%"\\tab.js"');
+    assertSafeCmdExeQuoting(pctQuoted, "%USERNAME%");
+
+    const bangQuoted = quoteShellArg("C:\\Users\\!TEMP!\\tab.js", { platform: "win32" });
+    assert.equal(bangQuoted, '"C:\\Users\\\\"^!"TEMP"^!"\\tab.js"');
+    assertSafeCmdExeQuoting(bangQuoted, "!TEMP!");
+
     // & and | metacharacters wrapped in double quotes
-    assert.equal(
-      quoteShellArg("C:\\Users\\a & calc.exe\\tab.js", "win32"),
-      '"C:\\Users\\a & calc.exe\\tab.js"',
-    );
+    const ampQuoted = quoteShellArg("C:\\Users\\a & calc.exe\\tab.js", { platform: "win32" });
+    assert.equal(ampQuoted, '"C:\\Users\\a & calc.exe\\tab.js"');
+    assertSafeCmdExeQuoting(ampQuoted, "a & calc.exe");
+
     // CR/LF/NUL stripped to block cmd.exe command splitting
-    assert.equal(
-      quoteShellArg("C:\\Program Files\\tab\r\n& calc.exe", "win32"),
-      '"C:\\Program Files\\tab& calc.exe"',
-    );
+    const crlfQuoted = quoteShellArg("C:\\Program Files\\tab\r\n& calc.exe", { platform: "win32" });
+    assert.equal(crlfQuoted, '"C:\\Program Files\\tab& calc.exe"');
+    assertSafeCmdExeQuoting(crlfQuoted, "CRLF");
   });
 
-  it("quotes PowerShell arguments with literal single quotes preventing $var, backtick, and %VAR% expansion", () => {
+  it("quotes PowerShell arguments with literal single quotes, doubling Unicode single quotes and stripping CR/LF/NUL", () => {
     assert.equal(quotePowerShellArg("C:\\tools\\tab\\index.js"), "C:\\tools\\tab\\index.js");
     assert.equal(quotePowerShellArg(""), "''");
+    assert.equal(quotePowerShellArg("\r\n\0"), "''");
     assert.equal(
       quoteShellArg("C:\\Program Files\\tab intent\\index.js", {
         platform: "win32",
@@ -893,12 +1086,42 @@ describe("P1.4: Windows quoteShellArg semantics (cmd.exe vs PowerShell)", () => 
       }),
       "'C:\\Users\\O''Brien\\tab\\'",
     );
+    // Unicode single-quote delimiters (\u2018, \u2019, \u201A, \u201B) must also be doubled
+    assert.equal(
+      quotePowerShellArg("C:\\Users\\O\u2018Brien\u2019; calc.exe"),
+      "'C:\\Users\\O\u2018\u2018Brien\u2019\u2019; calc.exe'",
+    );
+    assert.equal(
+      quotePowerShellArg("C:\\Users\\a\u201Ab\u201Bc"),
+      "'C:\\Users\\a\u201A\u201Ab\u201B\u201Bc'",
+    );
+    // CR/LF stripped so PowerShell cannot split commands across lines
+    assert.equal(
+      quotePowerShellArg("C:\\Program Files\\tab\r\n; calc.exe"),
+      "'C:\\Program Files\\tab; calc.exe'",
+    );
   });
 
-  it("continues to use POSIX quoting on linux/darwin for non-Windows paths", () => {
+  it("gates Windows quoting strictly on platform === 'win32' so POSIX hosts never bypass POSIX quoting for C:\\... inputs", () => {
     assert.equal(
       quoteShellArg("/Users/alice/my dir/$HOME/tab.js", "darwin"),
       '"/Users/alice/my dir/\\$HOME/tab.js"',
     );
+
+    const payload = "C:\\$(id)";
+    for (const posixPlatform of ["linux", "darwin"] as const) {
+      const quoted = quoteShellArg(payload, posixPlatform);
+      assert.equal(quoted, '"C:\\\\\\$(id)"');
+      // Verify /bin/sh evaluates the quoted argument literally without executing $(id)
+      const echoed = execFileSync("/bin/sh", ["-c", `printf '%s' ${quoted}`], { encoding: "utf8" });
+      assert.equal(echoed, payload);
+    }
+
+    const uncPayload = "\\\\server\\share\\$(id)";
+    const quotedUnc = quoteShellArg(uncPayload, "linux");
+    const echoedUnc = execFileSync("/bin/sh", ["-c", `printf '%s' ${quotedUnc}`], {
+      encoding: "utf8",
+    });
+    assert.equal(echoedUnc, uncPayload);
   });
 });

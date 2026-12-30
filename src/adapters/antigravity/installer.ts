@@ -20,7 +20,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { quoteShellArg, writeFileAtomic } from "../../core/index.ts";
+import { quoteShellArg, writeFileAtomic, type QuoteShellArgOptions } from "../../core/index.ts";
 import {
   isPredictionBranchProcess,
   type HookInstallOptions,
@@ -43,11 +43,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** Build the command string for an Antigravity `hooks.json` command handler. */
-export function buildAntigravityHookCommand(tabBinPath: string, args: readonly string[]): string {
+export function buildAntigravityHookCommand(
+  tabBinPath: string,
+  args: readonly string[],
+  quoteOptions?: NodeJS.Platform | QuoteShellArgOptions,
+): string {
   const trimmed = tabBinPath.trim();
   const base = /\.(?:m?js|cjs|ts)$/i.test(trimmed)
-    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed)}`
-    : quoteShellArg(trimmed);
+    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed, quoteOptions)}`
+    : quoteShellArg(trimmed, quoteOptions);
   return `${base} ${args.join(" ")}`;
 }
 

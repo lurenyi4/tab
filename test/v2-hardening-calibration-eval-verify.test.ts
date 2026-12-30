@@ -1098,17 +1098,17 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
 
     // Windows path quoting preserves backslashes verbatim and wraps spaces in double quotes
     const winPath = "C:\\Program Files\\tab intent\\dist\\cli\\index.js";
-    assert.equal(quoteShellArg(winPath, "win32"), `"${winPath}"`);
+    assert.equal(quoteShellArg(winPath, { platform: "win32" }), `"${winPath}"`);
     assert.equal(
-      buildClaudeHookCommand(winPath, ["hook", "claude", "stop"]),
+      buildClaudeHookCommand(winPath, ["hook", "claude", "stop"], { platform: "win32" }),
       `node --disable-warning=ExperimentalWarning "${winPath}" hook claude stop`,
     );
     assert.equal(
-      buildAntigravityHookCommand(winPath, ["hook", "antigravity", "stop"]),
+      buildAntigravityHookCommand(winPath, ["hook", "antigravity", "stop"], { platform: "win32" }),
       `node --disable-warning=ExperimentalWarning "${winPath}" hook antigravity stop`,
     );
     assert.equal(
-      buildCodexHookCommand(winPath),
+      buildCodexHookCommand(winPath, { platform: "win32" }),
       `node --disable-warning=ExperimentalWarning "${winPath}" hook codex-stop`,
     );
   });

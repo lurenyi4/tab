@@ -451,12 +451,9 @@ export interface QuoteShellArgOptions {
 }
 
 function quoteWinCrtDoubleQuotedSegment(segment: string): string {
-  // Windows CRT CommandLineToArgvW rules:
-  // 1. Backslashes immediately before `"` must be doubled, plus `\"` for the quote itself.
-  // 2. Trailing backslashes immediately before the closing `"` must be doubled.
-  const escaped = segment
-    .replace(/(\\*)"/g, '$1$1\\"')
-    .replace(/(\\+)$/, "$1$1");
+  // Windows CRT CommandLineToArgvW rule for a segment without raw `"`:
+  // Trailing backslashes immediately before the closing `"` must be doubled.
+  const escaped = segment.replace(/(\\+)$/, "$1$1");
   return `"${escaped}"`;
 }
 
@@ -465,8 +462,10 @@ function quoteWinCrtDoubleQuotedSegment(segment: string): string {
  *
  * - Strips `\0`, `\r`, and `\n` (which terminate `cmd.exe` commands even inside quotes).
  * - Preserves backslashes verbatim on simple paths without spaces/metacharacters.
- * - Doubles backslashes before embedded quotes and before the closing quote.
- * - Breaks `cmd.exe` `%VAR%` and delayed `!VAR!` expansion outside double quotes via `^%` / `^!`.
+ * - Never emits `\"` inside `cmd.exe` `"..."` segments (since `cmd.exe` toggles quote parity
+ *   on every raw `"` regardless of preceding `\`); instead splits on `"`, `%`, and `!`,
+ *   wrapping surrounding text in CRT-safe double-quoted segments (doubling trailing `\`)
+ *   and emitting `\^"`, `^%`, and `^!` outside quotes.
  */
 export function quoteWindowsCmdArg(value: string): string {
   const safe = value.replace(/[\0\r\n]/g, "");
@@ -474,23 +473,16 @@ export function quoteWindowsCmdArg(value: string): string {
   if (/^[A-Za-z0-9_.:\\/@+-]+$/.test(safe)) {
     return safe;
   }
-  if (!/[%!]/.test(safe)) {
-    return quoteWinCrtDoubleQuotedSegment(safe);
-  }
   const parts: string[] = [];
-  let segStart = 0;
-  for (let i = 0; i < safe.length; i++) {
-    const ch = safe[i];
-    if (ch === "%" || ch === "!") {
-      if (i > segStart) {
-        parts.push(quoteWinCrtDoubleQuotedSegment(safe.slice(segStart, i)));
-      }
-      parts.push(`^${ch}`);
-      segStart = i + 1;
+  for (const token of safe.split(/(["%!])/)) {
+    if (token.length === 0) continue;
+    if (token === '"') {
+      parts.push('\\^"');
+    } else if (token === "%" || token === "!") {
+      parts.push(`^${token}`);
+    } else {
+      parts.push(quoteWinCrtDoubleQuotedSegment(token));
     }
-  }
-  if (segStart < safe.length) {
-    parts.push(quoteWinCrtDoubleQuotedSegment(safe.slice(segStart)));
   }
   return parts.join("");
 }
@@ -498,26 +490,28 @@ export function quoteWindowsCmdArg(value: string): string {
 /**
  * Quote a shell argument safely for Windows PowerShell (`powershell.exe` / `pwsh`).
  *
- * Uses PowerShell single-quoted literal strings (`'...'` with `'` doubled as `''`),
- * which prevent `$var`, `` ` `` backtick, `%VAR%`, and wildcard expansion while
- * preserving backslashes and trailing backslashes verbatim.
+ * - Strips `\0`, `\r`, and `\n` to prevent command splitting.
+ * - Uses PowerShell single-quoted literal strings (`'...'`), doubling all PowerShell
+ *   single-quote delimiters (`'` and Unicode `\u2018`/`\u2019`/`\u201A`/`\u201B`),
+ *   which prevent `$var`, `` ` `` backtick, `%VAR%`, and wildcard expansion while
+ *   preserving backslashes and trailing backslashes verbatim.
  */
 export function quotePowerShellArg(value: string): string {
-  const safe = value.replace(/\0/g, "");
+  const safe = value.replace(/[\0\r\n]/g, "");
   if (safe.length === 0) return "''";
   if (/^[A-Za-z0-9_.:\\/+-]+$/.test(safe)) {
     return safe;
   }
-  return `'${safe.replace(/'/g, "''")}'`;
+  return `'${safe.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&")}'`;
 }
 
 /**
  * Quote a shell argument safely across POSIX and Windows (`cmd.exe` or PowerShell).
  *
- * - On POSIX (and non-Windows paths), delegates to `quotePosixShellArg`.
- * - On Windows (or for explicit Windows drive/UNC paths), delegates to
- *   `quotePowerShellArg` when `windowsShell === "powershell"`, or `quoteWindowsCmdArg`
- *   otherwise (defaulting to `"cmd"`).
+ * - Strictly checks `platform === "win32"` (never sniffs input prefixes on POSIX hosts).
+ * - On POSIX (`linux`, `darwin`, etc.), delegates to `quotePosixShellArg`.
+ * - On Windows (`win32`), delegates to `quotePowerShellArg` when
+ *   `windowsShell === "powershell"`, or `quoteWindowsCmdArg` otherwise (defaulting to `"cmd"`).
  */
 export function quoteShellArg(
   value: string,
@@ -532,7 +526,7 @@ export function quoteShellArg(
       ? "cmd"
       : (platformOrOptions.windowsShell ?? "cmd");
 
-  const isWindowsTarget = platform === "win32" || /^[A-Za-z]:\\|^\\\\/.test(value);
+  const isWindowsTarget = platform === "win32";
   if (!isWindowsTarget) {
     return quotePosixShellArg(value);
   }

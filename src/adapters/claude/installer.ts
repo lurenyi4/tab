@@ -17,7 +17,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { quoteShellArg, writeFileAtomic } from "../../core/index.ts";
+import { quoteShellArg, writeFileAtomic, type QuoteShellArgOptions } from "../../core/index.ts";
 import type { HookInstallOptions, HookInstallPlan } from "../types.ts";
 import { getClaudeConfigDir } from "./transcript.ts";
 
@@ -51,11 +51,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** Build the command line invoking `tab` for a Claude Code hook event. */
-export function buildClaudeHookCommand(tabBinPath: string, args: readonly string[]): string {
+export function buildClaudeHookCommand(
+  tabBinPath: string,
+  args: readonly string[],
+  quoteOptions?: NodeJS.Platform | QuoteShellArgOptions,
+): string {
   const trimmed = tabBinPath.trim();
   const base = /\.(?:m?js|cjs|ts)$/i.test(trimmed)
-    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed)}`
-    : quoteShellArg(trimmed);
+    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed, quoteOptions)}`
+    : quoteShellArg(trimmed, quoteOptions);
   return `${base} ${args.join(" ")}`;
 }
 
