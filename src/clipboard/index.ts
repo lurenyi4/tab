@@ -557,51 +557,70 @@ export class ClipboardManager {
         };
       }
 
-      // 5. Content-free changeToken & ownership checks (zero clipboard reads!)
+      // 5. Content-free changeToken & capability-typed ownership checks (zero clipboard reads!)
       const changeTokenBefore = request.stateBefore?.changeToken ?? null;
-      const currentToken = detected.supportsChangeToken
-        ? await readClipboardChangeToken(detected.backend, this.deps)
-        : null;
+      const currentToken =
+        detected.ownershipCapability === "change_token"
+          ? await readClipboardChangeToken(detected.backend, this.deps)
+          : null;
 
       if (!manual) {
-        // 5a. Did the user copy something WHILE prediction was running?
-        if (
-          changeTokenBefore !== null &&
-          currentToken !== null &&
-          currentToken !== changeTokenBefore
-        ) {
-          return {
-            status: "skipped_clipboard_changed",
-            clipboardStatus: "skipped_user_owns_clipboard",
-            backend: detected.backend,
-            changeTokenBefore,
-            changeTokenAfter: currentToken,
-            reason: "Clipboard change count advanced while prediction was in flight",
-            queuedOnly: true,
-          };
-        }
-
-        // 5b. Guard-mode ownership check against our previous write
-        if (this.config.mode === "guard" && this.lastOwnership) {
-          if (
-            detected.supportsChangeToken &&
-            this.lastOwnership.token !== null &&
-            currentToken !== null &&
-            currentToken !== this.lastOwnership.token
-          ) {
+        if (detected.ownershipCapability === "change_token") {
+          // 5a. Fail closed if we cannot read the OS content-free change token
+          if (currentToken === null) {
             return {
               status: "skipped_user_owns_clipboard",
               clipboardStatus: "skipped_user_owns_clipboard",
               backend: detected.backend,
               changeTokenBefore,
-              changeTokenAfter: currentToken,
-              reason: "User modified clipboard since last tab write",
+              changeTokenAfter: null,
+              reason: `Cannot verify ${detected.backend} clipboard change token (read returned null); failing closed to preserve user clipboard`,
               queuedOnly: true,
             };
           }
 
+          // 5b. Did the user copy something WHILE prediction was running?
+          if (changeTokenBefore !== null && currentToken !== changeTokenBefore) {
+            return {
+              status: "skipped_clipboard_changed",
+              clipboardStatus: "skipped_user_owns_clipboard",
+              backend: detected.backend,
+              changeTokenBefore,
+              changeTokenAfter: currentToken,
+              reason: "Clipboard change count advanced while prediction was in flight",
+              queuedOnly: true,
+            };
+          }
+
+          // 5c. Guard-mode ownership check against our previous write
           if (
-            !detected.supportsChangeToken &&
+            this.config.mode === "guard" &&
+            this.lastOwnership &&
+            this.lastOwnership.backend === detected.backend
+          ) {
+            if (
+              this.lastOwnership.token === null ||
+              currentToken !== this.lastOwnership.token
+            ) {
+              return {
+                status: "skipped_user_owns_clipboard",
+                clipboardStatus: "skipped_user_owns_clipboard",
+                backend: detected.backend,
+                changeTokenBefore,
+                changeTokenAfter: currentToken,
+                reason:
+                  this.lastOwnership.token === null
+                    ? `Cannot verify ${detected.backend} previous ownership token (missing); failing closed to preserve user clipboard`
+                    : "User modified clipboard since last tab write",
+                queuedOnly: true,
+              };
+            }
+          }
+        } else if (detected.ownershipCapability === "linux_owner_pid") {
+          // 5d. Linux selection-owner PID liveness check in guard mode
+          if (
+            this.config.mode === "guard" &&
+            this.lastOwnership &&
             this.lastOwnership.backend === detected.backend
           ) {
             if (this.lastOwnership.ownerPid === undefined || !this.deps.isOwnerProcessAlive) {
@@ -629,6 +648,9 @@ export class ClipboardManager {
             }
           }
         }
+        // `write_only_no_ownership` (e.g. Windows clip.exe) has neither a content-free
+        // change token nor a persistent Linux selection-owner PID; rely on staleness
+        // and session-mutation guards above without emitting Linux ownerPid errors.
       }
 
       // 6. Execute write-only backend command

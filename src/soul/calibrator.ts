@@ -538,21 +538,32 @@ export class SoulCalibrator {
       const savedCursor = useCursor
         ? this.predictionStore.getCalibrationCursor(CURSOR_MESSAGES_LEARNING)
         : null;
-      let afterTimestamp = savedCursor?.lastTimestamp;
+      let afterTimestamp = useCursor ? undefined : savedCursor?.lastTimestamp;
       let afterId = savedCursor ? Number.parseInt(savedCursor.lastId, 10) : undefined;
       if (afterId !== undefined && !Number.isFinite(afterId)) afterId = undefined;
 
       while (true) {
-        const page = this.historyStore.listLearningCandidates({
-          beforeTimestamp: options.beforeTimestamp,
-          afterTimestamp,
-          afterId,
-          limit: CALIBRATION_PAGE_SIZE,
-        });
+        const page = this.historyStore.listLearningCandidates(
+          useCursor
+            ? {
+                afterId,
+                orderBy: "id",
+                limit: CALIBRATION_PAGE_SIZE,
+              }
+            : {
+                beforeTimestamp: options.beforeTimestamp,
+                afterTimestamp,
+                afterId,
+                orderBy: "timestamp",
+                limit: CALIBRATION_PAGE_SIZE,
+              },
+        );
         if (page.length === 0) break;
         messages.push(...page);
         const last = page[page.length - 1]!;
-        afterTimestamp = last.timestamp;
+        if (!useCursor) {
+          afterTimestamp = last.timestamp;
+        }
         afterId = last.id;
         if (page.length < CALIBRATION_PAGE_SIZE) break;
       }

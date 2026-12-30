@@ -158,7 +158,7 @@ Every branch prediction returns strict JSON validated locally into `PredictionRe
      - **Windows**: PowerShell UTF-8 `Set-Clipboard` + `user32.dll` `GetClipboardSequenceNumber()`.
      - **Linux**: `wl-copy` (Wayland) / `xclip -selection clipboard -i` (X11) spawned with `stdio: ["pipe", "ignore", "ignore"]` and `detached: true` (preventing the verified X11/Wayland stdout-pipe hang), using spawned owner-PID liveness as a zero-read ownership check.
      - **SSH / Headless**: Whenever `SSH_CONNECTION`/`SSH_CLIENT`/`SSH_TTY` is set (even if virtual `DISPLAY=:99` is present) or no display/utility exists, skip system clipboard writes automatically and queue locally.
-3. **Local Suggestion Queue**: Every `SUGGEST` is persisted to SQLite + `~/.tab/state/latest.json` (`0600`) so `tab show`, `tab list`, and `tab clip [id]` (plus opt-in OSC 52) work universally across desktop and remote SSH sessions.
+3. **Local Suggestion Queue**: Every `SUGGEST` is persisted to SQLite + `~/.tab/state/latest-suggestion.json` (`0600`) so `tab clip latest`, `tab clip list`, and `tab clip copy [id]` (plus opt-in `tab clip osc52`) work universally across desktop and remote SSH sessions.
 
 ---
 
@@ -174,7 +174,7 @@ When the developer submits their next real turn in the same `(agent, sessionId)`
   4. `unnecessaryContinuationRate`
   5. `overreachSuggestionRate`
   6. `verifiedCacheHitRate` (computed strictly over `verified_hit` / `verified_miss` runs; `null` if none verified)
-  7. `editInsights` (recurring edit/override patterns fed back into `tab distill` for `SOUL.md` improvement)
+  7. `editInsights` (recurring edit/override patterns fed back into `tab soul calibrate` for `SOUL.md` improvement)
 
 ---
 

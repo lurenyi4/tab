@@ -17,7 +17,7 @@
  * `requireInstalled` or `strict` is enabled.
  */
 
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -211,23 +211,25 @@ async function verifySingleAgent(
         firstParsed.decision === "ABSTAIN" ||
         firstParsed.decision === "HUMAN_REQUIRED";
       const rawNonEmpty = typeof firstResponse.rawText === "string" && firstResponse.rawText.trim().length > 0;
+      const validAbstainCode =
+        firstParsed.abstainCode === undefined || firstParsed.abstainCode === "model_abstained";
       const ok =
         validDecision &&
         rawNonEmpty &&
         !firstResponse.error &&
-        firstParsed.abstainCode !== "empty_response" &&
-        firstParsed.abstainCode !== "invalid_decision";
+        validAbstainCode;
       probes.push({
         probe: "model_fidelity",
         status: ok ? "passed" : "failed",
         summary: ok
           ? `Returned valid ${firstParsed.decision} decision (model=${firstResponse.model ?? "unknown"}, provider=${firstResponse.provider ?? "unknown"}).`
-          : `Prediction output failed JSON contract (${firstParsed.abstainCode ?? firstResponse.error ?? "empty_response"}).`,
+          : `Prediction output failed JSON contract (${firstResponse.error ?? firstParsed.abstainCode ?? "empty_response"}).`,
         details: {
           decision: firstParsed.decision,
           model: firstResponse.model ?? null,
           provider: firstResponse.provider ?? null,
           abstainCode: firstParsed.abstainCode ?? null,
+          error: firstResponse.error ?? null,
         },
       });
     }
@@ -320,17 +322,84 @@ async function verifySingleAgent(
         agent: adapter.id,
       });
 
-      if (outcome.prediction?.decision === "SUGGEST") {
-        deliveryOk = Boolean(queued && queued.text.length > 0 && clipboardWrites.length > 0);
-        deliverySummary = deliveryOk
-          ? `Delivered SUGGEST to isolated clipboard + SQLite queue (${outcome.outcomeStatus}).`
-          : `SUGGEST produced but failed isolated clipboard/queue delivery (${outcome.outcomeStatus}).`;
+      const outcomeAbstainCode = outcome.prediction?.abstainCode;
+      const hasAdapterError = Boolean(outcome.adapterError);
+      const validDeliveryAbstain =
+        outcomeAbstainCode === undefined || outcomeAbstainCode === "model_abstained";
+
+      if (hasAdapterError) {
+        deliveryOk = false;
+        deliverySummary = `Adapter error during delivery probe: ${outcome.adapterError}`;
       } else if (
-        outcome.prediction?.decision === "ABSTAIN" ||
+        outcome.stale ||
+        outcome.outcomeStatus === "skipped" ||
+        outcome.outcomeStatus === "discarded_stale"
+      ) {
+        deliveryOk = false;
+        deliverySummary = `Orchestrator did not complete delivery (${outcome.outcomeStatus}: ${outcome.skipReason ?? "stale"}).`;
+      } else if (!validDeliveryAbstain) {
+        deliveryOk = false;
+        deliverySummary = `Orchestrator abstained due to contract/runtime failure (${outcomeAbstainCode}).`;
+      } else if (outcome.prediction?.decision === "SUGGEST") {
+        const persistedRecord = outcome.record
+          ? orchestrator.predictionStore.getPrediction(outcome.record.id)
+          : null;
+        const latestFileExists = existsSync(paths.latestSuggestionPath);
+        deliveryOk = Boolean(
+          persistedRecord &&
+            queued &&
+            outcome.queueItem &&
+            queued.id === outcome.queueItem.id &&
+            queued.text === outcome.prediction.suggestion &&
+            queued.text.length > 0 &&
+            clipboardWrites.length > 0 &&
+            latestFileExists,
+        );
+        deliverySummary = deliveryOk
+          ? `Delivered SUGGEST to isolated clipboard + SQLite suggestion_queue readback verified (${outcome.outcomeStatus}).`
+          : `SUGGEST produced but failed isolated clipboard/SQLite suggestion_queue readback (${outcome.outcomeStatus}).`;
+      } else if (
+        (outcome.prediction?.decision === "ABSTAIN" &&
+          outcome.prediction.abstainCode === "model_abstained") ||
         outcome.prediction?.decision === "HUMAN_REQUIRED"
       ) {
-        deliveryOk = true;
-        deliverySummary = `Orchestrator cleanly handled ${outcome.prediction.decision} (${outcome.outcomeStatus}).`;
+        const persistedRecord = outcome.record
+          ? orchestrator.predictionStore.getPrediction(outcome.record.id)
+          : null;
+        // Even on an explicit model ABSTAIN or HUMAN_REQUIRED, verify real SQLite
+        // suggestion_queue persistence readback in the isolated temp DB.
+        const probeQueueId = `verify-queue-${adapter.id}-${Date.now()}`;
+        const probePredictionId = outcome.record?.id ?? `verify-pred-${adapter.id}`;
+        const probeText = "Verify SQLite suggestion_queue persistence readback";
+        orchestrator.predictionStore.enqueueSuggestion({
+          id: probeQueueId,
+          predictionId: probePredictionId,
+          agent: adapter.id,
+          sessionId: `${sessionId}-delivery`,
+          projectKey: projIdentity.projectKey,
+          projectRoot: projIdentity.projectRoot,
+          text: probeText,
+          kind: "verify",
+          confidence: 0.9,
+          reasoning: "tab verify SQLite suggestion_queue persistence probe",
+          cacheStatus: outcome.cacheMetrics?.status ?? "unverified",
+          clipboardStatus: "skipped_disabled",
+          consumed: false,
+          createdAt: new Date().toISOString(),
+        });
+        const queueReadback = orchestrator.predictionStore.getLatestSuggestion({
+          agent: adapter.id,
+        });
+        deliveryOk = Boolean(
+          persistedRecord &&
+            queueReadback &&
+            queueReadback.id === probeQueueId &&
+            queueReadback.predictionId === probePredictionId &&
+            queueReadback.text === probeText,
+        );
+        deliverySummary = deliveryOk
+          ? `Orchestrator cleanly handled ${outcome.prediction.decision} (${outcome.outcomeStatus}) and SQLite suggestion_queue readback verified.`
+          : `Orchestrator handled ${outcome.prediction.decision} but failed SQLite persistence/queue readback.`;
       } else {
         deliveryOk = false;
         deliverySummary = `Orchestrator did not produce a valid prediction (${outcome.outcomeStatus}: ${outcome.skipReason ?? "unknown"}).`;
@@ -439,7 +508,7 @@ export async function runLiveVerification(
 
   return {
     generatedAt: new Date().toISOString(),
-    passed: failedCount === 0,
+    passed: failedCount === 0 && passedCount > 0,
     strict,
     requireInstalled,
     isolated: true,
@@ -459,8 +528,13 @@ export function formatLiveVerificationMarkdown(report: LiveVerificationReport): 
     "",
     `Isolated temp workspace & TAB_HOME: yes | Strict: ${report.strict ? "yes" : "no"} | Require installed: ${report.requireInstalled ? "yes" : "no"}`,
     `Summary: ${report.summary.passed} passed, ${report.summary.failed} failed, ${report.summary.skippedUninstalled} skipped (uninstalled)`,
-    "",
   ];
+  if (!report.passed && report.summary.passed === 0 && report.summary.failed === 0) {
+    lines.push(
+      "Reason: 0 installed agent CLIs verified; failing closed rather than reporting a false-positive pass.",
+    );
+  }
+  lines.push("");
 
   for (const agentReport of report.agents) {
     lines.push(

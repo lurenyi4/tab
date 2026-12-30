@@ -240,11 +240,21 @@ export async function planPiUninstall(
     };
   }
 
-  const existingExtensions = Array.isArray(data.extensions)
-    ? data.extensions.filter((e): e is string => typeof e === "string")
-    : [];
-  const kept = existingExtensions.filter((entry) => !isTabOwnedPiExtensionEntry(entry));
-  const removedCount = existingExtensions.length - kept.length;
+  const hasExtensions = Array.isArray(data.extensions);
+  const existingExtensions = hasExtensions ? (data.extensions as unknown[]) : [];
+  const keptExtensions = existingExtensions.filter(
+    (entry) => !isTabOwnedPiExtensionEntry(entry),
+  );
+  const removedExtensions = existingExtensions.length - keptExtensions.length;
+
+  const hasPackages = Array.isArray(data.packages);
+  const existingPackages = hasPackages ? (data.packages as unknown[]) : [];
+  const keptPackages = existingPackages.filter(
+    (entry) => !isTabOwnedPiExtensionEntry(entry),
+  );
+  const removedPackages = existingPackages.length - keptPackages.length;
+
+  const removedCount = removedExtensions + removedPackages;
 
   if (removedCount === 0) {
     return {
@@ -256,7 +266,7 @@ export async function planPiUninstall(
           {
             filePath,
             action: "unchanged",
-            description: "No tab-intent extension entries found in Pi settings.json",
+            description: "No tab-intent extension or package entries found in Pi settings.json",
           },
         ],
       },
@@ -264,10 +274,19 @@ export async function planPiUninstall(
   }
 
   const nextData: Record<string, unknown> = { ...data };
-  if (kept.length > 0) {
-    nextData.extensions = kept;
-  } else {
-    delete nextData.extensions;
+  if (removedExtensions > 0) {
+    if (keptExtensions.length > 0) {
+      nextData.extensions = keptExtensions;
+    } else {
+      delete nextData.extensions;
+    }
+  }
+  if (removedPackages > 0) {
+    if (keptPackages.length > 0) {
+      nextData.packages = keptPackages;
+    } else {
+      delete nextData.packages;
+    }
   }
   const nextContent = `${JSON.stringify(nextData, null, 2)}\n`;
 
@@ -280,7 +299,7 @@ export async function planPiUninstall(
         {
           filePath,
           action: "update",
-          description: `Removed ${removedCount} tab-intent extension entry(s) from Pi settings.json while preserving sibling extensions`,
+          description: `Removed ${removedCount} tab-intent entry(s) from Pi settings.json while preserving sibling extensions and packages`,
           preview: nextContent,
         },
       ],
@@ -302,6 +321,11 @@ export async function uninstallPiExtension(
   const change = plan.changes[0];
   if (change && change.action === "update" && nextContent !== null) {
     writeFileAtomic(filePath, nextContent, 0o600);
+  }
+  if (existsSync(filePath) && hasPiTabExtension(filePath)) {
+    throw new Error(
+      `Post-uninstall readback verification failed: tab-intent entries remain in ${filePath}`,
+    );
   }
   return plan;
 }
