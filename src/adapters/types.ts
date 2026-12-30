@@ -26,6 +26,12 @@ export interface AdapterCapabilities {
   displayName: string;
   /** Supports Form A ephemeral branch/fork off the active session without mutating parent history. */
   supportsNativeFork: boolean;
+  /**
+   * Supports isolated out-of-process `standalone: true` branch predictions without an
+   * active host daemon thread or in-process runtime handle (used by `tab verify` and
+   * `tab eval --live`).
+   */
+  supportsStandaloneBranchPrediction: boolean;
   /** Can hard-block tool execution while preserving tool declarations in the KV-Cache prefix. */
   supportsToolBlockingWithPrefixIntact: boolean;
   /** Exposes real host/provider KV-Cache token counters on branch responses. */

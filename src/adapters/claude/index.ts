@@ -57,6 +57,7 @@ export const CLAUDE_CAPABILITIES: AdapterCapabilities = {
   agent: "claude",
   displayName: "Claude Code",
   supportsNativeFork: true,
+  supportsStandaloneBranchPrediction: true,
   supportsToolBlockingWithPrefixIntact: true,
   exposesCacheTokenMetrics: true,
   supportsStopHook: true,

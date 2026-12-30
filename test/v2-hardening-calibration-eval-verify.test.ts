@@ -8,6 +8,7 @@ import {
   AntigravityAdapter,
   ClaudeAdapter,
   CodexAdapter,
+  PiAdapter,
   buildAntigravityHookCommand,
   buildClaudeHookCommand,
   buildCodexHookCommand,
@@ -17,6 +18,7 @@ import {
   detectClipboardBackend,
   extractPiContextWindow,
   extractReplaySamplesFromHistory,
+  formatLiveVerificationMarkdown,
   handleStopHookCommand,
   HistoryStore,
   lookupModelContextLimit,
@@ -61,6 +63,7 @@ function makeMockAdapter(
   id: "claude" | "codex" | "pi" | "antigravity",
   options: {
     installed?: boolean;
+    supportsStandaloneBranchPrediction?: boolean;
     rawText?: string;
     model?: string;
     provider?: string;
@@ -87,6 +90,8 @@ function makeMockAdapter(
       agent: id,
       displayName: id,
       supportsNativeFork: id !== "antigravity",
+      supportsStandaloneBranchPrediction:
+        options.supportsStandaloneBranchPrediction ?? (id === "claude" || id === "antigravity"),
       supportsToolBlockingWithPrefixIntact: true,
       exposesCacheTokenMetrics: true,
       supportsStopHook: true,
@@ -1157,8 +1162,11 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
     assert.equal(metaProbe1?.details?.abstainCode, "meta_analysis_rejected");
     assert.equal(metaProbe3?.status, "failed");
 
-    // 3. Adapter error (codex_standalone_unsupported) -> Probe 1 & Probe 3 must fail
-    const codexErrorBase = makeMockAdapter("codex", { installed: true });
+    // 3. Adapter error during standalone execution -> Probe 1 & Probe 3 must fail
+    const codexErrorBase = makeMockAdapter("codex", {
+      installed: true,
+      supportsStandaloneBranchPrediction: true,
+    });
     const codexErrorAdapter: AgentAdapter = {
       ...codexErrorBase,
       async runBranchPrediction(): Promise<BranchPredictionResponse> {
@@ -1246,6 +1254,201 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
     assert.equal(abstainProbe1?.details?.abstainCode, "model_abstained");
     assert.equal(abstainProbe3?.status, "passed");
     assert.match(abstainProbe3?.summary ?? "", /suggestion_queue readback verified/);
+  });
+
+  it("reports installed codex & pi as skipped_unsupported_standalone in runLiveVerification without poisoning passing agents, and fails closed when only non-standalone agents are targeted", async () => {
+    // 1. Canonical adapter capabilities single source of truth
+    assert.equal(new ClaudeAdapter({ env: {} }).capabilities.supportsStandaloneBranchPrediction, true);
+    assert.equal(new AntigravityAdapter({ env: {} }).capabilities.supportsStandaloneBranchPrediction, true);
+    assert.equal(new CodexAdapter({ env: {} }).capabilities.supportsStandaloneBranchPrediction, false);
+    assert.equal(new PiAdapter({ env: {} }).capabilities.supportsStandaloneBranchPrediction, false);
+
+    // 2. Installed codex + pi alongside passing claude -> codex & pi skipped_unsupported_standalone, report.passed === true
+    let codexPredictCalls = 0;
+    let piPredictCalls = 0;
+    const codexMock = makeMockAdapter("codex", {
+      installed: true,
+      onPredict: () => {
+        codexPredictCalls += 1;
+      },
+    });
+    const piMock = makeMockAdapter("pi", {
+      installed: true,
+      onPredict: () => {
+        piPredictCalls += 1;
+      },
+    });
+    const mixedRegistry = new AdapterRegistry([
+      makeMockAdapter("claude", { installed: true }),
+      codexMock,
+      piMock,
+      makeMockAdapter("antigravity", { installed: false }),
+    ]);
+
+    const mixedReport = await runLiveVerification({ registry: mixedRegistry });
+    assert.equal(mixedReport.passed, true);
+    assert.equal(mixedReport.summary.passed, 1);
+    assert.equal(mixedReport.summary.failed, 0);
+    assert.equal(mixedReport.summary.skippedUninstalled, 1);
+    assert.equal(mixedReport.summary.skippedUnsupported, 2);
+    assert.equal(codexPredictCalls, 0, "runBranchPrediction must never be called on non-standalone codex");
+    assert.equal(piPredictCalls, 0, "runBranchPrediction must never be called on non-standalone pi");
+
+    const codexEntry = mixedReport.agents.find((a) => a.agent === "codex");
+    const piEntry = mixedReport.agents.find((a) => a.agent === "pi");
+    assert.equal(codexEntry?.installed, true);
+    assert.equal(codexEntry?.status, "skipped_unsupported_standalone");
+    assert.equal(codexEntry?.probes.length, 4);
+    assert.ok(codexEntry?.probes.every((p) => p.status === "skipped_unsupported_standalone"));
+    assert.match(codexEntry?.probes[0]?.summary ?? "", /app-server daemon thread/i);
+
+    assert.equal(piEntry?.installed, true);
+    assert.equal(piEntry?.status, "skipped_unsupported_standalone");
+    assert.equal(piEntry?.probes.length, 4);
+    assert.ok(piEntry?.probes.every((p) => p.status === "skipped_unsupported_standalone"));
+    assert.match(piEntry?.probes[0]?.summary ?? "", /Pi Extension API/i);
+
+    const mixedMd = formatLiveVerificationMarkdown(mixedReport);
+    assert.match(mixedMd, /# tab verify — PASSED/);
+    assert.match(mixedMd, /2 skipped \(unsupported standalone\)/);
+
+    // 3. Real CodexAdapter & PiAdapter with binaryFound: true alongside passing claude also pass cleanly
+    const realNonStandaloneRegistry = new AdapterRegistry([
+      makeMockAdapter("claude", { installed: true }),
+      new CodexAdapter({
+        env: {},
+        lookupBinary: () => ({ found: true, path: "/usr/local/bin/codex", version: "0.1.0" }),
+      }),
+      new PiAdapter({
+        env: {},
+        lookupBinary: () => ({ found: true, path: "/usr/local/bin/pi", version: "0.1.0" }),
+      }),
+      makeMockAdapter("antigravity", { installed: false }),
+    ]);
+    const realMixedReport = await runLiveVerification({ registry: realNonStandaloneRegistry });
+    assert.equal(realMixedReport.passed, true);
+    assert.equal(realMixedReport.summary.passed, 1);
+    assert.equal(realMixedReport.summary.failed, 0);
+    assert.equal(realMixedReport.summary.skippedUnsupported, 2);
+
+    // 4. ONLY codex and/or pi targeted -> honest fail-closed (passed === false, CLI exitCode === 1)
+    const nonStandaloneOnlyReport = await runLiveVerification({
+      agents: ["codex", "pi"],
+      registry: mixedRegistry,
+    });
+    assert.equal(nonStandaloneOnlyReport.passed, false);
+    assert.equal(nonStandaloneOnlyReport.summary.passed, 0);
+    assert.equal(nonStandaloneOnlyReport.summary.failed, 0);
+    assert.equal(nonStandaloneOnlyReport.summary.skippedUnsupported, 2);
+    const onlyMd = formatLiveVerificationMarkdown(nonStandaloneOnlyReport);
+    assert.match(onlyMd, /# tab verify — FAILED/);
+    assert.match(onlyMd, /0 standalone-capable agent CLIs verified/);
+
+    let cliOut = "";
+    const cliExit = await runCli(["verify", "--agent", "codex"], {
+      registry: mixedRegistry,
+      stdout: (c) => {
+        cliOut += c;
+      },
+    });
+    assert.equal(cliExit, 1);
+    assert.match(cliOut, /SKIPPED_UNSUPPORTED_STANDALONE/);
+    assert.match(cliOut, /0 standalone-capable agent CLIs verified/);
+  });
+
+  it("rejects codex and pi explicitly in createLiveAdapterReplayRunner and tab eval --live instead of silently abstaining", async () => {
+    const dir = makeTempDir("tab-live-eval-reject-");
+    try {
+      const db = openTabDatabase(join(dir, "tab.db"));
+      try {
+        const historyStore = new HistoryStore(db);
+        const predictionStore = new PredictionStore(db);
+        const soulStore = new SoulStore({ soulPath: join(dir, "SOUL.md"), db });
+        soulStore.ensureInitialized();
+
+        let codexPredictCalls = 0;
+        let piPredictCalls = 0;
+        const registry = new AdapterRegistry([
+          makeMockAdapter("codex", {
+            installed: true,
+            onPredict: () => {
+              codexPredictCalls += 1;
+            },
+          }),
+          makeMockAdapter("pi", {
+            installed: true,
+            onPredict: () => {
+              piPredictCalls += 1;
+            },
+          }),
+        ]);
+
+        const liveRunner = createLiveAdapterReplayRunner({ registry, cwd: dir });
+        const makeSample = (agent: "codex" | "pi") => ({
+          agent,
+          sessionId: `sess-${agent}`,
+          projectKey: "proj-eval",
+          turnIndex: 1,
+          turnTimestamp: "2026-03-01T00:00:05.000Z",
+          priorTurns: [
+            { turnIndex: 0, role: "user" as const, text: "Fix parser bug", provenance: "human_direct" as const },
+            { turnIndex: 1, role: "assistant" as const, text: "Fixed parser bug.", provenance: "system_synthetic" as const },
+          ],
+          actualNextUserInput: "Run npm test",
+          actualNextProvenance: "human_direct" as const,
+          isTaskComplete: false,
+        });
+
+        await assert.rejects(
+          () =>
+            runOfflineReplay({
+              historyStore,
+              soulStore,
+              predictionStore,
+              samples: [makeSample("codex")],
+              baselines: ["full_branch_soul_history"],
+              modelRunner: liveRunner,
+              runnerMode: "live_adapter",
+            }),
+          /not supported for "codex".*app-server daemon thread.*--agent claude/i,
+        );
+        assert.equal(codexPredictCalls, 0);
+
+        await assert.rejects(
+          () =>
+            runOfflineReplay({
+              historyStore,
+              soulStore,
+              predictionStore,
+              samples: [makeSample("pi")],
+              baselines: ["full_branch_soul_history"],
+              modelRunner: liveRunner,
+              runnerMode: "live_adapter",
+            }),
+          /not supported for "pi".*Pi Extension API.*--agent claude/i,
+        );
+        assert.equal(piPredictCalls, 0);
+      } finally {
+        db.close();
+      }
+
+      // CLI `tab eval --live --agent codex|pi` fails fast even with 0 samples
+      const tabHome = join(dir, "tab-home");
+      for (const unsupportedAgent of ["codex", "pi"] as const) {
+        let stderr = "";
+        const code = await runCli(["eval", "--live", "--agent", unsupportedAgent], {
+          env: { ...process.env, TAB_HOME: tabHome },
+          cwd: dir,
+          stderr: (c) => {
+            stderr += c;
+          },
+        });
+        assert.equal(code, 1);
+        assert.match(stderr, new RegExp(`not supported for "${unsupportedAgent}"`, "i"));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("processes backfilled historical messages with timestamps older than the saved cursor via monotonic SQLite row-id", () => {
