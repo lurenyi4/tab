@@ -195,25 +195,51 @@ export async function installPiExtension(
   return plan;
 }
 
-export async function uninstallPiExtension(
+export async function planPiUninstall(
   options: Omit<HookInstallOptions, "tabBinPath">,
   installerEnv: PiInstallerEnv = {},
-): Promise<HookInstallPlan> {
+): Promise<{ plan: HookInstallPlan; nextContent: string | null; filePath: string; parseError?: string }> {
   const filePath = resolvePiSettingsPath(options, installerEnv);
   if (!existsSync(filePath)) {
     return {
-      agent: "pi",
-      changes: [
-        {
-          filePath,
-          action: "unchanged",
-          description: "Pi settings.json does not exist; nothing to remove",
-        },
-      ],
+      filePath,
+      nextContent: null,
+      plan: {
+        agent: "pi",
+        changes: [
+          {
+            filePath,
+            action: "unchanged",
+            description: "Pi settings.json does not exist; nothing to remove",
+          },
+        ],
+      },
     };
   }
 
-  const { data } = readExistingSettings(filePath);
+  let data: Record<string, unknown>;
+  try {
+    data = readExistingSettings(filePath).data;
+  } catch (err) {
+    const parseError = err instanceof Error ? err.message : String(err);
+    return {
+      filePath,
+      nextContent: null,
+      parseError,
+      plan: {
+        agent: "pi",
+        changes: [
+          {
+            filePath,
+            action: "unchanged",
+            description: `Cannot plan uninstall: ${parseError}`,
+          },
+        ],
+        warnings: [parseError],
+      },
+    };
+  }
+
   const existingExtensions = Array.isArray(data.extensions)
     ? data.extensions.filter((e): e is string => typeof e === "string")
     : [];
@@ -222,14 +248,18 @@ export async function uninstallPiExtension(
 
   if (removedCount === 0) {
     return {
-      agent: "pi",
-      changes: [
-        {
-          filePath,
-          action: "unchanged",
-          description: "No tab-intent extension entries found in Pi settings.json",
-        },
-      ],
+      filePath,
+      nextContent: null,
+      plan: {
+        agent: "pi",
+        changes: [
+          {
+            filePath,
+            action: "unchanged",
+            description: "No tab-intent extension entries found in Pi settings.json",
+          },
+        ],
+      },
     };
   }
 
@@ -240,17 +270,38 @@ export async function uninstallPiExtension(
     delete nextData.extensions;
   }
   const nextContent = `${JSON.stringify(nextData, null, 2)}\n`;
-  writeFileAtomic(filePath, nextContent, 0o600);
 
   return {
-    agent: "pi",
-    changes: [
-      {
-        filePath,
-        action: "update",
-        description: `Removed ${removedCount} tab-intent extension entry(s) from Pi settings.json while preserving sibling extensions`,
-        preview: nextContent,
-      },
-    ],
+    filePath,
+    nextContent,
+    plan: {
+      agent: "pi",
+      changes: [
+        {
+          filePath,
+          action: "update",
+          description: `Removed ${removedCount} tab-intent extension entry(s) from Pi settings.json while preserving sibling extensions`,
+          preview: nextContent,
+        },
+      ],
+    },
   };
+}
+
+export async function uninstallPiExtension(
+  options: Omit<HookInstallOptions, "tabBinPath">,
+  installerEnv: PiInstallerEnv = {},
+): Promise<HookInstallPlan> {
+  const { plan, nextContent, filePath, parseError } = await planPiUninstall(
+    options,
+    installerEnv,
+  );
+  if (parseError) {
+    throw new Error(parseError);
+  }
+  const change = plan.changes[0];
+  if (change && change.action === "update" && nextContent !== null) {
+    writeFileAtomic(filePath, nextContent, 0o600);
+  }
+  return plan;
 }

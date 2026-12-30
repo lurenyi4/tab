@@ -533,6 +533,7 @@ export class SoulCalibrator {
     const useCursor = !options.beforeTimestamp && !options.dryRun;
 
     const messages: StoredMessage[] = [];
+    let nextMessagesCursor: { lastTimestamp: string; lastId: string } | null = null;
     {
       const savedCursor = useCursor
         ? this.predictionStore.getCalibrationCursor(CURSOR_MESSAGES_LEARNING)
@@ -558,15 +559,12 @@ export class SoulCalibrator {
 
       if (useCursor && messages.length > 0) {
         const last = messages[messages.length - 1]!;
-        this.predictionStore.setCalibrationCursor(
-          CURSOR_MESSAGES_LEARNING,
-          last.timestamp,
-          String(last.id),
-        );
+        nextMessagesCursor = { lastTimestamp: last.timestamp, lastId: String(last.id) };
       }
     }
 
     const calibrations: CalibrationRecord[] = [];
+    let nextCalibrationsCursor: { lastTimestamp: string; lastId: string } | null = null;
     {
       const savedCursor = useCursor
         ? this.predictionStore.getCalibrationCursor(CURSOR_CALIBRATIONS_LEARNING)
@@ -592,115 +590,62 @@ export class SoulCalibrator {
 
       if (useCursor && calibrations.length > 0) {
         const last = calibrations[calibrations.length - 1]!;
-        this.predictionStore.setCalibrationCursor(
-          CURSOR_CALIBRATIONS_LEARNING,
-          last.recordedAt,
-          last.id,
-        );
+        nextCalibrationsCursor = { lastTimestamp: last.recordedAt, lastId: last.id };
       }
     }
 
-    // Map templateId -> distinct evidence keyed by `agent:sessionId#msgIdx`,
-    // plus a per-template turn-content dedup set so a single turn matching both
-    // `messages` (textPattern) and `calibration_records` (editInsight) counts ONCE.
-    const evidenceByTemplate = new Map<string, Map<string, EvidenceRef>>();
-    const seenTurnKeysByTemplate = new Map<string, Set<string>>();
+    // Fast-path: in incremental live mode with zero new rows, avoid touching
+    // calibration_evidence_buckets or writing cursors at all.
+    if (useCursor && messages.length === 0 && calibrations.length === 0) {
+      return {
+        candidatesScanned: 0,
+        patternsMatched: 0,
+        promotedRules: [],
+        promotedProjectPreferences: [],
+        skippedBelowThreshold: [],
+      };
+    }
 
-    // Map deltaBucketKey -> { phrase, scope, projectKey, evidence Map, seenTurns Set }
-    interface DeltaClusterBucket {
+    // Collect newly observed candidate evidence in memory first so we know the
+    // exact set of touched bucket keys before hydrating persisted buckets (O(K)
+    // targeted query instead of O(N) full-table reload).
+    interface CandidateBucketObservation {
+      kind: "template" | "delta";
       bucketKey: string;
-      phrase: string;
+      templateId?: string;
+      phrase?: string;
       scope: "global" | "project";
       projectKey: string;
-      evidence: Map<string, EvidenceRef>;
-      seenTurns: Set<string>;
-    }
-    const deltaClusters = new Map<string, DeltaClusterBucket>();
-
-    // In live incremental mode, hydrate persisted evidence buckets so incremental
-    // scans accumulate across runs without re-scanning old rows.
-    if (useCursor) {
-      const existingBuckets = this.predictionStore.listCalibrationEvidenceBuckets();
-      for (const row of existingBuckets) {
-        const ref: EvidenceRef = {
-          agent: row.agent,
-          sessionId: row.sessionId,
-          messageIndex: row.messageIndex,
-          projectKey: row.projectKey,
-          timestamp: row.timestamp,
-          excerpt: row.excerpt,
-        };
-        if (row.bucketKey.startsWith("tpl:")) {
-          const tplId = row.bucketKey.slice(4);
-          let bucket = evidenceByTemplate.get(tplId);
-          if (!bucket) {
-            bucket = new Map();
-            evidenceByTemplate.set(tplId, bucket);
-          }
-          let seen = seenTurnKeysByTemplate.get(tplId);
-          if (!seen) {
-            seen = new Set();
-            seenTurnKeysByTemplate.set(tplId, seen);
-          }
-          seen.add(row.turnHash);
-          bucket.set(row.evidenceKey, ref);
-        } else if (row.bucketKey.startsWith("delta:")) {
-          let cluster = deltaClusters.get(row.bucketKey);
-          if (!cluster) {
-            cluster = {
-              bucketKey: row.bucketKey,
-              phrase: row.templateOrPhrase,
-              scope: row.scope,
-              projectKey: row.projectKey,
-              evidence: new Map(),
-              seenTurns: new Set(),
-            };
-            deltaClusters.set(row.bucketKey, cluster);
-          }
-          cluster.seenTurns.add(row.turnHash);
-          cluster.evidence.set(row.evidenceKey, ref);
-        }
-      }
+      ref: EvidenceRef;
+      refKey: string;
+      turnKey: string;
     }
 
-    const addEvidence = (templateId: string, ref: EvidenceRef, rawTurnText: string): void => {
-      let bucket = evidenceByTemplate.get(templateId);
-      if (!bucket) {
-        bucket = new Map();
-        evidenceByTemplate.set(templateId, bucket);
-      }
-      let seenTurns = seenTurnKeysByTemplate.get(templateId);
-      if (!seenTurns) {
-        seenTurns = new Set();
-        seenTurnKeysByTemplate.set(templateId, seenTurns);
-      }
+    const candidateObservations: CandidateBucketObservation[] = [];
+    const touchedBucketKeys = new Set<string>();
 
+    const queueTemplateCandidate = (
+      templateId: string,
+      ref: EvidenceRef,
+      rawTurnText: string,
+    ): void => {
+      const bucketKey = `tpl:${templateId}`;
       const turnKey = `${ref.agent}:${ref.sessionId}:${sha256(rawTurnText.trim())}`;
-      if (seenTurns.has(turnKey)) return;
-
       const refKey = `${ref.agent}:${ref.sessionId}#${ref.messageIndex}`;
-      if (!bucket.has(refKey)) {
-        seenTurns.add(turnKey);
-        bucket.set(refKey, ref);
-        if (useCursor) {
-          this.predictionStore.recordCalibrationEvidenceBucket({
-            bucketKey: `tpl:${templateId}`,
-            scope: "global",
-            projectKey: ref.projectKey ?? "",
-            templateOrPhrase: templateId,
-            evidenceKey: refKey,
-            agent: ref.agent,
-            sessionId: ref.sessionId,
-            messageIndex: ref.messageIndex,
-            timestamp: ref.timestamp ?? "",
-            excerpt: ref.excerpt ?? "",
-            turnHash: turnKey,
-          });
-        }
-      }
+      touchedBucketKeys.add(bucketKey);
+      candidateObservations.push({
+        kind: "template",
+        bucketKey,
+        templateId,
+        scope: "global",
+        projectKey: ref.projectKey ?? "",
+        ref,
+        refKey,
+        turnKey,
+      });
     };
 
-    const addDeltaClusterEvidence = (
+    const queueDeltaCandidate = (
       phrase: string,
       ref: EvidenceRef,
       rawTurnText: string,
@@ -725,43 +670,20 @@ export class SoulCalibrator {
         scope === "project"
           ? `delta:project:${ref.projectKey}:${phraseHash}`
           : `delta:global:${phraseHash}`;
-
-      let cluster = deltaClusters.get(bucketKey);
-      if (!cluster) {
-        cluster = {
-          bucketKey,
-          phrase,
-          scope,
-          projectKey: scope === "project" ? ref.projectKey : "",
-          evidence: new Map(),
-          seenTurns: new Set(),
-        };
-        deltaClusters.set(bucketKey, cluster);
-      }
-
       const turnKey = `${ref.agent}:${ref.sessionId}:${sha256(rawTurnText.trim())}`;
-      if (cluster.seenTurns.has(turnKey)) return;
-
       const refKey = `${ref.agent}:${ref.sessionId}#${ref.messageIndex}`;
-      if (!cluster.evidence.has(refKey)) {
-        cluster.seenTurns.add(turnKey);
-        cluster.evidence.set(refKey, ref);
-        if (useCursor) {
-          this.predictionStore.recordCalibrationEvidenceBucket({
-            bucketKey,
-            scope,
-            projectKey: ref.projectKey ?? "",
-            templateOrPhrase: phrase,
-            evidenceKey: refKey,
-            agent: ref.agent,
-            sessionId: ref.sessionId,
-            messageIndex: ref.messageIndex,
-            timestamp: ref.timestamp ?? "",
-            excerpt: ref.excerpt ?? "",
-            turnHash: turnKey,
-          });
-        }
-      }
+
+      touchedBucketKeys.add(bucketKey);
+      candidateObservations.push({
+        kind: "delta",
+        bucketKey,
+        phrase,
+        scope,
+        projectKey: scope === "project" ? ref.projectKey : "",
+        ref,
+        refKey,
+        turnKey,
+      });
     };
 
     // 1. Scan strictly eligible messages (`human_direct` and `human_edited_suggestion`)
@@ -772,7 +694,7 @@ export class SoulCalibrator {
     for (const msg of eligibleMessages) {
       for (const tpl of SIGNAL_TEMPLATES) {
         if (tpl.textPattern.test(msg.text)) {
-          addEvidence(
+          queueTemplateCandidate(
             tpl.id,
             {
               agent: msg.agent,
@@ -815,7 +737,7 @@ export class SoulCalibrator {
           Boolean(tpl.editInsightPrefix && cal.editInsight?.startsWith(tpl.editInsightPrefix));
         if (insightMatch) {
           matchedTemplate = true;
-          addEvidence(
+          queueTemplateCandidate(
             tpl.id,
             {
               agent: cal.agent,
@@ -834,7 +756,7 @@ export class SoulCalibrator {
       if (!matchedTemplate) {
         const phrases = extractEditDeltaPhrases(cal.predictedText, cal.actualUserText);
         for (const phrase of phrases) {
-          addDeltaClusterEvidence(
+          queueDeltaCandidate(
             phrase,
             {
               agent: cal.agent,
@@ -850,8 +772,159 @@ export class SoulCalibrator {
       }
     }
 
+    // Map templateId -> distinct evidence keyed by `agent:sessionId#msgIdx`,
+    // plus a per-template turn-content dedup set so a single turn matching both
+    // `messages` (textPattern) and `calibration_records` (editInsight) counts ONCE.
+    const evidenceByTemplate = new Map<string, Map<string, EvidenceRef>>();
+    const seenTurnKeysByTemplate = new Map<string, Set<string>>();
+
+    interface DeltaClusterBucket {
+      bucketKey: string;
+      phrase: string;
+      scope: "global" | "project";
+      projectKey: string;
+      evidence: Map<string, EvidenceRef>;
+      seenTurns: Set<string>;
+    }
+    const deltaClusters = new Map<string, DeltaClusterBucket>();
+
+    // In live incremental mode, hydrate ONLY the persisted buckets touched by
+    // the newly scanned rows (O(K) indexed lookup via `WHERE bucket_key IN (...)`).
+    if (useCursor && touchedBucketKeys.size > 0) {
+      const existingBuckets = this.predictionStore.listCalibrationEvidenceBuckets({
+        bucketKeys: [...touchedBucketKeys],
+      });
+      for (const row of existingBuckets) {
+        const ref: EvidenceRef = {
+          agent: row.agent,
+          sessionId: row.sessionId,
+          messageIndex: row.messageIndex,
+          projectKey: row.projectKey,
+          timestamp: row.timestamp,
+          excerpt: row.excerpt,
+        };
+        if (row.bucketKey.startsWith("tpl:")) {
+          const tplId = row.bucketKey.slice(4);
+          let bucket = evidenceByTemplate.get(tplId);
+          if (!bucket) {
+            bucket = new Map();
+            evidenceByTemplate.set(tplId, bucket);
+          }
+          let seen = seenTurnKeysByTemplate.get(tplId);
+          if (!seen) {
+            seen = new Set();
+            seenTurnKeysByTemplate.set(tplId, seen);
+          }
+          seen.add(row.turnHash);
+          bucket.set(row.evidenceKey, ref);
+        } else if (row.bucketKey.startsWith("delta:")) {
+          let cluster = deltaClusters.get(row.bucketKey);
+          if (!cluster) {
+            cluster = {
+              bucketKey: row.bucketKey,
+              phrase: row.templateOrPhrase,
+              scope: row.scope,
+              projectKey: row.projectKey,
+              evidence: new Map(),
+              seenTurns: new Set(),
+            };
+            deltaClusters.set(row.bucketKey, cluster);
+          }
+          cluster.seenTurns.add(row.turnHash);
+          cluster.evidence.set(row.evidenceKey, ref);
+        }
+      }
+    }
+
+    // Merge newly observed candidates into hydrated buckets and buffer DB inserts
+    // so they are committed atomically with the keyset cursors at the end.
+    const pendingBucketInserts: Array<{
+      bucketKey: string;
+      scope: "global" | "project";
+      projectKey: string;
+      templateOrPhrase: string;
+      evidenceKey: string;
+      agent: AgentId;
+      sessionId: string;
+      messageIndex: number;
+      timestamp: string;
+      excerpt: string;
+      turnHash: string;
+    }> = [];
+
+    for (const obs of candidateObservations) {
+      if (obs.kind === "template" && obs.templateId) {
+        let bucket = evidenceByTemplate.get(obs.templateId);
+        if (!bucket) {
+          bucket = new Map();
+          evidenceByTemplate.set(obs.templateId, bucket);
+        }
+        let seenTurns = seenTurnKeysByTemplate.get(obs.templateId);
+        if (!seenTurns) {
+          seenTurns = new Set();
+          seenTurnKeysByTemplate.set(obs.templateId, seenTurns);
+        }
+        if (seenTurns.has(obs.turnKey) || bucket.has(obs.refKey)) continue;
+        seenTurns.add(obs.turnKey);
+        bucket.set(obs.refKey, obs.ref);
+        if (useCursor) {
+          pendingBucketInserts.push({
+            bucketKey: obs.bucketKey,
+            scope: "global",
+            projectKey: obs.ref.projectKey ?? "",
+            templateOrPhrase: obs.templateId,
+            evidenceKey: obs.refKey,
+            agent: obs.ref.agent,
+            sessionId: obs.ref.sessionId,
+            messageIndex: obs.ref.messageIndex,
+            timestamp: obs.ref.timestamp ?? "",
+            excerpt: obs.ref.excerpt ?? "",
+            turnHash: obs.turnKey,
+          });
+        }
+      } else if (obs.kind === "delta" && obs.phrase) {
+        let cluster = deltaClusters.get(obs.bucketKey);
+        if (!cluster) {
+          cluster = {
+            bucketKey: obs.bucketKey,
+            phrase: obs.phrase,
+            scope: obs.scope,
+            projectKey: obs.projectKey,
+            evidence: new Map(),
+            seenTurns: new Set(),
+          };
+          deltaClusters.set(obs.bucketKey, cluster);
+        }
+        if (cluster.seenTurns.has(obs.turnKey) || cluster.evidence.has(obs.refKey)) continue;
+        cluster.seenTurns.add(obs.turnKey);
+        cluster.evidence.set(obs.refKey, obs.ref);
+        if (useCursor) {
+          pendingBucketInserts.push({
+            bucketKey: obs.bucketKey,
+            scope: obs.scope,
+            projectKey: obs.ref.projectKey ?? "",
+            templateOrPhrase: obs.phrase,
+            evidenceKey: obs.refKey,
+            agent: obs.ref.agent,
+            sessionId: obs.ref.sessionId,
+            messageIndex: obs.ref.messageIndex,
+            timestamp: obs.ref.timestamp ?? "",
+            excerpt: obs.ref.excerpt ?? "",
+            turnHash: obs.turnKey,
+          });
+        }
+      }
+    }
+
     const promotedRules: SoulMutationResult[] = [];
     const promotedProjectPreferences: ProjectPreferenceRecord[] = [];
+    const pendingProjectPrefUpserts: Array<{
+      projectKey: string;
+      preferenceKey: string;
+      judgment: string;
+      action: string;
+      evidence: EvidenceRef[];
+    }> = [];
     const skippedBelowThreshold: Array<{ ruleId: string; evidenceCount: number; required: number }> = [];
     let patternsMatched = 0;
 
@@ -955,16 +1028,43 @@ export class SoulCalibrator {
       } else if (cluster.scope === "project" && cluster.projectKey) {
         if (!options.dryRun && !options.beforeTimestamp) {
           const prefKey = `delta_${sha256(normalizePhraseForCluster(cluster.phrase)).slice(0, 12)}`;
-          const saved = this.predictionStore.upsertProjectPreference({
+          pendingProjectPrefUpserts.push({
             projectKey: cluster.projectKey,
             preferenceKey: prefKey,
             judgment,
             action,
             evidence,
           });
-          promotedProjectPreferences.push(saved);
         }
       }
+    }
+
+    // 4. Commit evidence buckets, project preferences, and keyset cursors atomically
+    //    ONLY AFTER all SOUL.md / distilled updates have succeeded so a crash or
+    //    write failure can never advance cursors past unprocessed rows.
+    if (useCursor) {
+      this.predictionStore.transaction(() => {
+        for (const entry of pendingBucketInserts) {
+          this.predictionStore.recordCalibrationEvidenceBucket(entry);
+        }
+        for (const pref of pendingProjectPrefUpserts) {
+          promotedProjectPreferences.push(this.predictionStore.upsertProjectPreference(pref));
+        }
+        if (nextMessagesCursor) {
+          this.predictionStore.setCalibrationCursor(
+            CURSOR_MESSAGES_LEARNING,
+            nextMessagesCursor.lastTimestamp,
+            nextMessagesCursor.lastId,
+          );
+        }
+        if (nextCalibrationsCursor) {
+          this.predictionStore.setCalibrationCursor(
+            CURSOR_CALIBRATIONS_LEARNING,
+            nextCalibrationsCursor.lastTimestamp,
+            nextCalibrationsCursor.lastId,
+          );
+        }
+      });
     }
 
     return {

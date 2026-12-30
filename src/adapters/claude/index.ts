@@ -41,6 +41,7 @@ import {
   inspectClaudeSettingsHooks,
   installClaudeHooks,
   planClaudeHookInstall,
+  planClaudeHookUninstall,
   resolveClaudeSettingsPath,
   uninstallClaudeHooks,
   type ClaudeInstallerOptions,
@@ -340,11 +341,11 @@ export function evaluateClaudePreToolGuard(
  * the main session's exact model, auth, system prompt, and tool declarations.
  */
 export function buildClaudeForkArgs(request: BranchPredictionRequest): string[] {
-  const args: string[] = [
-    "-p",
-    "--resume",
-    request.session.sessionId,
-    "--fork-session",
+  const args: string[] = ["-p"];
+  if (!request.standalone) {
+    args.push("--resume", request.session.sessionId, "--fork-session");
+  }
+  args.push(
     "--no-session-persistence",
     "--output-format",
     "json",
@@ -352,7 +353,7 @@ export function buildClaudeForkArgs(request: BranchPredictionRequest): string[] 
     "1",
     "--permission-mode",
     "dontAsk",
-  ];
+  );
 
   if (request.session.effort?.trim()) {
     args.push("--effort", request.session.effort.trim());
@@ -835,6 +836,10 @@ export class ClaudeAdapter implements AgentAdapter {
     return installClaudeHooks(options, this.installerOptions);
   }
 
+  async planUninstall(options: Omit<HookInstallOptions, "tabBinPath">): Promise<HookInstallPlan> {
+    return planClaudeHookUninstall(options, this.installerOptions);
+  }
+
   async uninstall(options: Omit<HookInstallOptions, "tabBinPath">): Promise<HookInstallPlan> {
     return uninstallClaudeHooks(options, this.installerOptions);
   }
@@ -896,7 +901,7 @@ export class ClaudeAdapter implements AgentAdapter {
     }
 
     // Pre-flight staleness check against expected fingerprint
-    if (request.expectedFingerprint && request.session.transcriptPath) {
+    if (!request.standalone && request.expectedFingerprint && request.session.transcriptPath) {
       const preFp = await snapshotClaudeSessionFingerprint(request.session.transcriptPath);
       if (preFp && preFp !== request.expectedFingerprint) {
         return {
@@ -965,7 +970,7 @@ export class ClaudeAdapter implements AgentAdapter {
     }
 
     // Post-flight staleness check before returning prediction
-    if (request.expectedFingerprint && request.session.transcriptPath) {
+    if (!request.standalone && request.expectedFingerprint && request.session.transcriptPath) {
       const postFp = await snapshotClaudeSessionFingerprint(request.session.transcriptPath);
       if (postFp && postFp !== request.expectedFingerprint) {
         return {

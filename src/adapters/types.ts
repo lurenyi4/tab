@@ -123,6 +123,12 @@ export interface BranchPredictionRequest {
   signal?: AbortSignal;
   /** Optional adapter-specific in-process live handle (e.g., Pi ExtensionContext snapshot). */
   runtimeHandle?: unknown;
+  /**
+   * When true, execute an isolated standalone single-turn prediction without
+   * attempting to fork/resume an existing host session by `session.sessionId`
+   * (used by `tab eval --live` and `tab verify` with synthetic session IDs).
+   */
+  standalone?: boolean;
 }
 
 export interface BranchPredictionResponse {
@@ -224,6 +230,9 @@ export interface AgentAdapter {
 
   /** Install `tab` hooks/extension idempotently while preserving all sibling user hooks. */
   install(options: HookInstallOptions): Promise<HookInstallPlan>;
+
+  /** Compute an idempotent dry-run hook/extension removal plan without mutating files. */
+  planUninstall(options: Omit<HookInstallOptions, "tabBinPath">): Promise<HookInstallPlan>;
 
   /** Remove only `tab`-owned hook/extension entries without disturbing sibling user hooks. */
   uninstall(options: Omit<HookInstallOptions, "tabBinPath">): Promise<HookInstallPlan>;

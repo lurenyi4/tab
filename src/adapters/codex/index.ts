@@ -32,6 +32,7 @@ import {
   hasCodexTabHook,
   installCodexHooks,
   planCodexInstall,
+  planCodexUninstall,
   resolveCodexHooksFilePath,
   uninstallCodexHooks,
 } from "./installer.ts";
@@ -298,6 +299,14 @@ export class CodexAdapter implements AgentAdapter {
     });
   }
 
+  async planUninstall(options: Omit<HookInstallOptions, "tabBinPath">): Promise<HookInstallPlan> {
+    const { plan } = await planCodexUninstall(options, {
+      codexHome: this.getCodexHome(),
+      env: this.getEnv(),
+    });
+    return plan;
+  }
+
   async uninstall(options: Omit<HookInstallOptions, "tabBinPath">): Promise<HookInstallPlan> {
     return uninstallCodexHooks(options, {
       codexHome: this.getCodexHome(),
@@ -443,6 +452,23 @@ export class CodexAdapter implements AgentAdapter {
   ): Promise<BranchPredictionResponse> {
     const started = performance.now();
     const { session, prompt, timeoutMs, signal } = request;
+
+    if (request.standalone === true) {
+      return {
+        rawText: null,
+        toolCallBlocked: false,
+        stale: false,
+        model: session.model,
+        provider: session.provider,
+        cacheMetrics: buildUnverifiedCodexCacheMetrics(
+          Math.round(performance.now() - started),
+          "codex_standalone_unsupported",
+        ),
+        error:
+          "Codex thread/sample requires an active app-server daemon thread and expectedTurnId; standalone synthetic sessions are not supported without switching models.",
+      };
+    }
+
     const expectedTurnId = request.expectedTurnId ?? session.turnId;
 
     if (!expectedTurnId || !expectedTurnId.trim()) {

@@ -83,6 +83,7 @@ export function createLiveAdapterReplayRunner(
         prompt: input.promptSuffix,
         timeoutMs,
         signal: options.signal,
+        standalone: true,
       });
     } finally {
       if (prevBranchEnv === undefined) {

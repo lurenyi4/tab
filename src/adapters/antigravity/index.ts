@@ -46,6 +46,7 @@ import {
   inspectAntigravityHooksFile,
   installAntigravityHooks,
   planAntigravityHookInstall,
+  planAntigravityHookUninstall,
   resolveAntigravityHooksPath,
   uninstallAntigravityHooks,
   type AntigravityInstallerOptions,
@@ -439,6 +440,10 @@ export class AntigravityAdapter implements AgentAdapter {
     return installAntigravityHooks(options, this.installerOptions);
   }
 
+  async planUninstall(options: Omit<HookInstallOptions, "tabBinPath">): Promise<HookInstallPlan> {
+    return planAntigravityHookUninstall(options, this.installerOptions);
+  }
+
   async uninstall(options: Omit<HookInstallOptions, "tabBinPath">): Promise<HookInstallPlan> {
     return uninstallAntigravityHooks(options, this.installerOptions);
   }
@@ -520,7 +525,7 @@ export class AntigravityAdapter implements AgentAdapter {
     }
 
     // Pre-flight staleness check
-    if (request.expectedFingerprint) {
+    if (!request.standalone && request.expectedFingerprint) {
       const preFp = await this.snapshotSessionFingerprint(request.session);
       if (preFp && preFp !== request.expectedFingerprint) {
         return {
@@ -571,6 +576,7 @@ export class AntigravityAdapter implements AgentAdapter {
       sessionId: request.session.sessionId,
       cwd: request.session.cwd,
       prompt: request.prompt,
+      ...(request.standalone ? { standalone: true } : {}),
       ...(request.session.model ? { expectedModel: request.session.model } : {}),
       timeoutMs: request.timeoutMs,
       ...(request.signal ? { signal: request.signal } : {}),
@@ -582,7 +588,7 @@ export class AntigravityAdapter implements AgentAdapter {
     });
 
     // Post-flight staleness verification
-    if (!response.stale && request.expectedFingerprint) {
+    if (!request.standalone && !response.stale && request.expectedFingerprint) {
       const postFp = await this.snapshotSessionFingerprint(request.session);
       if (postFp && postFp !== request.expectedFingerprint) {
         return {

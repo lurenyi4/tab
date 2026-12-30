@@ -17,7 +17,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { quoteShellArg, writeFileAtomic } from "../../core/index.ts";
+import { quoteShellArg, writeFileAtomic, type QuoteShellArgOptions } from "../../core/index.ts";
 import type { HookInstallOptions, HookInstallPlan } from "../types.ts";
 import { getClaudeConfigDir } from "./transcript.ts";
 
@@ -51,11 +51,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** Build the command line invoking `tab` for a Claude Code hook event. */
-export function buildClaudeHookCommand(tabBinPath: string, args: readonly string[]): string {
+export function buildClaudeHookCommand(
+  tabBinPath: string,
+  args: readonly string[],
+  quoteOptions?: NodeJS.Platform | QuoteShellArgOptions,
+): string {
   const trimmed = tabBinPath.trim();
   const base = /\.(?:m?js|cjs|ts)$/i.test(trimmed)
-    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed)}`
-    : quoteShellArg(trimmed);
+    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed, quoteOptions)}`
+    : quoteShellArg(trimmed, quoteOptions);
   return `${base} ${args.join(" ")}`;
 }
 
@@ -329,8 +333,8 @@ export function installClaudeHooks(
   return plan;
 }
 
-/** Uninstall ONLY `tab`-owned hooks from Claude Code `settings.json`, preserving all sibling hooks. */
-export function uninstallClaudeHooks(
+/** Compute an idempotent dry-run plan for removing `tab`-owned Claude Code hooks without mutating disk. */
+export function planClaudeHookUninstall(
   options: Omit<HookInstallOptions, "tabBinPath">,
   installerOptions: ClaudeInstallerOptions = {},
 ): HookInstallPlan {
@@ -351,7 +355,17 @@ export function uninstallClaudeHooks(
   }
 
   if (loaded.parseError) {
-    throw new Error(loaded.parseError);
+    return {
+      agent: "claude",
+      changes: [
+        {
+          filePath,
+          action: "unchanged",
+          description: `Cannot plan uninstall: ${loaded.parseError}`,
+        },
+      ],
+      warnings: [loaded.parseError],
+    };
   }
 
   const cleaned = buildUninstalledSettings(loaded.data);
@@ -371,7 +385,6 @@ export function uninstallClaudeHooks(
     };
   }
 
-  writeFileAtomic(filePath, cleanedJson, 0o600);
   return {
     agent: "claude",
     changes: [
@@ -383,4 +396,20 @@ export function uninstallClaudeHooks(
       },
     ],
   };
+}
+
+/** Uninstall ONLY `tab`-owned hooks from Claude Code `settings.json`, preserving all sibling hooks. */
+export function uninstallClaudeHooks(
+  options: Omit<HookInstallOptions, "tabBinPath">,
+  installerOptions: ClaudeInstallerOptions = {},
+): HookInstallPlan {
+  const plan = planClaudeHookUninstall(options, installerOptions);
+  if (plan.warnings && plan.warnings.length > 0) {
+    throw new Error(plan.warnings.join("; "));
+  }
+  const change = plan.changes[0];
+  if (change && change.action === "update" && change.preview) {
+    writeFileAtomic(change.filePath, change.preview, 0o600);
+  }
+  return plan;
 }

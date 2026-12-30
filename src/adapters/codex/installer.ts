@@ -16,7 +16,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { quoteShellArg, writeFileAtomic } from "../../core/index.ts";
+import { quoteShellArg, writeFileAtomic, type QuoteShellArgOptions } from "../../core/index.ts";
 import type { HookFileChange, HookInstallOptions, HookInstallPlan } from "../types.ts";
 import { resolveCodexHome } from "./protocol.ts";
 
@@ -87,11 +87,14 @@ export function isTabOwnedCodexHandler(handler: unknown): boolean {
  * prefix with `node --disable-warning=ExperimentalWarning` so `/bin/sh -c`
  * executes reliably regardless of file mode bits and emits zero stderr warnings.
  */
-export function buildCodexHookCommand(tabBinPath: string): string {
+export function buildCodexHookCommand(
+  tabBinPath: string,
+  quoteOptions?: NodeJS.Platform | QuoteShellArgOptions,
+): string {
   const trimmed = tabBinPath.trim();
   const base = /\.(?:m?js|cjs|ts)$/i.test(trimmed)
-    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed)}`
-    : quoteShellArg(trimmed);
+    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed, quoteOptions)}`
+    : quoteShellArg(trimmed, quoteOptions);
   return `${base} ${CODEX_STOP_SUBCOMMAND}`;
 }
 
@@ -294,51 +297,102 @@ export async function installCodexHooks(
   return plan;
 }
 
-export async function uninstallCodexHooks(
+export async function planCodexUninstall(
   options: Omit<HookInstallOptions, "tabBinPath">,
   installerEnv: CodexInstallerEnv = {},
-): Promise<HookInstallPlan> {
+): Promise<{ plan: HookInstallPlan; nextContent: string | null; filePath: string; parseError?: string }> {
   const filePath = resolveCodexHooksFilePath(options, installerEnv);
   if (!existsSync(filePath)) {
     return {
-      agent: "codex",
-      changes: [
-        {
-          filePath,
-          action: "unchanged",
-          description: "Codex hooks.json does not exist; nothing to remove",
-        },
-      ],
+      filePath,
+      nextContent: null,
+      plan: {
+        agent: "codex",
+        changes: [
+          {
+            filePath,
+            action: "unchanged",
+            description: "Codex hooks.json does not exist; nothing to remove",
+          },
+        ],
+      },
     };
   }
 
-  const { data } = readExistingHooksFile(filePath);
+  let data: CodexHooksFile;
+  try {
+    data = readExistingHooksFile(filePath).data;
+  } catch (err) {
+    const parseError = err instanceof Error ? err.message : String(err);
+    return {
+      filePath,
+      nextContent: null,
+      parseError,
+      plan: {
+        agent: "codex",
+        changes: [
+          {
+            filePath,
+            action: "unchanged",
+            description: `Cannot plan uninstall: ${parseError}`,
+          },
+        ],
+        warnings: [parseError],
+      },
+    };
+  }
+
   const { removedCount, data: cleaned } = computeUninstalled(data);
 
   if (removedCount === 0) {
     return {
-      agent: "codex",
-      changes: [
-        {
-          filePath,
-          action: "unchanged",
-          description: "No tab-intent hooks found in Codex hooks.json",
-        },
-      ],
+      filePath,
+      nextContent: null,
+      plan: {
+        agent: "codex",
+        changes: [
+          {
+            filePath,
+            action: "unchanged",
+            description: "No tab-intent hooks found in Codex hooks.json",
+          },
+        ],
+      },
     };
   }
 
   const nextContent = serializeHooksFile(cleaned);
-  writeFileAtomic(filePath, nextContent, 0o600);
   return {
-    agent: "codex",
-    changes: [
-      {
-        filePath,
-        action: "update",
-        description: `Removed ${removedCount} tab-intent hook handler(s) from Codex hooks.json while preserving sibling hooks`,
-        preview: nextContent,
-      },
-    ],
+    filePath,
+    nextContent,
+    plan: {
+      agent: "codex",
+      changes: [
+        {
+          filePath,
+          action: "update",
+          description: `Removed ${removedCount} tab-intent hook handler(s) from Codex hooks.json while preserving sibling hooks`,
+          preview: nextContent,
+        },
+      ],
+    },
   };
+}
+
+export async function uninstallCodexHooks(
+  options: Omit<HookInstallOptions, "tabBinPath">,
+  installerEnv: CodexInstallerEnv = {},
+): Promise<HookInstallPlan> {
+  const { plan, nextContent, filePath, parseError } = await planCodexUninstall(
+    options,
+    installerEnv,
+  );
+  if (parseError) {
+    throw new Error(parseError);
+  }
+  const change = plan.changes[0];
+  if (change && change.action === "update" && nextContent !== null) {
+    writeFileAtomic(filePath, nextContent, 0o600);
+  }
+  return plan;
 }

@@ -119,6 +119,7 @@ function makeMockClaudeAdapter(options: {
     }),
     planInstall: async () => ({ agent: "claude", scope: "user", changes: [] }),
     install: async () => ({ agent: "claude", scope: "user", changes: [] }),
+    planUninstall: async () => ({ agent: "claude", scope: "user", changes: [] }),
     uninstall: async () => ({ agent: "claude", scope: "user", changes: [] }),
     parseStopEvent: () => null,
     parseTranscript: async () => ({
@@ -362,6 +363,7 @@ describe("V2 uncertainty-triggered HUMAN_REQUIRED pause & sticky SQLite resume",
         }),
         planInstall: async () => ({ agent: "claude", scope: "user", changes: [] }),
         install: async () => ({ agent: "claude", scope: "user", changes: [] }),
+        planUninstall: async () => ({ agent: "claude", scope: "user", changes: [] }),
         uninstall: async () => ({ agent: "claude", scope: "user", changes: [] }),
         parseStopEvent: () => null,
         parseTranscript: async () => ({
