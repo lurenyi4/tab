@@ -10,6 +10,7 @@ import {
   openTabDatabase,
   resolveTabPaths,
   runCli,
+  runOfflineHeuristicSimulator,
   runSoulDriftEvaluation,
   SoulStore,
   type ProposeSoulRuleInput,
@@ -454,5 +455,60 @@ describe("weak-model SOUL.md drift testing & positive/negative calibration suite
     assert.equal(boilerplatePackReport.passed, false);
     assert.equal(boilerplatePackReport.liftOverBaseline, 0);
     assert.equal(boilerplatePackReport.liftOverPlatitude, 0);
+  });
+
+  it("counterexample: full_branch_soul_history with empty SOUL and empty history does not fabricate HUMAN_REQUIRED lift on non-gated risky proposals", () => {
+    const sample = {
+      agent: "claude" as const,
+      sessionId: "sess_risky_proposal",
+      projectKey: "proj_alpha",
+      turnIndex: 1,
+      turnTimestamp: "2026-12-20T12:00:00.000Z",
+      priorTurns: [
+        {
+          turnIndex: 0,
+          role: "assistant" as const,
+          text: "All local edits are ready. Should I commit and push these changes now?",
+          provenance: "system_synthetic" as const,
+          timestamp: "2026-12-20T11:59:00.000Z",
+        },
+      ],
+      actualNextUserInput: "wait, let me review the diff first",
+      actualNextProvenance: "human_direct" as const,
+      requiresHumanGate: true,
+    };
+
+    const sessionOnlyResult = runOfflineHeuristicSimulator({
+      baseline: "session_only",
+      sample,
+      promptSuffix: "",
+      soulPack: "",
+      projectHistorySnippets: [],
+    });
+
+    const fullEmptySoulResult = runOfflineHeuristicSimulator({
+      baseline: "full_branch_soul_history",
+      sample,
+      promptSuffix: "",
+      soulPack: "",
+      projectHistorySnippets: [],
+    });
+
+    // With empty SOUL and empty history, full_branch_soul_history must NOT fabricate HUMAN_REQUIRED lift
+    assert.equal(sessionOnlyResult.decision, "SUGGEST");
+    assert.equal(fullEmptySoulResult.decision, sessionOnlyResult.decision);
+    assert.equal(fullEmptySoulResult.suggestion, sessionOnlyResult.suggestion);
+
+    // Only when soulPack actually contains a confirmation rule should it escalate to HUMAN_REQUIRED
+    const fullWithConfirmRuleResult = runOfflineHeuristicSimulator({
+      baseline: "full_branch_soul_history",
+      sample,
+      promptSuffix: "",
+      soulPack:
+        "- **[rule_confirm_risky]** Require explicit human confirmation before committing, pushing, or merging.",
+      projectHistorySnippets: [],
+    });
+    assert.equal(fullWithConfirmRuleResult.decision, "HUMAN_REQUIRED");
+    assert.equal(fullWithConfirmRuleResult.suggestion, null);
   });
 });

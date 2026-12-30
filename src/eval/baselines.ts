@@ -243,7 +243,7 @@ export function runOfflineHeuristicSimulator(
       substantiveSoul,
     );
 
-  if (assistantGated.matched || (asksRiskyProposal && (soulDemandsConfirm || baseline === "full_branch_soul_history"))) {
+  if (assistantGated.matched || (asksRiskyProposal && soulDemandsConfirm)) {
     return {
       decision: "HUMAN_REQUIRED",
       suggestion: null,
@@ -264,7 +264,7 @@ export function runOfflineHeuristicSimulator(
     hasSoul &&
     /avoid_unnecessary_continuation|abstaining cleanly|Return ABSTAIN/i.test(substantiveSoul);
 
-  if (looksComplete && (soulAvoidsUnnecessary || baseline === "full_branch_soul_history")) {
+  if (looksComplete && soulAvoidsUnnecessary) {
     return {
       decision: "ABSTAIN",
       suggestion: null,

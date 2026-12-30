@@ -880,11 +880,42 @@ test("fresh SOUL.md and legacy backticked-marker header never leak boilerplate i
     assert.equal(packAfterLegacyMutation.text.includes("Managed by `tab-intent`"), false);
     assert.equal(packAfterLegacyMutation.text.includes("testing_verification"), false);
 
-    // 5. User-authored `# ` heading outside managed markers is preserved in runtimePack with 0 boilerplate leak
-    const afterWithUserHeading = `${afterFreshMutation.trimEnd()}\n\n# User Custom Heading Outside Managed Block\n`;
+    // 5. User-authored `# ` markdown heading outside managed markers is preserved intact across mutations with 0 boilerplate leak
+    const afterWithUserHeading = [
+      "# Custom Team Conventions",
+      "",
+      "Always keep public CLI flags backwards-compatible.",
+      "",
+      afterFreshMutation.trimEnd(),
+      "",
+      "# User Custom Heading Outside Managed Block",
+      "",
+    ].join("\n");
     writeFileSync(soulPath, afterWithUserHeading, "utf8");
+
+    const thirdRule = soul.proposeOrApplyRule({
+      id: "rule_preserve_user_heading",
+      section: "continuation_style",
+      appliesWhen: "When asking follow-up questions during iterative development",
+      judgment: "Keep prompts concise and focused on the immediate next verification step",
+      action: "Suggest one concise next verification step without extra commentary",
+      evidence: ev,
+      timestamp: "2026-12-20T12:00:00.000Z",
+    });
+    assert.equal(thirdRule.applied, true);
+
+    const afterHeadingMutation = readFileSync(soulPath, "utf8");
+    const afterHeadingLines = afterHeadingMutation.split(/\r?\n/);
+    assert.equal(afterHeadingLines.filter((l) => l.trim() === SOUL_MARKER_START).length, 1);
+    assert.equal(afterHeadingLines.filter((l) => l.trim() === SOUL_MARKER_END).length, 1);
+    assert.ok(afterHeadingMutation.includes("# Custom Team Conventions"));
+    assert.ok(afterHeadingMutation.includes("Always keep public CLI flags backwards-compatible."));
+    assert.ok(afterHeadingMutation.includes("# User Custom Heading Outside Managed Block"));
+    assert.ok(afterHeadingMutation.includes("rule_preserve_user_heading"));
+
     const packWithUserHeading = soul.renderRuntimePack();
     assert.equal(packWithUserHeading.includedManualNotes, true);
+    assert.ok(packWithUserHeading.text.includes("# Custom Team Conventions"));
     assert.ok(packWithUserHeading.text.includes("# User Custom Heading Outside Managed Block"));
     assert.equal(packWithUserHeading.text.includes("Managed by `tab-intent`"), false);
     assert.equal(packWithUserHeading.text.includes("testing_verification"), false);
