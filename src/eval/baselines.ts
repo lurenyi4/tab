@@ -199,15 +199,15 @@ export function runNaiveContinueBaseline(sample: ReplayTurnSample): PredictionRe
   };
 }
 
-function extractSubstantiveSoulText(soulPack: string): string {
+export function extractSubstantiveSoulText(soulPack: string): string {
   return soulPack
+    .replace(/<!--[\s\S]*?-->/g, "")
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(
       (line) =>
         line.length > 0 &&
-        !/^#{1,6}\s+/.test(line) &&
-        !/^<!--.*-->$/.test(line) &&
+        !/^#{1,6}(?:\s+|$)/.test(line) &&
         line !== "_No rules yet._",
     )
     .join("\n");

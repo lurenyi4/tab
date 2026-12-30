@@ -422,7 +422,8 @@ describe("weak-model SOUL.md drift testing & positive/negative calibration suite
     assert.equal(unrelatedDriftReport.liftOverBaseline, 0);
     assert.equal(unrelatedDriftReport.liftOverPlatitude, 0);
 
-    // 4. Even if raw boilerplate headings/section slugs appear in soulPack, simulator must NOT fabricate lift
+    // 4. Even if raw boilerplate headings (`# `, `## `, `### `), multi-line HTML comments, or section slugs
+    // appear in soulPack, simulator must NOT fabricate lift
     const boilerplatePackReport = await runSoulDriftEvaluation({
       candidateRules: [
         makeStoredRule({
@@ -437,8 +438,13 @@ describe("weak-model SOUL.md drift testing & positive/negative calibration suite
         }),
       ],
       candidateSoulPack: [
+        "# SOUL.md — Testing & Verification: targeted unit tests and typecheck",
         "### User Manual Notes",
+        "# User Custom Heading mentioning targeted unit tests and callers and references",
         "<!-- tab:soul:revision=1 -->",
+        "<!--",
+        "  multiline comment mentioning targeted unit tests and typecheck",
+        "-->",
         "## Testing & Verification (`testing_verification`)",
         "_No rules yet._",
         "## Human Decision Required (`human_decision_required`)",

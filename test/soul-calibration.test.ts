@@ -879,6 +879,15 @@ test("fresh SOUL.md and legacy backticked-marker header never leak boilerplate i
     assert.ok(packAfterLegacyMutation.text.includes("User footer note after managed block."));
     assert.equal(packAfterLegacyMutation.text.includes("Managed by `tab-intent`"), false);
     assert.equal(packAfterLegacyMutation.text.includes("testing_verification"), false);
+
+    // 5. User-authored `# ` heading outside managed markers is preserved in runtimePack with 0 boilerplate leak
+    const afterWithUserHeading = `${afterFreshMutation.trimEnd()}\n\n# User Custom Heading Outside Managed Block\n`;
+    writeFileSync(soulPath, afterWithUserHeading, "utf8");
+    const packWithUserHeading = soul.renderRuntimePack();
+    assert.equal(packWithUserHeading.includedManualNotes, true);
+    assert.ok(packWithUserHeading.text.includes("# User Custom Heading Outside Managed Block"));
+    assert.equal(packWithUserHeading.text.includes("Managed by `tab-intent`"), false);
+    assert.equal(packWithUserHeading.text.includes("testing_verification"), false);
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });
