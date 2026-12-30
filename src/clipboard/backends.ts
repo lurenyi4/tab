@@ -429,20 +429,29 @@ export function detectClipboardBackend(
 
   if (deps.platform === "win32") {
     const hasPwsh = deps.hasCommand("powershell.exe") || deps.hasCommand("powershell");
-    if (!hasPwsh) {
+    if (hasPwsh) {
       return {
-        backend: "none",
+        backend: "powershell",
         isRemoteSsh: false,
-        isHeadless: true,
+        isHeadless: false,
+        supportsChangeToken: true,
+      };
+    }
+    const hasClip = deps.hasCommand("clip.exe") || deps.hasCommand("clip");
+    if (hasClip) {
+      return {
+        backend: "clip",
+        isRemoteSsh: false,
+        isHeadless: false,
         supportsChangeToken: false,
-        reason: "powershell.exe not found on Windows PATH",
       };
     }
     return {
-      backend: "powershell",
+      backend: "none",
       isRemoteSsh: false,
-      isHeadless: false,
-      supportsChangeToken: true,
+      isHeadless: true,
+      supportsChangeToken: false,
+      reason: "Neither powershell.exe nor clip.exe found on Windows PATH",
     };
   }
 
@@ -598,6 +607,19 @@ export async function writeToClipboardBackend(
       return res.ok
         ? { ok: true, backend }
         : { ok: false, backend, errorMessage: res.errorMessage ?? "PowerShell Set-Clipboard failed" };
+    }
+
+    if (backend === "clip") {
+      const clipCmd = deps.hasCommand("clip.exe") ? "clip.exe" : "clip";
+      const res = await deps.runCommand(clipCmd, [], {
+        input: text,
+        stdio: "ignore_outputs",
+        timeoutMs: 3000,
+        env: deps.env,
+      });
+      return res.ok
+        ? { ok: true, backend }
+        : { ok: false, backend, errorMessage: res.errorMessage ?? "clip.exe failed" };
     }
 
     if (backend === "wl-copy") {

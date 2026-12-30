@@ -25,9 +25,13 @@ import {
   type PredictionRecord,
 } from "../core/index.ts";
 import type { HistoryStore, StoredMessage } from "../storage/history-store.ts";
-import type { PredictionStore } from "../storage/prediction-store.ts";
+import type {
+  PredictionStore,
+  ProjectPreferenceRecord,
+} from "../storage/prediction-store.ts";
 import { compareFeedback, type FeedbackComparisonResult } from "./feedback.ts";
 import {
+  validateSoulRuleIsolation,
   type ProposeSoulRuleInput,
   type SoulMutationResult,
   type SoulSectionId,
@@ -73,7 +77,93 @@ export interface CalibrationBatchResult {
   candidatesScanned: number;
   patternsMatched: number;
   promotedRules: SoulMutationResult[];
+  promotedProjectPreferences: ProjectPreferenceRecord[];
   skippedBelowThreshold: Array<{ ruleId: string; evidenceCount: number; required: number }>;
+}
+
+export interface IdlePendingSweepOptions {
+  /** Age threshold in ms before an unmatched pending prediction is marked `unobserved` (default 2 hours). */
+  idleTtlMs?: number;
+  /** Override current ISO timestamp (useful in deterministic tests). */
+  now?: string;
+  /** Optional active session to exclude from the sweep (e.g. the currently handling Stop session). */
+  excludeSession?: { agent: AgentId; sessionId: string };
+  /** Maximum pending predictions to sweep in one pass (default 200). */
+  limit?: number;
+}
+
+export const DEFAULT_IDLE_PENDING_TTL_MS = 2 * 60 * 60 * 1000;
+
+const CURSOR_MESSAGES_LEARNING = "messages_learning_v1";
+const CURSOR_CALIBRATIONS_LEARNING = "calibrations_learning_v1";
+const CALIBRATION_PAGE_SIZE = 500;
+
+const PROJECT_SPECIFIC_PHRASE_RE =
+  /(?:--filter\s+\S+|@[a-z0-9_.-]+\/[a-z0-9_.-]+|\b[a-z0-9_.-]+\/(?:[a-z0-9_.-]+\/)*[a-z0-9_.-]+\.[a-z]{1,6}\b|\.\/[a-z0-9_./-]+|\b(?:src|test|tests|packages|apps|scripts)\/[a-z0-9_./-]+)/i;
+
+function normalizePhraseForCluster(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[`"'“”‘’]/g, "")
+    .replace(/[.,!?;:()[\]{}]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function tokenizeSimple(text: string): Set<string> {
+  const norm = normalizePhraseForCluster(text);
+  const tokens = new Set<string>();
+  for (const tok of norm.split(" ")) {
+    if (tok.length >= 2) tokens.add(tok);
+  }
+  return tokens;
+}
+
+/**
+ * Deterministically extract concise added directive phrases from a user's
+ * edited or different input compared to what `tab` predicted.
+ */
+export function extractEditDeltaPhrases(
+  predictedText: string | null,
+  actualUserText: string,
+): string[] {
+  const cleanedActual = redactSecrets(actualUserText).replace(/\r\n?/g, "\n").trim();
+  if (!cleanedActual || cleanedActual.length < 8 || cleanedActual.length > 400) {
+    return [];
+  }
+
+  const predictedTokens = predictedText ? tokenizeSimple(predictedText) : new Set<string>();
+  const clauses = cleanedActual
+    .split(/(?:\n|[;；。!?]+|\s+(?:and\s+also|and\s+then|then|also|plus|instead|before|after)\s+|,\s*(?:and\s+)?)/i)
+    .map((c) => c.trim().replace(/^[-*•\d.)\s]+/, "").trim())
+    .filter((c) => c.length >= 8 && c.length <= 120);
+
+  const candidates = clauses.length > 0 ? clauses : [cleanedActual.slice(0, 120)];
+  const results: string[] = [];
+  const seen = new Set<string>();
+
+  for (const clause of candidates) {
+    const norm = normalizePhraseForCluster(clause);
+    if (!norm || seen.has(norm)) continue;
+
+    // Require meaningful signal: >= 2 words or >= 4 CJK characters
+    const cjkCount = (norm.match(/[\u4e00-\u9fff]/g) ?? []).length;
+    const words = norm.split(" ").filter((w) => w.length >= 2);
+    if (words.length < 2 && cjkCount < 4) continue;
+
+    // If predictedText existed, require the clause to introduce genuinely new tokens
+    if (predictedTokens.size > 0 && words.length > 0) {
+      const novelWords = words.filter((w) => !predictedTokens.has(w));
+      if (novelWords.length === 0) continue;
+    }
+
+    if (!classifyUserInputForLearning(clause).eligible) continue;
+
+    seen.add(norm);
+    results.push(clause);
+  }
+
+  return results;
 }
 
 interface DeterministicSignalTemplate {
@@ -271,7 +361,6 @@ export class SoulCalibrator {
         category: pending.category,
         recordedAt: timestamp,
       };
-      this.predictionStore.saveCalibration(calibrationRecord);
 
       // Programmatically lock provenance based on real match
       if (comparison.classification === "adopted_verbatim") {
@@ -303,6 +392,23 @@ export class SoulCalibrator {
       timestamp,
       title: input.title,
     });
+
+    // Deduplicate: if this sourceMessageId was already ingested, return early BEFORE
+    // persisting a spurious calibration record or triggering preference calibration.
+    if (!ingestRes.inserted) {
+      return {
+        matchedPrediction: null,
+        comparison: null,
+        calibrationRecord: null,
+        resolvedProvenance,
+        ingested: false,
+        promotedRules: [],
+      };
+    }
+
+    if (calibrationRecord) {
+      this.predictionStore.saveCalibration(calibrationRecord);
+    }
 
     // Strict anti-self-pollution gate: NEVER trigger rule promotion from verbatim adoption
     // or ineligible/pasted inputs!
@@ -346,7 +452,13 @@ export class SoulCalibrator {
   ): CalibrationRecord | null {
     const pending = this.predictionStore.findPendingPredictionForNextTurn(agent, sessionId);
     if (!pending) return null;
+    return this.recordUnobservedForPrediction(pending, recordedAt);
+  }
 
+  private recordUnobservedForPrediction(
+    pending: PredictionRecord,
+    recordedAt = new Date().toISOString(),
+  ): CalibrationRecord {
     const comparison = compareFeedback({
       predictedDecision: pending.decision,
       predictedText: pending.suggestion,
@@ -357,8 +469,8 @@ export class SoulCalibrator {
     const record: CalibrationRecord = {
       id: `cal_${randomUUID().slice(0, 12)}`,
       predictionId: pending.id,
-      agent,
-      sessionId,
+      agent: pending.agent,
+      sessionId: pending.sessionId,
       projectKey: pending.projectKey,
       predictedDecision: pending.decision,
       predictedText: pending.suggestion,
@@ -379,29 +491,177 @@ export class SoulCalibrator {
   }
 
   /**
+   * Sweep unmatched pending predictions older than `idleTtlMs` (default 2 hours)
+   * and mark them `unobserved` so abandoned sessions never linger indefinitely.
+   */
+  sweepIdlePendingPredictions(options: IdlePendingSweepOptions = {}): CalibrationRecord[] {
+    const nowMs = options.now ? Date.parse(options.now) : Date.now();
+    const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const recordedAt = new Date(safeNowMs).toISOString();
+    const ttlMs = Math.max(1_000, options.idleTtlMs ?? DEFAULT_IDLE_PENDING_TTL_MS);
+    const olderThanIso = new Date(safeNowMs - ttlMs).toISOString();
+
+    const idlePending = this.predictionStore.listIdlePendingPredictions(olderThanIso, {
+      limit: options.limit ?? 200,
+      excludeSession: options.excludeSession,
+    });
+
+    const recorded: CalibrationRecord[] = [];
+    for (const pending of idlePending) {
+      recorded.push(this.recordUnobservedForPrediction(pending, recordedAt));
+    }
+    return recorded;
+  }
+
+  /**
    * Deterministically aggregate recurring evidence across eligible historical
    * `human_direct` messages and `adopted_edited` / `different_input` calibration
-   * edit deltas, promoting rules to `SOUL.md` ONLY once `>= minEvidenceCount`
-   * distinct session/turn evidence points corroborate the pattern.
+   * edit deltas, paginating past any row cap via keyset cursors.
    *
-   * Zero AI calls. Supports `beforeTimestamp` for leak-free offline replay.
+   * - In live mode (`!beforeTimestamp && !dryRun`), persists keyset cursors and
+   *   evidence buckets in SQLite so subsequent runs scan only newly arrived rows.
+   * - In isolated mode (`beforeTimestamp` or `dryRun`), scans from scratch in
+   *   memory without mutating cursors or DB evidence buckets (strictly leak-free).
+   * - Promotes portable recurring edit-delta clusters (>= minEvidence distinct
+   *   sessions passing `validateSoulRuleIsolation`) to global `SOUL.md` (`emerging`)
+   *   and stores project-specific patterns in `project_preferences`.
+   *
+   * Zero AI calls.
    */
   calibrateFromHistory(options: CalibrationBatchOptions = {}): CalibrationBatchResult {
     const minEvidence = Math.max(2, options.minEvidenceCount ?? this.minEvidenceCount);
-    const messages = this.historyStore.listLearningCandidates({
-      beforeTimestamp: options.beforeTimestamp,
-      limit: 1000,
-    });
-    const calibrations = this.predictionStore.listCalibrations({
-      beforeTimestamp: options.beforeTimestamp,
-      limit: 1000,
-    });
+    const useCursor = !options.beforeTimestamp && !options.dryRun;
+
+    const messages: StoredMessage[] = [];
+    {
+      const savedCursor = useCursor
+        ? this.predictionStore.getCalibrationCursor(CURSOR_MESSAGES_LEARNING)
+        : null;
+      let afterTimestamp = savedCursor?.lastTimestamp;
+      let afterId = savedCursor ? Number.parseInt(savedCursor.lastId, 10) : undefined;
+      if (afterId !== undefined && !Number.isFinite(afterId)) afterId = undefined;
+
+      while (true) {
+        const page = this.historyStore.listLearningCandidates({
+          beforeTimestamp: options.beforeTimestamp,
+          afterTimestamp,
+          afterId,
+          limit: CALIBRATION_PAGE_SIZE,
+        });
+        if (page.length === 0) break;
+        messages.push(...page);
+        const last = page[page.length - 1]!;
+        afterTimestamp = last.timestamp;
+        afterId = last.id;
+        if (page.length < CALIBRATION_PAGE_SIZE) break;
+      }
+
+      if (useCursor && messages.length > 0) {
+        const last = messages[messages.length - 1]!;
+        this.predictionStore.setCalibrationCursor(
+          CURSOR_MESSAGES_LEARNING,
+          last.timestamp,
+          String(last.id),
+        );
+      }
+    }
+
+    const calibrations: CalibrationRecord[] = [];
+    {
+      const savedCursor = useCursor
+        ? this.predictionStore.getCalibrationCursor(CURSOR_CALIBRATIONS_LEARNING)
+        : null;
+      let afterTimestamp = savedCursor?.lastTimestamp;
+      let afterId = savedCursor?.lastId;
+
+      while (true) {
+        const page = this.predictionStore.listCalibrations({
+          beforeTimestamp: options.beforeTimestamp,
+          afterTimestamp,
+          afterId,
+          order: "asc",
+          limit: CALIBRATION_PAGE_SIZE,
+        });
+        if (page.length === 0) break;
+        calibrations.push(...page);
+        const last = page[page.length - 1]!;
+        afterTimestamp = last.recordedAt;
+        afterId = last.id;
+        if (page.length < CALIBRATION_PAGE_SIZE) break;
+      }
+
+      if (useCursor && calibrations.length > 0) {
+        const last = calibrations[calibrations.length - 1]!;
+        this.predictionStore.setCalibrationCursor(
+          CURSOR_CALIBRATIONS_LEARNING,
+          last.recordedAt,
+          last.id,
+        );
+      }
+    }
 
     // Map templateId -> distinct evidence keyed by `agent:sessionId#msgIdx`,
     // plus a per-template turn-content dedup set so a single turn matching both
     // `messages` (textPattern) and `calibration_records` (editInsight) counts ONCE.
     const evidenceByTemplate = new Map<string, Map<string, EvidenceRef>>();
     const seenTurnKeysByTemplate = new Map<string, Set<string>>();
+
+    // Map deltaBucketKey -> { phrase, scope, projectKey, evidence Map, seenTurns Set }
+    interface DeltaClusterBucket {
+      bucketKey: string;
+      phrase: string;
+      scope: "global" | "project";
+      projectKey: string;
+      evidence: Map<string, EvidenceRef>;
+      seenTurns: Set<string>;
+    }
+    const deltaClusters = new Map<string, DeltaClusterBucket>();
+
+    // In live incremental mode, hydrate persisted evidence buckets so incremental
+    // scans accumulate across runs without re-scanning old rows.
+    if (useCursor) {
+      const existingBuckets = this.predictionStore.listCalibrationEvidenceBuckets();
+      for (const row of existingBuckets) {
+        const ref: EvidenceRef = {
+          agent: row.agent,
+          sessionId: row.sessionId,
+          messageIndex: row.messageIndex,
+          projectKey: row.projectKey,
+          timestamp: row.timestamp,
+          excerpt: row.excerpt,
+        };
+        if (row.bucketKey.startsWith("tpl:")) {
+          const tplId = row.bucketKey.slice(4);
+          let bucket = evidenceByTemplate.get(tplId);
+          if (!bucket) {
+            bucket = new Map();
+            evidenceByTemplate.set(tplId, bucket);
+          }
+          let seen = seenTurnKeysByTemplate.get(tplId);
+          if (!seen) {
+            seen = new Set();
+            seenTurnKeysByTemplate.set(tplId, seen);
+          }
+          seen.add(row.turnHash);
+          bucket.set(row.evidenceKey, ref);
+        } else if (row.bucketKey.startsWith("delta:")) {
+          let cluster = deltaClusters.get(row.bucketKey);
+          if (!cluster) {
+            cluster = {
+              bucketKey: row.bucketKey,
+              phrase: row.templateOrPhrase,
+              scope: row.scope,
+              projectKey: row.projectKey,
+              evidence: new Map(),
+              seenTurns: new Set(),
+            };
+            deltaClusters.set(row.bucketKey, cluster);
+          }
+          cluster.seenTurns.add(row.turnHash);
+          cluster.evidence.set(row.evidenceKey, ref);
+        }
+      }
+    }
 
     const addEvidence = (templateId: string, ref: EvidenceRef, rawTurnText: string): void => {
       let bucket = evidenceByTemplate.get(templateId);
@@ -422,6 +682,85 @@ export class SoulCalibrator {
       if (!bucket.has(refKey)) {
         seenTurns.add(turnKey);
         bucket.set(refKey, ref);
+        if (useCursor) {
+          this.predictionStore.recordCalibrationEvidenceBucket({
+            bucketKey: `tpl:${templateId}`,
+            scope: "global",
+            projectKey: ref.projectKey ?? "",
+            templateOrPhrase: templateId,
+            evidenceKey: refKey,
+            agent: ref.agent,
+            sessionId: ref.sessionId,
+            messageIndex: ref.messageIndex,
+            timestamp: ref.timestamp ?? "",
+            excerpt: ref.excerpt ?? "",
+            turnHash: turnKey,
+          });
+        }
+      }
+    };
+
+    const addDeltaClusterEvidence = (
+      phrase: string,
+      ref: EvidenceRef,
+      rawTurnText: string,
+    ): void => {
+      const normalized = normalizePhraseForCluster(phrase);
+      if (!normalized) return;
+
+      const isProjectSpecific =
+        PROJECT_SPECIFIC_PHRASE_RE.test(phrase) ||
+        !validateSoulRuleIsolation(
+          {
+            appliesWhen: "Recurring user edit delta in coding sessions",
+            judgment: `User consistently adds or prefers: ${phrase}`,
+            action: `Include or follow "${phrase}" when predicting the next user prompt`,
+          },
+          { forbiddenTerms: this.forbiddenTerms },
+        ).ok;
+
+      const scope: "global" | "project" = isProjectSpecific ? "project" : "global";
+      const phraseHash = sha256(normalized).slice(0, 12);
+      const bucketKey =
+        scope === "project"
+          ? `delta:project:${ref.projectKey}:${phraseHash}`
+          : `delta:global:${phraseHash}`;
+
+      let cluster = deltaClusters.get(bucketKey);
+      if (!cluster) {
+        cluster = {
+          bucketKey,
+          phrase,
+          scope,
+          projectKey: scope === "project" ? ref.projectKey : "",
+          evidence: new Map(),
+          seenTurns: new Set(),
+        };
+        deltaClusters.set(bucketKey, cluster);
+      }
+
+      const turnKey = `${ref.agent}:${ref.sessionId}:${sha256(rawTurnText.trim())}`;
+      if (cluster.seenTurns.has(turnKey)) return;
+
+      const refKey = `${ref.agent}:${ref.sessionId}#${ref.messageIndex}`;
+      if (!cluster.evidence.has(refKey)) {
+        cluster.seenTurns.add(turnKey);
+        cluster.evidence.set(refKey, ref);
+        if (useCursor) {
+          this.predictionStore.recordCalibrationEvidenceBucket({
+            bucketKey,
+            scope,
+            projectKey: ref.projectKey ?? "",
+            templateOrPhrase: phrase,
+            evidenceKey: refKey,
+            agent: ref.agent,
+            sessionId: ref.sessionId,
+            messageIndex: ref.messageIndex,
+            timestamp: ref.timestamp ?? "",
+            excerpt: ref.excerpt ?? "",
+            turnHash: turnKey,
+          });
+        }
       }
     };
 
@@ -470,12 +809,33 @@ export class SoulCalibrator {
       }
 
       const calMessageIndex = stableCalibrationMessageIndex(cal.id);
+      let matchedTemplate = false;
       for (const tpl of SIGNAL_TEMPLATES) {
         const insightMatch =
           Boolean(tpl.editInsightPrefix && cal.editInsight?.startsWith(tpl.editInsightPrefix));
         if (insightMatch) {
+          matchedTemplate = true;
           addEvidence(
             tpl.id,
+            {
+              agent: cal.agent,
+              sessionId: cal.sessionId,
+              messageIndex: calMessageIndex,
+              projectKey: cal.projectKey,
+              timestamp: cal.recordedAt,
+              excerpt: cal.actualUserText.slice(0, 140),
+            },
+            cal.actualUserText,
+          );
+        }
+      }
+
+      // Real edit-delta clustering for recurring phrases beyond the 7 fixed templates
+      if (!matchedTemplate) {
+        const phrases = extractEditDeltaPhrases(cal.predictedText, cal.actualUserText);
+        for (const phrase of phrases) {
+          addDeltaClusterEvidence(
+            phrase,
             {
               agent: cal.agent,
               sessionId: cal.sessionId,
@@ -491,6 +851,7 @@ export class SoulCalibrator {
     }
 
     const promotedRules: SoulMutationResult[] = [];
+    const promotedProjectPreferences: ProjectPreferenceRecord[] = [];
     const skippedBelowThreshold: Array<{ ruleId: string; evidenceCount: number; required: number }> = [];
     let patternsMatched = 0;
 
@@ -543,10 +904,74 @@ export class SoulCalibrator {
       }
     }
 
+    // 3. Promote recurring edit-delta clusters (>= minEvidence distinct sessions)
+    for (const cluster of deltaClusters.values()) {
+      const evidence = [...cluster.evidence.values()];
+      if (evidence.length === 0) continue;
+      patternsMatched++;
+
+      const distinctSessions = new Set(evidence.map((e) => `${e.agent}:${e.sessionId}`));
+      if (distinctSessions.size < minEvidence) {
+        skippedBelowThreshold.push({
+          ruleId: cluster.bucketKey,
+          evidenceCount: distinctSessions.size,
+          required: minEvidence,
+        });
+        continue;
+      }
+
+      const judgment = `Consistently adds or prefers "${cluster.phrase}" in follow-up prompts`;
+      const action = `Incorporate "${cluster.phrase}" when predicting similar follow-up steps`;
+
+      if (cluster.scope === "global") {
+        const ruleId = `rule_delta_${sha256(normalizePhraseForCluster(cluster.phrase)).slice(0, 10)}`;
+        const existing = this.soulStore.getRule(ruleId);
+        if (existing && existing.evidenceCount >= evidence.length) {
+          const existingKeys = new Set(
+            existing.evidence.map((e) => `${e.agent}:${e.sessionId}#${e.messageIndex}`),
+          );
+          const allPresent = evidence.every((e) =>
+            existingKeys.has(`${e.agent}:${e.sessionId}#${e.messageIndex}`),
+          );
+          if (allPresent) continue;
+        }
+
+        const proposal: ProposeSoulRuleInput = {
+          id: ruleId,
+          section: "continuation_style",
+          appliesWhen: "Following up on recurring coding workflow turns",
+          judgment,
+          action,
+          evidence,
+          timestamp: options.beforeTimestamp,
+        };
+        const res = this.soulStore.proposeOrApplyRule(proposal, {
+          dryRun: options.dryRun,
+          forbiddenTerms: this.forbiddenTerms,
+        });
+        if (res.applied || res.action === "dry_run") {
+          promotedRules.push(res);
+        }
+      } else if (cluster.scope === "project" && cluster.projectKey) {
+        if (!options.dryRun && !options.beforeTimestamp) {
+          const prefKey = `delta_${sha256(normalizePhraseForCluster(cluster.phrase)).slice(0, 12)}`;
+          const saved = this.predictionStore.upsertProjectPreference({
+            projectKey: cluster.projectKey,
+            preferenceKey: prefKey,
+            judgment,
+            action,
+            evidence,
+          });
+          promotedProjectPreferences.push(saved);
+        }
+      }
+    }
+
     return {
       candidatesScanned: eligibleMessages.length + calibrations.length,
       patternsMatched,
       promotedRules,
+      promotedProjectPreferences,
       skippedBelowThreshold,
     };
   }

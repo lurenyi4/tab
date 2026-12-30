@@ -594,6 +594,7 @@ export async function runAgyAcpForkPrediction(
   let aborted = false;
   let cancelSent = false;
   let observedUsageUpdateUsedTokens: number | null = null;
+  let observedUsageUpdateSizeTokens: number | null = null;
   let latestTokenUsage: ExtractedUsage | null = null;
   const textChunks: string[] = [];
 
@@ -661,7 +662,12 @@ export async function runAgyAcpForkPrediction(
 
       if (kind === "usage_update") {
         const used = asFiniteNumber(update.used);
-        if (used !== null) observedUsageUpdateUsedTokens = used;
+        if (used !== null && used >= 0) observedUsageUpdateUsedTokens = used;
+        const size =
+          asFiniteNumber(update.size) ??
+          asFiniteNumber(update.limit) ??
+          asFiniteNumber(update.maxTokens);
+        if (size !== null && size > 0) observedUsageUpdateSizeTokens = size;
         const cumUsage = parseUsageObject(update.cumulativeUsage);
         if (cumUsage && !latestTokenUsage) {
           latestTokenUsage = cumUsage;
@@ -886,6 +892,18 @@ export async function runAgyAcpForkPrediction(
       };
     }
 
+    const observedContextWindow =
+      observedUsageUpdateUsedTokens !== null || observedUsageUpdateSizeTokens !== null
+        ? {
+            ...(observedUsageUpdateUsedTokens !== null
+              ? { usedTokens: observedUsageUpdateUsedTokens }
+              : {}),
+            ...(observedUsageUpdateSizeTokens !== null
+              ? { maxTokens: observedUsageUpdateSizeTokens }
+              : {}),
+          }
+        : undefined;
+
     const assembled = textChunks.join("").trim();
     const rawText = assembled.length > 0 ? assembled : null;
 
@@ -896,6 +914,7 @@ export async function runAgyAcpForkPrediction(
       ...(effectiveModel ? { model: effectiveModel } : {}),
       responseId: forkedSessionId,
       cacheMetrics,
+      ...(observedContextWindow ? { contextWindow: observedContextWindow } : {}),
       ...(rawText === null
         ? { error: `ACP prediction returned empty text (stopReason=${stopReason ?? "unknown"}).` }
         : {}),

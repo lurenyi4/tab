@@ -87,6 +87,9 @@ export interface ListLearningCandidatesOptions {
   sinceTimestamp?: string;
   /** Strictly exclude messages at or after this ISO timestamp (leak-free offline replay). */
   beforeTimestamp?: string;
+  /** Keyset cursor: resume strictly after `(afterTimestamp, afterId)` in ascending order. */
+  afterTimestamp?: string;
+  afterId?: number;
   limit?: number;
 }
 
@@ -463,6 +466,9 @@ export class HistoryStore {
       role?: "user" | "assistant" | "all";
       sinceTimestamp?: string;
       beforeTimestamp?: string;
+      afterTimestamp?: string;
+      afterMessageIndex?: number;
+      afterId?: number;
       limit?: number;
       order?: "asc" | "desc";
     } = {},
@@ -490,6 +496,28 @@ export class HistoryStore {
     if (options.beforeTimestamp) {
       where.push("timestamp < ?");
       params.push(options.beforeTimestamp);
+    }
+    if (
+      options.order === "asc" &&
+      options.afterTimestamp !== undefined &&
+      options.afterId !== undefined
+    ) {
+      if (options.afterMessageIndex !== undefined) {
+        where.push(
+          "(timestamp > ? OR (timestamp = ? AND message_index > ?) OR (timestamp = ? AND message_index = ? AND id > ?))",
+        );
+        params.push(
+          options.afterTimestamp,
+          options.afterTimestamp,
+          options.afterMessageIndex,
+          options.afterTimestamp,
+          options.afterMessageIndex,
+          options.afterId,
+        );
+      } else {
+        where.push("(timestamp > ? OR (timestamp = ? AND id > ?))");
+        params.push(options.afterTimestamp, options.afterTimestamp, options.afterId);
+      }
     }
 
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
@@ -523,6 +551,10 @@ export class HistoryStore {
     if (options.beforeTimestamp) {
       where.push("timestamp < ?");
       params.push(options.beforeTimestamp);
+    }
+    if (options.afterTimestamp !== undefined && options.afterId !== undefined) {
+      where.push("(timestamp > ? OR (timestamp = ? AND id > ?))");
+      params.push(options.afterTimestamp, options.afterTimestamp, options.afterId);
     }
     params.push(limit);
 

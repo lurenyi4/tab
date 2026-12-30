@@ -663,19 +663,33 @@ export class V2GovernanceGate {
   /**
    * Explicitly clear a `HUMAN_REQUIRED` pause after human review/intervention
    * and reset circuit breakers transactionally so auto-continuation may resume.
+   * When no active pause exists (`resumed: false`), circuit breakers are preserved
+   * unless `options.resetBreakers === true`.
    */
-  resumeFromHumanPause(sessionKey: string): { resumed: boolean; previousPause: HumanRequiredPauseRecord | null } {
-    const apply = (): { resumed: boolean; previousPause: HumanRequiredPauseRecord | null } => {
+  resumeFromHumanPause(
+    sessionKey: string,
+    options?: { resetBreakers?: boolean },
+  ): { resumed: boolean; breakersReset: boolean; previousPause: HumanRequiredPauseRecord | null } {
+    const apply = (): {
+      resumed: boolean;
+      breakersReset: boolean;
+      previousPause: HumanRequiredPauseRecord | null;
+    } => {
       const previousPause = this.getHumanRequiredPause(sessionKey);
       this.humanPauses.delete(sessionKey);
       const clearedPersisted = this.persistence?.clearHumanRequiredPause?.(sessionKey) ?? false;
-      const state = this.getOrCreateSessionState(sessionKey);
-      state.consecutiveAutoTurns = 0;
-      state.recentSuggestionHashes.clear();
-      state.lastProgressFingerprint = null;
-      this.persistSessionState(sessionKey, state);
+      const resumed = previousPause !== null || clearedPersisted;
+      const shouldResetBreakers = resumed || options?.resetBreakers === true;
+      if (shouldResetBreakers) {
+        const state = this.getOrCreateSessionState(sessionKey);
+        state.consecutiveAutoTurns = 0;
+        state.recentSuggestionHashes.clear();
+        state.lastProgressFingerprint = null;
+        this.persistSessionState(sessionKey, state);
+      }
       return {
-        resumed: previousPause !== null || clearedPersisted,
+        resumed,
+        breakersReset: shouldResetBreakers,
         previousPause,
       };
     };
@@ -771,7 +785,20 @@ export class V2GovernanceGate {
         return deny("session_mutated", "Main session mutated while prediction was running.");
       }
       if (request.stopHookActive === true) {
-        return deny("stop_hook_active", "Stop hook is already active (prevents recursive injection).");
+        const preCheckSessionKey = buildSessionGateKey(request.agent, request.sessionId);
+        const preCheckState = this.getOrCreateSessionState(preCheckSessionKey);
+        if (preCheckState.consecutiveAutoTurns <= 0) {
+          return deny(
+            "stop_hook_active",
+            "Stop hook is already active with 0 tracked V2 auto-turns (prevents foreign recursive injection).",
+          );
+        }
+        if (preCheckState.consecutiveAutoTurns >= v2.maxConsecutiveAutoTurns) {
+          return deny(
+            "max_consecutive_auto_turns",
+            `Reached maxConsecutiveAutoTurns cap (${v2.maxConsecutiveAutoTurns}); waiting for real human input.`,
+          );
+        }
       }
       if (request.hasPendingQuestion === true) {
         return deny("pending_question", "Host has a pending question/dialog requiring human input.");

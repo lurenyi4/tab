@@ -20,7 +20,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { quotePosixShellArg, writeFileAtomic } from "../../core/index.ts";
+import { quoteShellArg, writeFileAtomic } from "../../core/index.ts";
 import {
   isPredictionBranchProcess,
   type HookInstallOptions,
@@ -46,8 +46,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function buildAntigravityHookCommand(tabBinPath: string, args: readonly string[]): string {
   const trimmed = tabBinPath.trim();
   const base = /\.(?:m?js|cjs|ts)$/i.test(trimmed)
-    ? `node --disable-warning=ExperimentalWarning ${quotePosixShellArg(trimmed)}`
-    : quotePosixShellArg(trimmed);
+    ? `node --disable-warning=ExperimentalWarning ${quoteShellArg(trimmed)}`
+    : quoteShellArg(trimmed);
   return `${base} ${args.join(" ")}`;
 }
 
@@ -108,14 +108,17 @@ function readHooksObject(filePath: string): {
   }
 }
 
-function buildTabHookEntry(tabBinPath: string): Record<string, unknown> {
+function buildTabHookEntry(options: HookInstallOptions): Record<string, unknown> {
+  const stopTimeout = options.syncStop
+    ? Math.max(10, Math.ceil(options.stopTimeoutSeconds ?? 40))
+    : 10;
   return {
     enabled: true,
     Stop: [
       {
         type: "command",
-        command: buildAntigravityHookCommand(tabBinPath, ANTIGRAVITY_STOP_HOOK_ARGS),
-        timeout: 10,
+        command: buildAntigravityHookCommand(options.tabBinPath, ANTIGRAVITY_STOP_HOOK_ARGS),
+        timeout: stopTimeout,
       },
     ],
     PreToolUse: [
@@ -124,7 +127,7 @@ function buildTabHookEntry(tabBinPath: string): Record<string, unknown> {
         hooks: [
           {
             type: "command",
-            command: buildAntigravityHookCommand(tabBinPath, ANTIGRAVITY_PRETOOL_HOOK_ARGS),
+            command: buildAntigravityHookCommand(options.tabBinPath, ANTIGRAVITY_PRETOOL_HOOK_ARGS),
             timeout: 5,
           },
         ],
@@ -213,7 +216,7 @@ export function planAntigravityHookInstall(
   }
 
   const next: Record<string, unknown> = structuredClone(loaded.data);
-  next[ANTIGRAVITY_HOOK_KEY] = buildTabHookEntry(options.tabBinPath);
+  next[ANTIGRAVITY_HOOK_KEY] = buildTabHookEntry(options);
 
   const desiredJson = serializeJson(next);
   const currentCanonical = loaded.exists ? serializeJson(loaded.data) : null;

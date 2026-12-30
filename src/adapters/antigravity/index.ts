@@ -209,6 +209,39 @@ export function parseAntigravityStopEventRaw(rawInput: unknown): StopEventContex
   const fullyIdle = obj.fullyIdle === true;
   const isSubagent = Boolean(rootConversationId && rootConversationId !== conversationId);
 
+  let contextWindow: StopEventContext["contextWindow"];
+  const rawCw = isRecord(obj.contextWindow)
+    ? obj.contextWindow
+    : isRecord(obj.context_window)
+      ? obj.context_window
+      : null;
+  const usedTokens =
+    (rawCw
+      ? asFiniteNumber(rawCw.usedTokens) ??
+        asFiniteNumber(rawCw.used_tokens) ??
+        asFiniteNumber(rawCw.used)
+      : undefined) ??
+    asFiniteNumber(obj.contextUsedTokens) ??
+    asFiniteNumber(obj.usedTokens);
+  const maxTokens =
+    (rawCw
+      ? asFiniteNumber(rawCw.maxTokens) ??
+        asFiniteNumber(rawCw.max_tokens) ??
+        asFiniteNumber(rawCw.size) ??
+        asFiniteNumber(rawCw.context_window_size)
+      : undefined) ??
+    asFiniteNumber(obj.contextWindowSize) ??
+    asFiniteNumber(obj.maxTokens);
+  if (
+    (usedTokens !== undefined && usedTokens >= 0) ||
+    (maxTokens !== undefined && maxTokens > 0)
+  ) {
+    contextWindow = {
+      ...(usedTokens !== undefined && usedTokens >= 0 ? { usedTokens } : {}),
+      ...(maxTokens !== undefined && maxTokens > 0 ? { maxTokens } : {}),
+    };
+  }
+
   return {
     agent: "antigravity",
     sessionId: conversationId,
@@ -220,6 +253,7 @@ export function parseAntigravityStopEventRaw(rawInput: unknown): StopEventContex
     isSubagent,
     hasBackgroundWork: !fullyIdle,
     ...(terminationReason ? { terminationReason } : {}),
+    ...(contextWindow ? { contextWindow } : {}),
     rawPayload: obj,
     receivedAt: new Date().toISOString(),
   };
@@ -412,12 +446,14 @@ export class AntigravityAdapter implements AgentAdapter {
   /**
    * Parse and guard Antigravity CLI `Stop` hook camelCase protojson.
    *
-   * Strictly returns `null` (skipping prediction) unless ALL 5 guards pass:
+   * Strictly returns `null` (skipping prediction) unless ALL 4 structural guards pass:
    * 1. Not executing inside a prediction branch (`TAB_PREDICT_BRANCH !== "1"`),
-   * 2. `!continuationActive` (and `executionNum === 0`),
-   * 3. `conversationId === rootConversationId` (top-level conversation, not subagent),
-   * 4. `fullyIdle === true` (no running background tasks/subagents),
-   * 5. `terminationReason === "NO_TOOL_CALL"`.
+   * 2. `conversationId === rootConversationId` (top-level conversation, not subagent),
+   * 3. `fullyIdle === true` (no running background tasks/subagents),
+   * 4. `terminationReason === "NO_TOOL_CALL"`.
+   *
+   * Preserves `stopHookActive` (`continuationActive || executionNum > 0`) for
+   * downstream V1/V2 policy checks (`handleStopHookCommand` and `V2GovernanceGate`).
    */
   parseStopEvent(rawInput: unknown): StopEventContext | null {
     if (isPredictionBranchProcess(this.env)) {
@@ -425,7 +461,6 @@ export class AntigravityAdapter implements AgentAdapter {
     }
     const parsed = parseAntigravityStopEventRaw(rawInput);
     if (!parsed) return null;
-    if (parsed.stopHookActive) return null;
     if (parsed.isSubagent) return null;
     if (parsed.hasBackgroundWork) return null;
     if (parsed.terminationReason !== "NO_TOOL_CALL") return null;

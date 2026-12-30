@@ -101,6 +101,11 @@ export interface TranscriptParseResult {
   totalRecordsParsed: number;
   /** True when a compaction boundary was encountered and active context was sliced. */
   compacted: boolean;
+  /** Context window usage extracted from the active post-compaction transcript, if available. */
+  contextWindow?: {
+    usedTokens?: number;
+    maxTokens?: number;
+  };
   warnings: string[];
 }
 
@@ -133,6 +138,11 @@ export interface BranchPredictionResponse {
   /** Host-native response ID or ephemeral fork session ID for audit logs. */
   responseId?: string;
   cacheMetrics: CacheMetrics;
+  /** Optional real context window telemetry surfaced by the branch protocol (e.g. ACP `usage_update`). */
+  contextWindow?: {
+    usedTokens?: number;
+    maxTokens?: number;
+  };
   /** Non-fatal error description when branching could not run (e.g., embedded writer lock, missing binary). */
   error?: string;
 }
@@ -185,6 +195,8 @@ export interface HookInstallOptions {
   scope: "user" | "project";
   /** Install synchronous Stop hook (for V2 opt-in continuation); defaults to false (`async: true`). */
   syncStop?: boolean;
+  /** Optional Stop hook timeout in seconds when `syncStop` is true (e.g. `Math.ceil(timeoutMs / 1000) + 10`). */
+  stopTimeoutSeconds?: number;
 }
 
 export type StopHookDecision =

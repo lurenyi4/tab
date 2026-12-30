@@ -15,6 +15,7 @@ import {
   type DisarmedScope,
   type EditInsightSummary,
   type EvaluationMetrics,
+  type EvidenceRef,
   type FeedbackClassification,
   type PredictionDecision,
   type PredictionDeliveryStatus,
@@ -25,6 +26,41 @@ import {
 } from "../core/index.ts";
 import type { TabDatabase } from "./db.ts";
 import { HistoryStore } from "./history-store.ts";
+
+export interface CalibrationCursor {
+  cursorName: string;
+  lastTimestamp: string;
+  lastId: string;
+  updatedAt: string;
+}
+
+export interface CalibrationEvidenceBucketRow {
+  bucketKey: string;
+  scope: "global" | "project";
+  projectKey: string;
+  templateOrPhrase: string;
+  evidenceKey: string;
+  agent: AgentId;
+  sessionId: string;
+  messageIndex: number;
+  timestamp: string;
+  excerpt: string;
+  turnHash: string;
+}
+
+export interface ProjectPreferenceRecord {
+  id: string;
+  projectKey: string;
+  preferenceKey: string;
+  judgment: string;
+  action: string;
+  evidenceCount: number;
+  evidence: EvidenceRef[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const DEFAULT_CALIBRATION_CLOCK_SKEW_GRACE_MS = 15_000;
 
 interface RawPredictionRow extends Record<string, unknown> {
   id: string;
@@ -375,11 +411,16 @@ export class PredictionStore {
   /**
    * Find the most recent non-stale prediction in `(agent, sessionId)` that has
    * not yet been matched to a subsequent real user turn in `calibration_records`.
+   *
+   * Allows a bounded clock-skew grace window (default 15s) when comparing
+   * `p.created_at` against `turnTimestamp` so slight clock skew between host
+   * transcript timestamps and prediction persistence never drops valid matches.
    */
   findPendingPredictionForNextTurn(
     agent: AgentId,
     sessionId: string,
     turnTimestamp?: string,
+    options: { clockSkewGraceMs?: number } = {},
   ): PredictionRecord | null {
     const where: string[] = [
       "p.agent = ?",
@@ -391,8 +432,17 @@ export class PredictionStore {
     const params: Array<string | number> = [agent, sessionId];
 
     if (turnTimestamp) {
+      const graceMs = Math.max(
+        0,
+        options.clockSkewGraceMs ?? DEFAULT_CALIBRATION_CLOCK_SKEW_GRACE_MS,
+      );
+      const parsedMs = Date.parse(turnTimestamp);
+      const effectiveCutoff =
+        Number.isFinite(parsedMs) && graceMs > 0
+          ? new Date(parsedMs + graceMs).toISOString()
+          : turnTimestamp;
       where.push("p.created_at <= ?");
-      params.push(turnTimestamp);
+      params.push(effectiveCutoff);
     }
 
     const row = this.db.get<RawPredictionRow>(
@@ -403,6 +453,47 @@ export class PredictionStore {
       params,
     );
     return row ? mapPredictionRow(row) : null;
+  }
+
+  /**
+   * List unmatched pending predictions older than `olderThanIso` so an idle-TTL
+   * sweeper can record them as `unobserved` when sessions close without a hook.
+   */
+  listIdlePendingPredictions(
+    olderThanIso: string,
+    options: {
+      limit?: number;
+      agent?: AgentId;
+      excludeSession?: { agent: AgentId; sessionId: string };
+    } = {},
+  ): PredictionRecord[] {
+    const limit = Math.max(1, Math.min(500, options.limit ?? 200));
+    const where: string[] = [
+      "p.stale = 0",
+      "p.delivery_status != 'v2_injected'",
+      "p.created_at <= ?",
+      "NOT EXISTS (SELECT 1 FROM calibration_records c WHERE c.prediction_id = p.id)",
+    ];
+    const params: Array<string | number> = [olderThanIso];
+
+    if (options.agent) {
+      where.push("p.agent = ?");
+      params.push(options.agent);
+    }
+    if (options.excludeSession) {
+      where.push("NOT (p.agent = ? AND p.session_id = ?)");
+      params.push(options.excludeSession.agent, options.excludeSession.sessionId);
+    }
+    params.push(limit);
+
+    const rows = this.db.all<RawPredictionRow>(
+      `SELECT p.* FROM predictions p
+       WHERE ${where.join(" AND ")}
+       ORDER BY p.created_at ASC
+       LIMIT ?`,
+      params,
+    );
+    return rows.map(mapPredictionRow);
   }
 
   listPredictions(
@@ -531,6 +622,9 @@ export class PredictionStore {
       projectKey?: string;
       classification?: FeedbackClassification;
       beforeTimestamp?: string;
+      afterTimestamp?: string;
+      afterId?: string;
+      order?: "asc" | "desc";
       limit?: number;
     } = {},
   ): CalibrationRecord[] {
@@ -554,12 +648,21 @@ export class PredictionStore {
       where.push("recorded_at < ?");
       params.push(options.beforeTimestamp);
     }
+    const orderDir = options.order === "asc" ? "ASC" : "DESC";
+    if (
+      options.order === "asc" &&
+      options.afterTimestamp !== undefined &&
+      options.afterId !== undefined
+    ) {
+      where.push("(recorded_at > ? OR (recorded_at = ? AND id > ?))");
+      params.push(options.afterTimestamp, options.afterTimestamp, options.afterId);
+    }
 
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
     params.push(limit);
 
     const rows = this.db.all<RawCalibrationRow>(
-      `SELECT * FROM calibration_records ${whereSql} ORDER BY recorded_at DESC LIMIT ?`,
+      `SELECT * FROM calibration_records ${whereSql} ORDER BY recorded_at ${orderDir}, id ${orderDir} LIMIT ?`,
       params,
     );
     return rows.map(mapCalibrationRow);
@@ -1362,5 +1465,230 @@ export class PredictionStore {
       }
     }
     return breakdown;
+  }
+
+  // -------------------------------------------------------------------------
+  // Incremental Calibration Cursors, Evidence Buckets & Project Preferences
+  // -------------------------------------------------------------------------
+
+  getCalibrationCursor(cursorName: string): CalibrationCursor | null {
+    const row = this.db.get<{
+      cursor_name: string;
+      last_timestamp: string;
+      last_id: string;
+      updated_at: string;
+    }>(
+      `SELECT cursor_name, last_timestamp, last_id, updated_at
+       FROM calibration_cursors
+       WHERE cursor_name = ?`,
+      [cursorName],
+    );
+    if (!row) return null;
+    return {
+      cursorName: row.cursor_name,
+      lastTimestamp: row.last_timestamp,
+      lastId: row.last_id,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  setCalibrationCursor(
+    cursorName: string,
+    lastTimestamp: string,
+    lastId: string,
+    updatedAt = new Date().toISOString(),
+  ): void {
+    this.db.run(
+      `INSERT INTO calibration_cursors (cursor_name, last_timestamp, last_id, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(cursor_name) DO UPDATE SET
+         last_timestamp = excluded.last_timestamp,
+         last_id = excluded.last_id,
+         updated_at = excluded.updated_at`,
+      [cursorName, lastTimestamp, lastId, updatedAt],
+    );
+  }
+
+  recordCalibrationEvidenceBucket(entry: CalibrationEvidenceBucketRow): boolean {
+    const res = this.db.run(
+      `INSERT OR IGNORE INTO calibration_evidence_buckets (
+        bucket_key, scope, project_key, template_or_phrase, evidence_key,
+        agent, session_id, message_index, timestamp, excerpt, turn_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        entry.bucketKey,
+        entry.scope,
+        entry.projectKey,
+        entry.templateOrPhrase,
+        entry.evidenceKey,
+        entry.agent,
+        entry.sessionId,
+        entry.messageIndex,
+        entry.timestamp,
+        redactSecrets(entry.excerpt),
+        entry.turnHash,
+      ],
+    );
+    return res.changes > 0;
+  }
+
+  listCalibrationEvidenceBuckets(options: { bucketKey?: string } = {}): CalibrationEvidenceBucketRow[] {
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (options.bucketKey) {
+      where.push("bucket_key = ?");
+      params.push(options.bucketKey);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
+    const rows = this.db.all<{
+      bucket_key: string;
+      scope: string;
+      project_key: string;
+      template_or_phrase: string;
+      evidence_key: string;
+      agent: string;
+      session_id: string;
+      message_index: number;
+      timestamp: string;
+      excerpt: string;
+      turn_hash: string;
+    }>(
+      `SELECT * FROM calibration_evidence_buckets ${whereSql} ORDER BY timestamp ASC, evidence_key ASC`,
+      params,
+    );
+    return rows.map((r) => ({
+      bucketKey: r.bucket_key,
+      scope: r.scope === "project" ? "project" : "global",
+      projectKey: r.project_key,
+      templateOrPhrase: r.template_or_phrase,
+      evidenceKey: r.evidence_key,
+      agent: r.agent as AgentId,
+      sessionId: r.session_id,
+      messageIndex: Number(r.message_index),
+      timestamp: r.timestamp,
+      excerpt: r.excerpt,
+      turnHash: r.turn_hash,
+    }));
+  }
+
+  upsertProjectPreference(input: {
+    projectKey: string;
+    preferenceKey: string;
+    judgment: string;
+    action: string;
+    evidence: EvidenceRef[];
+    timestamp?: string;
+  }): ProjectPreferenceRecord {
+    const now = input.timestamp ?? new Date().toISOString();
+    const safeJudgment = redactSecrets(input.judgment).trim();
+    const safeAction = redactSecrets(input.action).trim();
+    const safeEvidence = input.evidence.map((e) => ({
+      ...e,
+      excerpt: e.excerpt ? redactSecrets(e.excerpt) : undefined,
+    }));
+    const existing = this.db.get<{
+      id: string;
+      created_at: string;
+    }>(
+      `SELECT id, created_at FROM project_preferences WHERE project_key = ? AND preference_key = ?`,
+      [input.projectKey, input.preferenceKey],
+    );
+
+    const id = existing?.id ?? `pp_${randomUUID().slice(0, 12)}`;
+    const createdAt = existing?.created_at ?? now;
+
+    this.db.run(
+      `INSERT INTO project_preferences (
+        id, project_key, preference_key, judgment, action,
+        evidence_count, evidence_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(project_key, preference_key) DO UPDATE SET
+        judgment = excluded.judgment,
+        action = excluded.action,
+        evidence_count = excluded.evidence_count,
+        evidence_json = excluded.evidence_json,
+        updated_at = excluded.updated_at`,
+      [
+        id,
+        input.projectKey,
+        input.preferenceKey,
+        safeJudgment,
+        safeAction,
+        safeEvidence.length,
+        JSON.stringify(safeEvidence),
+        createdAt,
+        now,
+      ],
+    );
+
+    return {
+      id,
+      projectKey: input.projectKey,
+      preferenceKey: input.preferenceKey,
+      judgment: safeJudgment,
+      action: safeAction,
+      evidenceCount: safeEvidence.length,
+      evidence: safeEvidence,
+      createdAt,
+      updatedAt: now,
+    };
+  }
+
+  /**
+   * Strictly project-scoped learned preferences (`WHERE project_key = ?`).
+   * Supports `beforeTimestamp` for leak-free historical offline replay.
+   */
+  listProjectPreferences(
+    projectKey: string,
+    options: { beforeTimestamp?: string; limit?: number } = {},
+  ): ProjectPreferenceRecord[] {
+    const limit = Math.max(1, Math.min(50, options.limit ?? 8));
+    const where: string[] = ["project_key = ?"];
+    const params: Array<string | number> = [projectKey];
+
+    if (options.beforeTimestamp) {
+      where.push("created_at < ?");
+      params.push(options.beforeTimestamp);
+    }
+    params.push(limit);
+
+    const rows = this.db.all<{
+      id: string;
+      project_key: string;
+      preference_key: string;
+      judgment: string;
+      action: string;
+      evidence_count: number;
+      evidence_json: string;
+      created_at: string;
+      updated_at: string;
+    }>(
+      `SELECT * FROM project_preferences
+       WHERE ${where.join(" AND ")}
+       ORDER BY evidence_count DESC, updated_at DESC
+       LIMIT ?`,
+      params,
+    );
+
+    return rows.map((r) => {
+      let evidence: EvidenceRef[] = [];
+      try {
+        const parsed = JSON.parse(r.evidence_json);
+        if (Array.isArray(parsed)) evidence = parsed as EvidenceRef[];
+      } catch {
+        evidence = [];
+      }
+      return {
+        id: r.id,
+        projectKey: r.project_key,
+        preferenceKey: r.preference_key,
+        judgment: r.judgment,
+        action: r.action,
+        evidenceCount: Number(r.evidence_count),
+        evidence,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      };
+    });
   }
 }

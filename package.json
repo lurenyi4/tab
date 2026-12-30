@@ -42,7 +42,10 @@
     "build": "tsc -p tsconfig.build.json && node -e \"import('node:fs').then(f=>{if(f.existsSync('dist/cli/index.js'))f.chmodSync('dist/cli/index.js',0o755)})\"",
     "typecheck": "tsc --noEmit",
     "test": "node --disable-warning=ExperimentalWarning --test",
-    "accept:cache": "node --disable-warning=ExperimentalWarning ./dist/cli/index.js accept cache"
+    "accept:cache": "node --disable-warning=ExperimentalWarning ./dist/cli/index.js accept cache",
+    "verify": "node --disable-warning=ExperimentalWarning ./dist/cli/index.js verify",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test && npm run accept:cache"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

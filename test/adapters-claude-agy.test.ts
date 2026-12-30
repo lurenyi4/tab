@@ -536,8 +536,10 @@ describe("ClaudeAdapter", () => {
     // Main session started with --agent has agent_type WITHOUT agent_id -> allowed!
     assert.ok(adapter.parseStopEvent({ ...validStop, agent_type: "code-reviewer" }));
 
-    // stop_hook_active=true -> skipped
-    assert.equal(adapter.parseStopEvent({ ...validStop, stop_hook_active: true }), null);
+    // stop_hook_active=true -> preserved on StopEventContext for downstream V1/V2 policy
+    const activeStop = adapter.parseStopEvent({ ...validStop, stop_hook_active: true });
+    assert.ok(activeStop);
+    assert.equal(activeStop.stopHookActive, true);
 
     // Active background tasks -> skipped
     assert.equal(
@@ -1441,9 +1443,14 @@ describe("AntigravityAdapter & ACP client", () => {
     assert.equal(ok.sessionId, "conv-1");
     assert.equal(ok.model, "gemini-4-neon");
 
+    // continuationActive=true and executionNum > 0 are preserved as stopHookActive=true for downstream V1/V2 policy
+    const activeContinuation = adapter.parseStopEvent({ ...validStop, continuationActive: true });
+    assert.ok(activeContinuation);
+    assert.equal(activeContinuation.stopHookActive, true);
+    const continuedExecution = adapter.parseStopEvent({ ...validStop, executionNum: 1 });
+    assert.ok(continuedExecution);
+    assert.equal(continuedExecution.stopHookActive, true);
     // Strict guards
-    assert.equal(adapter.parseStopEvent({ ...validStop, continuationActive: true }), null);
-    assert.equal(adapter.parseStopEvent({ ...validStop, executionNum: 1 }), null);
     assert.equal(adapter.parseStopEvent({ ...validStop, rootConversationId: "parent-root" }), null);
     assert.equal(adapter.parseStopEvent({ ...validStop, fullyIdle: false }), null);
     assert.equal(adapter.parseStopEvent({ ...validStop, terminationReason: "ERROR" }), null);

@@ -340,6 +340,52 @@ const MIGRATIONS: readonly Migration[] = [
         ON cache_telemetry(prediction_id);
     `,
   },
+  {
+    version: 3,
+    name: "calibration_cursors_and_project_preferences",
+    sql: `
+      CREATE TABLE IF NOT EXISTS calibration_cursors (
+        cursor_name TEXT PRIMARY KEY,
+        last_timestamp TEXT NOT NULL,
+        last_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS calibration_evidence_buckets (
+        bucket_key TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        project_key TEXT NOT NULL DEFAULT '',
+        template_or_phrase TEXT NOT NULL,
+        evidence_key TEXT NOT NULL,
+        agent TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        message_index INTEGER NOT NULL,
+        timestamp TEXT NOT NULL,
+        excerpt TEXT NOT NULL,
+        turn_hash TEXT NOT NULL,
+        PRIMARY KEY (bucket_key, evidence_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_cal_evidence_bucket_scope
+        ON calibration_evidence_buckets(scope, project_key, bucket_key);
+
+      CREATE TABLE IF NOT EXISTS project_preferences (
+        id TEXT PRIMARY KEY,
+        project_key TEXT NOT NULL,
+        preference_key TEXT NOT NULL,
+        judgment TEXT NOT NULL,
+        action TEXT NOT NULL,
+        evidence_count INTEGER NOT NULL DEFAULT 1,
+        evidence_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(project_key, preference_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_preferences_project_ts
+        ON project_preferences(project_key, updated_at DESC);
+    `,
+  },
 ];
 
 export class TabDatabase {

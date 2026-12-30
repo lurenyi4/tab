@@ -228,6 +228,15 @@ export async function handleStopHookCommand(
       };
     }
 
+    // In V1 passive mode, continue ignoring `stopHookActive: true` to guard against foreign Stop loops.
+    if (stopEvent.stopHookActive && config.v2.enabled !== true) {
+      return {
+        exitCode: 0,
+        stdout: "{}",
+        dispatchedMode: "ignored_invalid",
+      };
+    }
+
     const supportsV2Inject = adapter.capabilities.supportsV2ContinuationInject === true;
     const effectiveSyncV2 = config.v2.enabled === true && supportsV2Inject;
     const runSync = options.sync === true || effectiveSyncV2;

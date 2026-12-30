@@ -20,5 +20,6 @@ export * from "./adapters/pi/index.ts";
 export * from "./adapters/claude/index.ts";
 export * from "./adapters/antigravity/index.ts";
 export * from "./eval/index.ts";
+export * from "./verify/index.ts";
 export { runCli, TAB_CLI_VERSION, type CliIo } from "./cli/index.ts";
 export * from "./cli/hook-handler.ts";

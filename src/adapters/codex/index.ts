@@ -338,6 +338,41 @@ export class CodexAdapter implements AgentAdapter {
       eventName === "SubagentStop" ||
       (typeof payload.agent_id === "string" && payload.agent_id.trim().length > 0);
 
+    let contextWindow: StopEventContext["contextWindow"];
+    const rawCw = isRecord(payload.context_window)
+      ? payload.context_window
+      : isRecord(payload.contextWindow)
+        ? payload.contextWindow
+        : null;
+    const asFinite = (v: unknown): number | undefined =>
+      typeof v === "number" && Number.isFinite(v) ? v : undefined;
+    const usedTokens =
+      (rawCw
+        ? asFinite(rawCw.used_tokens) ??
+          asFinite(rawCw.usedTokens) ??
+          asFinite(rawCw.used)
+        : undefined) ??
+      asFinite(payload.used_tokens) ??
+      asFinite(payload.usedTokens);
+    const maxTokens =
+      (rawCw
+        ? asFinite(rawCw.max_tokens) ??
+          asFinite(rawCw.maxTokens) ??
+          asFinite(rawCw.context_window_size) ??
+          asFinite(rawCw.model_context_window)
+        : undefined) ??
+      asFinite(payload.model_context_window) ??
+      asFinite(payload.max_tokens);
+    if (
+      (usedTokens !== undefined && usedTokens >= 0) ||
+      (maxTokens !== undefined && maxTokens > 0)
+    ) {
+      contextWindow = {
+        ...(usedTokens !== undefined && usedTokens >= 0 ? { usedTokens } : {}),
+        ...(maxTokens !== undefined && maxTokens > 0 ? { maxTokens } : {}),
+      };
+    }
+
     return {
       agent: "codex",
       sessionId,
@@ -358,6 +393,7 @@ export class CodexAdapter implements AgentAdapter {
       isSubagent,
       hasBackgroundWork: false,
       terminationReason: "completed",
+      ...(contextWindow ? { contextWindow } : {}),
       rawPayload: payload,
       receivedAt: new Date().toISOString(),
     };
