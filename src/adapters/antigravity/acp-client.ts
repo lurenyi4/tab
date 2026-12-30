@@ -51,6 +51,8 @@ export interface AgyAcpForkPredictionParams {
   allowLargeUncachedFork?: boolean;
   /** Optional callback invoked after `session/close` to clean up persisted fork `.db`. */
   onCleanupFork?: (forkedSessionId: string) => Promise<void> | void;
+  /** When true, open a fresh isolated ACP session via `session/new` instead of `session/fork`. */
+  standalone?: boolean;
   /** Injectable process spawner for deterministic unit/integration tests. */
   spawnProcess?: AcpProcessSpawner;
 }
@@ -715,7 +717,7 @@ export async function runAgyAcpForkPrediction(
       ? agentCaps.sessionCapabilities
       : null;
 
-    if (!sessionCaps || sessionCaps.fork === undefined || sessionCaps.fork === null) {
+    if (!params.standalone && (!sessionCaps || sessionCaps.fork === undefined || sessionCaps.fork === null)) {
       return {
         rawText: null,
         toolCallBlocked: false,
@@ -730,14 +732,15 @@ export async function runAgyAcpForkPrediction(
       };
     }
 
-    // 2. Fork existing CLI conversation without mutating parent
+    // 2. Open an isolated session (`session/new` for standalone synthetic probes;
+    //    `session/fork` for live parent sessions without mutating parent history)
+    const sessionMethod = params.standalone ? "session/new" : "session/fork";
+    const sessionParams = params.standalone
+      ? { cwd: params.cwd, mcpServers: [] }
+      : { sessionId: params.sessionId, cwd: params.cwd, mcpServers: [] };
     const forkRaw = await rpc.request(
-      "session/fork",
-      {
-        sessionId: params.sessionId,
-        cwd: params.cwd,
-        mcpServers: [],
-      },
+      sessionMethod,
+      sessionParams,
       Math.min(10_000, remainingTimeMs()),
     );
 
@@ -750,9 +753,9 @@ export async function runAgyAcpForkPrediction(
           null,
           Date.now() - startedAt,
           false,
-          "session/fork response did not contain a forked sessionId.",
+          `${sessionMethod} response did not contain a sessionId.`,
         ),
-        error: "Invalid session/fork response from agy acp (missing sessionId).",
+        error: `Invalid ${sessionMethod} response from agy acp (missing sessionId).`,
       };
     }
 

@@ -41,6 +41,7 @@ import {
   hasPiTabExtension,
   installPiExtension,
   planPiInstall,
+  planPiUninstall,
   resolvePiAgentDir,
   resolvePiSettingsPath,
   uninstallPiExtension,
@@ -257,6 +258,14 @@ export class PiAdapter implements AgentAdapter {
       env: this.getEnv(),
       extensionEntry: this.options.extensionEntry,
     });
+  }
+
+  async planUninstall(options: Omit<HookInstallOptions, "tabBinPath">): Promise<HookInstallPlan> {
+    const { plan } = await planPiUninstall(options, {
+      piAgentDir: this.getPiAgentDir(),
+      env: this.getEnv(),
+    });
+    return plan;
   }
 
   async uninstall(options: Omit<HookInstallOptions, "tabBinPath">): Promise<HookInstallPlan> {

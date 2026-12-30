@@ -1532,7 +1532,68 @@ export class PredictionStore {
     return res.changes > 0;
   }
 
-  listCalibrationEvidenceBuckets(options: { bucketKey?: string } = {}): CalibrationEvidenceBucketRow[] {
+  listCalibrationEvidenceBuckets(
+    options: { bucketKey?: string; bucketKeys?: readonly string[] } = {},
+  ): CalibrationEvidenceBucketRow[] {
+    const mapRow = (r: {
+      bucket_key: string;
+      scope: string;
+      project_key: string;
+      template_or_phrase: string;
+      evidence_key: string;
+      agent: string;
+      session_id: string;
+      message_index: number;
+      timestamp: string;
+      excerpt: string;
+      turn_hash: string;
+    }): CalibrationEvidenceBucketRow => ({
+      bucketKey: r.bucket_key,
+      scope: r.scope === "project" ? "project" : "global",
+      projectKey: r.project_key,
+      templateOrPhrase: r.template_or_phrase,
+      evidenceKey: r.evidence_key,
+      agent: r.agent as AgentId,
+      sessionId: r.session_id,
+      messageIndex: Number(r.message_index),
+      timestamp: r.timestamp,
+      excerpt: r.excerpt,
+      turnHash: r.turn_hash,
+    });
+
+    if (options.bucketKeys !== undefined) {
+      const uniqueKeys = [...new Set(options.bucketKeys)];
+      if (uniqueKeys.length === 0) return [];
+      const allRows: CalibrationEvidenceBucketRow[] = [];
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < uniqueKeys.length; i += CHUNK_SIZE) {
+        const chunk = uniqueKeys.slice(i, i + CHUNK_SIZE);
+        const placeholders = chunk.map(() => "?").join(", ");
+        const rows = this.db.all<{
+          bucket_key: string;
+          scope: string;
+          project_key: string;
+          template_or_phrase: string;
+          evidence_key: string;
+          agent: string;
+          session_id: string;
+          message_index: number;
+          timestamp: string;
+          excerpt: string;
+          turn_hash: string;
+        }>(
+          `SELECT * FROM calibration_evidence_buckets
+           WHERE bucket_key IN (${placeholders})
+           ORDER BY timestamp ASC, evidence_key ASC`,
+          chunk,
+        );
+        for (const row of rows) {
+          allRows.push(mapRow(row));
+        }
+      }
+      return allRows;
+    }
+
     const where: string[] = [];
     const params: Array<string | number> = [];
     if (options.bucketKey) {
@@ -1556,19 +1617,7 @@ export class PredictionStore {
       `SELECT * FROM calibration_evidence_buckets ${whereSql} ORDER BY timestamp ASC, evidence_key ASC`,
       params,
     );
-    return rows.map((r) => ({
-      bucketKey: r.bucket_key,
-      scope: r.scope === "project" ? "project" : "global",
-      projectKey: r.project_key,
-      templateOrPhrase: r.template_or_phrase,
-      evidenceKey: r.evidence_key,
-      agent: r.agent as AgentId,
-      sessionId: r.session_id,
-      messageIndex: Number(r.message_index),
-      timestamp: r.timestamp,
-      excerpt: r.excerpt,
-      turnHash: r.turn_hash,
-    }));
+    return rows.map(mapRow);
   }
 
   upsertProjectPreference(input: {

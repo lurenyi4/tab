@@ -1567,6 +1567,7 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
         }),
         planInstall: async () => ({ agent: "claude", changes: [] }),
         install: async () => ({ agent: "claude", changes: [] }),
+        planUninstall: async () => ({ agent: "claude", changes: [] }),
         uninstall: async () => ({ agent: "claude", changes: [] }),
         parseStopEvent: () => null,
         parseTranscript: async (p) => parseClaudeTranscript(p),

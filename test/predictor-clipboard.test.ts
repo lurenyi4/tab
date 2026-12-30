@@ -614,6 +614,7 @@ describe("predictor/parser: strict JSON parsing, validation & safety gates", () 
       }),
       planInstall: async () => ({ agent: "claude", changes: [] }),
       install: async () => ({ agent: "claude", changes: [] }),
+      planUninstall: async () => ({ agent: "claude", changes: [] }),
       uninstall: async () => ({ agent: "claude", changes: [] }),
       parseStopEvent: () => null,
       parseTranscript: async () => ({

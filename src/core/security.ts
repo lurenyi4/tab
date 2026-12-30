@@ -442,21 +442,101 @@ export function quotePosixShellArg(value: string): string {
   return `"${value.replace(/(["\\$`])/g, "\\$1")}"`;
 }
 
+export type WindowsShellKind = "cmd" | "powershell";
+
+export interface QuoteShellArgOptions {
+  platform?: NodeJS.Platform;
+  /** Windows shell target (`"cmd"` for `cmd.exe` + CRT argv parsing, `"powershell"` for PowerShell literal quoting). Defaults to `"cmd"`. */
+  windowsShell?: WindowsShellKind;
+}
+
+function quoteWinCrtDoubleQuotedSegment(segment: string): string {
+  // Windows CRT CommandLineToArgvW rules:
+  // 1. Backslashes immediately before `"` must be doubled, plus `\"` for the quote itself.
+  // 2. Trailing backslashes immediately before the closing `"` must be doubled.
+  const escaped = segment
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, "$1$1");
+  return `"${escaped}"`;
+}
+
 /**
- * Quote a shell argument safely across POSIX and Windows (`cmd.exe` / PowerShell).
- * On Windows (or for explicit Windows drive/UNC paths), preserves backslashes
- * verbatim and wraps paths containing spaces or shell metacharacters in double quotes.
+ * Quote a shell argument safely for Windows `cmd.exe` + Windows CRT (`CommandLineToArgvW`).
+ *
+ * - Strips `\0`, `\r`, and `\n` (which terminate `cmd.exe` commands even inside quotes).
+ * - Preserves backslashes verbatim on simple paths without spaces/metacharacters.
+ * - Doubles backslashes before embedded quotes and before the closing quote.
+ * - Breaks `cmd.exe` `%VAR%` and delayed `!VAR!` expansion outside double quotes via `^%` / `^!`.
+ */
+export function quoteWindowsCmdArg(value: string): string {
+  const safe = value.replace(/[\0\r\n]/g, "");
+  if (safe.length === 0) return '""';
+  if (/^[A-Za-z0-9_.:\\/@+-]+$/.test(safe)) {
+    return safe;
+  }
+  if (!/[%!]/.test(safe)) {
+    return quoteWinCrtDoubleQuotedSegment(safe);
+  }
+  const parts: string[] = [];
+  let segStart = 0;
+  for (let i = 0; i < safe.length; i++) {
+    const ch = safe[i];
+    if (ch === "%" || ch === "!") {
+      if (i > segStart) {
+        parts.push(quoteWinCrtDoubleQuotedSegment(safe.slice(segStart, i)));
+      }
+      parts.push(`^${ch}`);
+      segStart = i + 1;
+    }
+  }
+  if (segStart < safe.length) {
+    parts.push(quoteWinCrtDoubleQuotedSegment(safe.slice(segStart)));
+  }
+  return parts.join("");
+}
+
+/**
+ * Quote a shell argument safely for Windows PowerShell (`powershell.exe` / `pwsh`).
+ *
+ * Uses PowerShell single-quoted literal strings (`'...'` with `'` doubled as `''`),
+ * which prevent `$var`, `` ` `` backtick, `%VAR%`, and wildcard expansion while
+ * preserving backslashes and trailing backslashes verbatim.
+ */
+export function quotePowerShellArg(value: string): string {
+  const safe = value.replace(/\0/g, "");
+  if (safe.length === 0) return "''";
+  if (/^[A-Za-z0-9_.:\\/+-]+$/.test(safe)) {
+    return safe;
+  }
+  return `'${safe.replace(/'/g, "''")}'`;
+}
+
+/**
+ * Quote a shell argument safely across POSIX and Windows (`cmd.exe` or PowerShell).
+ *
+ * - On POSIX (and non-Windows paths), delegates to `quotePosixShellArg`.
+ * - On Windows (or for explicit Windows drive/UNC paths), delegates to
+ *   `quotePowerShellArg` when `windowsShell === "powershell"`, or `quoteWindowsCmdArg`
+ *   otherwise (defaulting to `"cmd"`).
  */
 export function quoteShellArg(
   value: string,
-  platform: NodeJS.Platform = process.platform,
+  platformOrOptions: NodeJS.Platform | QuoteShellArgOptions = process.platform,
 ): string {
-  const isWindowsPath = platform === "win32" || /^[A-Za-z]:\\|^\\\\/.test(value);
-  if (!isWindowsPath) {
+  const platform =
+    typeof platformOrOptions === "string"
+      ? platformOrOptions
+      : (platformOrOptions.platform ?? process.platform);
+  const windowsShell: WindowsShellKind =
+    typeof platformOrOptions === "string"
+      ? "cmd"
+      : (platformOrOptions.windowsShell ?? "cmd");
+
+  const isWindowsTarget = platform === "win32" || /^[A-Za-z]:\\|^\\\\/.test(value);
+  if (!isWindowsTarget) {
     return quotePosixShellArg(value);
   }
-  if (/^[A-Za-z0-9_.:\\/@+-]+$/.test(value)) {
-    return value;
-  }
-  return `"${value.replace(/"/g, '\\"')}"`;
+  return windowsShell === "powershell"
+    ? quotePowerShellArg(value)
+    : quoteWindowsCmdArg(value);
 }

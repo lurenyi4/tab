@@ -32,6 +32,7 @@ import {
   hasCodexTabHook,
   installCodexHooks,
   planCodexInstall,
+  planCodexUninstall,
   resolveCodexHooksFilePath,
   uninstallCodexHooks,
 } from "./installer.ts";
@@ -298,6 +299,14 @@ export class CodexAdapter implements AgentAdapter {
     });
   }
 
+  async planUninstall(options: Omit<HookInstallOptions, "tabBinPath">): Promise<HookInstallPlan> {
+    const { plan } = await planCodexUninstall(options, {
+      codexHome: this.getCodexHome(),
+      env: this.getEnv(),
+    });
+    return plan;
+  }
+
   async uninstall(options: Omit<HookInstallOptions, "tabBinPath">): Promise<HookInstallPlan> {
     return uninstallCodexHooks(options, {
       codexHome: this.getCodexHome(),
@@ -446,6 +455,7 @@ export class CodexAdapter implements AgentAdapter {
     const expectedTurnId = request.expectedTurnId ?? session.turnId;
 
     if (!expectedTurnId || !expectedTurnId.trim()) {
+      const isStandalone = request.standalone === true;
       return {
         rawText: null,
         toolCallBlocked: false,
@@ -454,9 +464,11 @@ export class CodexAdapter implements AgentAdapter {
         provider: session.provider,
         cacheMetrics: buildUnverifiedCodexCacheMetrics(
           Math.round(performance.now() - started),
-          "codex_missing_expected_turn_id",
+          isStandalone ? "codex_standalone_unsupported" : "codex_missing_expected_turn_id",
         ),
-        error: "Codex thread/sample requires a non-empty expectedTurnId for mutation safety.",
+        error: isStandalone
+          ? "Codex thread/sample requires an active app-server daemon thread and expectedTurnId; standalone synthetic sessions are not supported without switching models."
+          : "Codex thread/sample requires a non-empty expectedTurnId for mutation safety.",
       };
     }
 

@@ -258,8 +258,8 @@ export function installAntigravityHooks(
   return plan;
 }
 
-/** Uninstall ONLY `"tab-intent-predictor"` from Antigravity `hooks.json`, preserving all sibling hooks. */
-export function uninstallAntigravityHooks(
+/** Compute an idempotent dry-run plan for removing `"tab-intent-predictor"` from Antigravity `hooks.json`. */
+export function planAntigravityHookUninstall(
   options: Omit<HookInstallOptions, "tabBinPath">,
   installerOptions: AntigravityInstallerOptions = {},
 ): HookInstallPlan {
@@ -280,7 +280,17 @@ export function uninstallAntigravityHooks(
   }
 
   if (loaded.parseError) {
-    throw new Error(loaded.parseError);
+    return {
+      agent: "antigravity",
+      changes: [
+        {
+          filePath,
+          action: "unchanged",
+          description: `Cannot plan uninstall: ${loaded.parseError}`,
+        },
+      ],
+      warnings: [loaded.parseError],
+    };
   }
 
   if (!(ANTIGRAVITY_HOOK_KEY in loaded.data)) {
@@ -300,7 +310,6 @@ export function uninstallAntigravityHooks(
   delete next[ANTIGRAVITY_HOOK_KEY];
   const cleanedJson = serializeJson(next);
 
-  writeFileAtomic(filePath, cleanedJson, 0o600);
   return {
     agent: "antigravity",
     changes: [
@@ -312,6 +321,22 @@ export function uninstallAntigravityHooks(
       },
     ],
   };
+}
+
+/** Uninstall ONLY `"tab-intent-predictor"` from Antigravity `hooks.json`, preserving all sibling hooks. */
+export function uninstallAntigravityHooks(
+  options: Omit<HookInstallOptions, "tabBinPath">,
+  installerOptions: AntigravityInstallerOptions = {},
+): HookInstallPlan {
+  const plan = planAntigravityHookUninstall(options, installerOptions);
+  if (plan.warnings && plan.warnings.length > 0) {
+    throw new Error(plan.warnings.join("; "));
+  }
+  const change = plan.changes[0];
+  if (change && change.action === "update" && change.preview) {
+    writeFileAtomic(change.filePath, change.preview, 0o600);
+  }
+  return plan;
 }
 
 /**

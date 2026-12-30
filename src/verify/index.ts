@@ -189,6 +189,7 @@ async function verifySingleAgent(
         },
         prompt: suffix.prompt,
         timeoutMs: options.timeoutMs,
+        standalone: true,
       });
       firstParsed = parseBranchPredictionResponse(firstResponse, {
         confidenceThreshold: 0.6,
@@ -300,17 +301,20 @@ async function verifySingleAgent(
         env: { ...options.env, TAB_HOME: tempTabHome },
       });
 
-      const outcome = await orchestrator.handleStopEvent({
-        agent: adapter.id,
-        sessionId: `${sessionId}-delivery`,
-        cwd: tempRoot,
-        lastUserInput: "Add unit tests for the new parser helper.",
-        lastAssistantMessage: "Implemented parser helper and added 4 unit tests.",
-        stopHookActive: false,
-        isSubagent: false,
-        hasBackgroundWork: false,
-        receivedAt: new Date().toISOString(),
-      });
+      const outcome = await orchestrator.handleStopEvent(
+        {
+          agent: adapter.id,
+          sessionId: `${sessionId}-delivery`,
+          cwd: tempRoot,
+          lastUserInput: "Add unit tests for the new parser helper.",
+          lastAssistantMessage: "Implemented parser helper and added 4 unit tests.",
+          stopHookActive: false,
+          isSubagent: false,
+          hasBackgroundWork: false,
+          receivedAt: new Date().toISOString(),
+        },
+        { standalone: true },
+      );
 
       const queued = orchestrator.predictionStore.getLatestSuggestion({
         agent: adapter.id,

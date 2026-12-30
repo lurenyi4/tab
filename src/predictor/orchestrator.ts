@@ -45,6 +45,7 @@ import {
 } from "../adapters/types.ts";
 import type { AdapterRegistry } from "../adapters/registry.ts";
 import {
+  extractLatestRealUserText,
   extractPiAssistantText,
   extractPiContextWindow,
   type PiAgentBeforeSettleEvent,
@@ -133,6 +134,8 @@ export interface PredictSessionOptions {
   hasBackgroundWork?: boolean;
   isSubagent?: boolean;
   hasPendingQuestion?: boolean;
+  /** Execute isolated standalone prediction without forking an existing host session. */
+  standalone?: boolean;
 }
 
 export type OrchestratorOutcomeStatus =
@@ -759,6 +762,7 @@ export class TabOrchestrator {
           timeoutMs: this.config.prediction.timeoutMs,
           signal: controller.signal,
           runtimeHandle: options.runtimeHandle,
+          ...(options.standalone ? { standalone: true } : {}),
         });
       } catch (err) {
         response = {
@@ -1182,6 +1186,16 @@ export function createPiRuntimeDeps(
       const cwd = ctx.cwd || ctx.sessionManager.getCwd();
       const identity = deriveProjectIdentity(cwd);
       const contextWindow = extractPiContextWindow(ctx.model, handle.lastAssistantMessage);
+      let lastUserInput = extractLatestRealUserText(handle.capturedContextMessages);
+      if (lastUserInput === null) {
+        try {
+          lastUserInput = extractLatestRealUserText(
+            ctx.sessionManager.buildSessionProjection().messages,
+          );
+        } catch {
+          lastUserInput = null;
+        }
+      }
       const stopEvent: StopEventContext = {
         agent: "pi",
         sessionId: ctx.sessionManager.getSessionId(),
@@ -1194,6 +1208,7 @@ export function createPiRuntimeDeps(
         lastAssistantMessage: handle.lastAssistantMessage
           ? extractPiAssistantText(handle.lastAssistantMessage) || null
           : null,
+        lastUserInput,
         stopHookActive: false,
         isSubagent: false,
         hasBackgroundWork: false,

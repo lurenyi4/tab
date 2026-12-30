@@ -907,7 +907,8 @@ export async function runPiInProcessBranchPrediction(
 // Loadable Pi Extension Factory (default export for `tab-intent/pi-extension`)
 // ---------------------------------------------------------------------------
 
-function extractLatestRealUserText(messages: readonly PiAgentMessage[] | null): string | null {
+/** Extract the most recent real `role: "user"` text from Pi session messages (ignoring `custom` V2 messages). */
+export function extractLatestRealUserText(messages: readonly PiAgentMessage[] | null): string | null {
   if (!messages) return null;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
@@ -1292,7 +1293,16 @@ export default function tabPiExtension(
     const snapshotMessages = capturedContextMessages
       ? structuredClone(capturedContextMessages)
       : null;
-    const lastUserInput = extractLatestRealUserText(snapshotMessages);
+    let lastUserInput = extractLatestRealUserText(snapshotMessages);
+    if (lastUserInput === null) {
+      try {
+        lastUserInput = extractLatestRealUserText(
+          ctx.sessionManager.buildSessionProjection().messages,
+        );
+      } catch {
+        lastUserInput = null;
+      }
+    }
     const contextWindow = extractPiContextWindow(ctx.model, lastAssistantMessage);
 
     const stopEvent: StopEventContext = {

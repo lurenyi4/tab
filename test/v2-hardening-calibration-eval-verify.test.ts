@@ -122,6 +122,9 @@ function makeMockAdapter(
     async install() {
       return { agent: id, changes: [] };
     },
+    async planUninstall() {
+      return { agent: id, changes: [] };
+    },
     async uninstall() {
       return { agent: id, changes: [] };
     },

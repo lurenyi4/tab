@@ -120,7 +120,7 @@ Commands:
   init [--json]                                         Initialize ~/.tab/ config, SQLite+FTS5 DB, and SOUL.md
   doctor [--cwd <dir>] [--json]                         Inspect all 4 adapters, KV-Cache caveats, SQLite & clipboard
   install <codex|pi|claude|antigravity|all> [opts]      Install host hooks/extension (--scope user|project, --cwd, --dry-run, --json)
-  uninstall <codex|pi|claude|antigravity|all> [opts]    Remove only tab-owned hooks/extension (--scope user|project, --cwd, --json)
+  uninstall <codex|pi|claude|antigravity|all> [opts]    Remove only tab-owned hooks/extension (--scope user|project, --cwd, --dry-run, --json)
   ingest [--agent <id>] [--file <path>] [--cwd <dir>]   Parse & index transcripts and run deterministic calibration
   soul [show|rules|calibrate|drift|revert <id>|undo|history]
                                                         Inspect, calibrate, drift-test, or revert global SOUL.md preferences
@@ -356,7 +356,9 @@ async function cmdInstallOrUninstall(
         : await adapter.install({ tabBinPath, scope, projectCwd, syncStop, stopTimeoutSeconds });
       plans.push(plan);
     } else {
-      const plan = await adapter.uninstall({ scope, projectCwd });
+      const plan = dryRun
+        ? await adapter.planUninstall({ scope, projectCwd })
+        : await adapter.uninstall({ scope, projectCwd });
       plans.push(plan);
     }
   }
