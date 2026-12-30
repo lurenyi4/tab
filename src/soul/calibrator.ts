@@ -580,28 +580,62 @@ export class SoulCalibrator {
       const savedCursor = useCursor
         ? this.predictionStore.getCalibrationCursor(CURSOR_CALIBRATIONS_LEARNING)
         : null;
-      let afterTimestamp = savedCursor?.lastTimestamp;
-      let afterId = savedCursor?.lastId;
+      let afterTimestamp = useCursor ? undefined : savedCursor?.lastTimestamp;
+      let afterId = useCursor ? undefined : savedCursor?.lastId;
+      let afterRowId: number | undefined;
+      if (useCursor && savedCursor) {
+        if (/^\d+$/.test(savedCursor.lastId)) {
+          const parsed = Number.parseInt(savedCursor.lastId, 10);
+          if (Number.isFinite(parsed)) afterRowId = parsed;
+        } else {
+          // Legacy `cal_*` cursor migration: resolve to its SQLite rowid if still present;
+          // otherwise fall back to undefined so no calibration records are skipped.
+          const resolvedRowId = this.predictionStore.getCalibrationRowId(savedCursor.lastId);
+          if (resolvedRowId !== null) {
+            afterRowId = resolvedRowId;
+          }
+        }
+      }
 
       while (true) {
-        const page = this.predictionStore.listCalibrations({
-          beforeTimestamp: options.beforeTimestamp,
-          afterTimestamp,
-          afterId,
-          order: "asc",
-          limit: CALIBRATION_PAGE_SIZE,
-        });
+        const page = this.predictionStore.listCalibrations(
+          useCursor
+            ? {
+                afterRowId,
+                orderBy: "rowid",
+                order: "asc",
+                limit: CALIBRATION_PAGE_SIZE,
+              }
+            : {
+                beforeTimestamp: options.beforeTimestamp,
+                afterTimestamp,
+                afterId,
+                orderBy: "recorded_at",
+                order: "asc",
+                limit: CALIBRATION_PAGE_SIZE,
+              },
+        );
         if (page.length === 0) break;
         calibrations.push(...page);
         const last = page[page.length - 1]!;
-        afterTimestamp = last.recordedAt;
-        afterId = last.id;
+        if (useCursor) {
+          if (last.rowId !== undefined) {
+            afterRowId = last.rowId;
+          } else {
+            break;
+          }
+        } else {
+          afterTimestamp = last.recordedAt;
+          afterId = last.id;
+        }
         if (page.length < CALIBRATION_PAGE_SIZE) break;
       }
 
       if (useCursor && calibrations.length > 0) {
         const last = calibrations[calibrations.length - 1]!;
-        nextCalibrationsCursor = { lastTimestamp: last.recordedAt, lastId: last.id };
+        if (last.rowId !== undefined) {
+          nextCalibrationsCursor = { lastTimestamp: last.recordedAt, lastId: String(last.rowId) };
+        }
       }
     }
 

@@ -88,6 +88,7 @@ interface RawPredictionRow extends Record<string, unknown> {
 }
 
 interface RawCalibrationRow extends Record<string, unknown> {
+  _rowid?: number;
   id: string;
   prediction_id: string;
   agent: string;
@@ -234,6 +235,7 @@ function mapCalibrationRow(row: RawCalibrationRow): CalibrationRecord {
     editInsight: row.edit_insight,
     category: row.category ?? undefined,
     recordedAt: row.recorded_at,
+    ...(row._rowid !== undefined && row._rowid !== null ? { rowId: Number(row._rowid) } : {}),
   };
 }
 
@@ -616,6 +618,14 @@ export class PredictionStore {
     );
   }
 
+  getCalibrationRowId(id: string): number | null {
+    const row = this.db.get<{ _rowid: number }>(
+      "SELECT rowid AS _rowid FROM calibration_records WHERE id = ?",
+      [id],
+    );
+    return row && Number.isFinite(Number(row._rowid)) ? Number(row._rowid) : null;
+  }
+
   listCalibrations(
     options: {
       agent?: AgentId;
@@ -624,6 +634,8 @@ export class PredictionStore {
       beforeTimestamp?: string;
       afterTimestamp?: string;
       afterId?: string;
+      afterRowId?: number;
+      orderBy?: "recorded_at" | "rowid";
       order?: "asc" | "desc";
       limit?: number;
     } = {},
@@ -648,8 +660,16 @@ export class PredictionStore {
       where.push("recorded_at < ?");
       params.push(options.beforeTimestamp);
     }
-    const orderDir = options.order === "asc" ? "ASC" : "DESC";
-    if (
+    const orderByRowId = options.orderBy === "rowid";
+    const orderDir = orderByRowId
+      ? options.order === "desc" ? "DESC" : "ASC"
+      : options.order === "asc" ? "ASC" : "DESC";
+    if (orderByRowId) {
+      if (options.afterRowId !== undefined && Number.isFinite(options.afterRowId)) {
+        where.push("rowid > ?");
+        params.push(options.afterRowId);
+      }
+    } else if (
       options.order === "asc" &&
       options.afterTimestamp !== undefined &&
       options.afterId !== undefined
@@ -661,8 +681,12 @@ export class PredictionStore {
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
     params.push(limit);
 
+    const selectSql = orderByRowId ? "SELECT rowid AS _rowid, *" : "SELECT *";
+    const orderSql = orderByRowId
+      ? `ORDER BY rowid ${orderDir}`
+      : `ORDER BY recorded_at ${orderDir}, id ${orderDir}`;
     const rows = this.db.all<RawCalibrationRow>(
-      `SELECT * FROM calibration_records ${whereSql} ORDER BY recorded_at ${orderDir}, id ${orderDir} LIMIT ?`,
+      `${selectSql} FROM calibration_records ${whereSql} ${orderSql} LIMIT ?`,
       params,
     );
     return rows.map(mapCalibrationRow);
