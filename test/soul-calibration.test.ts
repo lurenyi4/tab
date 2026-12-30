@@ -759,3 +759,130 @@ test("SoulStore.withFileLock honors deadline on fresh .reap lockfile, reaps stal
   }
 });
 
+test("fresh SOUL.md and legacy backticked-marker header never leak boilerplate into renderRuntimePack or splice duplicate blocks on mutation", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const db = openTabDatabase(dbPath);
+  const ev = [
+    { agent: "claude" as const, sessionId: "s1", messageIndex: 1, projectKey: "p1" },
+    { agent: "codex" as const, sessionId: "s2", messageIndex: 2, projectKey: "p2" },
+  ];
+  try {
+    const soul = new SoulStore({ soulPath, db });
+    soul.ensureInitialized();
+
+    // 1. Fresh SOUL.md header must not contain colliding literal markers in prose
+    const freshMd = readFileSync(soulPath, "utf8");
+    const freshLines = freshMd.split(/\r?\n/);
+    const freshStartLines = freshLines.filter((l) => l.trim() === SOUL_MARKER_START);
+    const freshEndLines = freshLines.filter((l) => l.trim() === SOUL_MARKER_END);
+    assert.equal(freshStartLines.length, 1);
+    assert.equal(freshEndLines.length, 1);
+    const headerBeforeStart = freshLines.slice(0, freshLines.findIndex((l) => l.trim() === SOUL_MARKER_START)).join("\n");
+    assert.equal(headerBeforeStart.includes(SOUL_MARKER_START), false);
+    assert.equal(headerBeforeStart.includes(SOUL_MARKER_END), false);
+
+    // 2. Fresh renderRuntimePack() must leak 0 tokens / 0 boilerplate headings
+    const freshPack = soul.renderRuntimePack();
+    assert.equal(freshPack.text, "");
+    assert.equal(freshPack.estimatedTokens, 0);
+    assert.equal(freshPack.includedManualNotes, false);
+    assert.equal(freshPack.text.includes("testing_verification"), false);
+    assert.equal(freshPack.text.includes("User Manual Notes"), false);
+
+    // 3. First rule mutation on fresh SOUL.md keeps exactly one managed block and no boilerplate leak
+    const firstRule = soul.proposeOrApplyRule({
+      id: "rule_concise_summaries",
+      section: "correction_style",
+      appliesWhen: "When summarizing architecture trade-offs in design reviews",
+      judgment: "Prefer concise numbered bullet lists over long prose paragraphs",
+      action: "Format architecture summaries as short numbered bullet lists",
+      evidence: ev,
+      timestamp: "2026-12-20T10:00:00.000Z",
+    });
+    assert.equal(firstRule.applied, true);
+
+    const afterFreshMutation = readFileSync(soulPath, "utf8");
+    const afterFreshLines = afterFreshMutation.split(/\r?\n/);
+    assert.equal(afterFreshLines.filter((l) => l.trim() === SOUL_MARKER_START).length, 1);
+    assert.equal(afterFreshLines.filter((l) => l.trim() === SOUL_MARKER_END).length, 1);
+    assert.equal(afterFreshMutation.split(SOUL_MARKER_START).length - 1, 1);
+    assert.equal(afterFreshMutation.split(SOUL_MARKER_END).length - 1, 1);
+
+    const packAfterFirstRule = soul.renderRuntimePack();
+    assert.equal(packAfterFirstRule.includedManualNotes, false);
+    assert.equal(packAfterFirstRule.text.includes("testing_verification"), false);
+    assert.equal(packAfterFirstRule.text.includes("_No rules yet._"), false);
+    assert.ok(packAfterFirstRule.text.includes("Format architecture summaries as short numbered bullet lists"));
+
+    // 4. Legacy SOUL.md created with old backticked markers on line 3 must NOT leak or corrupt on mutation
+    const legacyHeader = [
+      "# SOUL.md — Cross-Project Developer Preferences",
+      "",
+      `> Managed by \`tab-intent\`. Manual edits outside \`${SOUL_MARKER_START}\` / \`${SOUL_MARKER_END}\``,
+      "> (and manual bullets without a `[rule_...]` prefix) are preserved automatically.",
+      "> Global rules must remain project-agnostic (no paths, repo names, secrets, or task status).",
+    ].join("\n");
+    const managedBodyIdx = afterFreshLines.findIndex((l) => l.trim() === SOUL_MARKER_START);
+    const managedBlock = afterFreshLines.slice(managedBodyIdx).join("\n");
+
+    // 4a. Legacy header alone (no custom user notes) -> 0 manual notes leaked
+    writeFileSync(soulPath, `${legacyHeader}\n\n${managedBlock}`, "utf8");
+    const legacyPackNoNotes = soul.renderRuntimePack();
+    assert.equal(legacyPackNoNotes.includedManualNotes, false);
+    assert.equal(legacyPackNoNotes.text.includes("testing_verification"), false);
+    assert.equal(legacyPackNoNotes.text.includes("Managed by `tab-intent`"), false);
+
+    // 4b. Legacy header + real user preamble/footer notes -> rule mutation preserves notes without splicing into line 3
+    const legacyWithNotes = [
+      "User preamble note before legacy header.",
+      "",
+      legacyHeader,
+      "",
+      managedBlock.trimEnd(),
+      "",
+      "User footer note after managed block.",
+      "",
+    ].join("\n");
+    writeFileSync(soulPath, legacyWithNotes, "utf8");
+
+    const secondRule = soul.proposeOrApplyRule({
+      id: "rule_clear_errors",
+      section: "code_quality",
+      appliesWhen: "When adding input validation to CLI commands",
+      judgment: "Return actionable error messages naming the invalid flag",
+      action: "Emit a concise error naming the invalid flag and expected range",
+      evidence: ev,
+      timestamp: "2026-12-20T11:00:00.000Z",
+    });
+    assert.equal(secondRule.applied, true);
+
+    const afterLegacyMutation = readFileSync(soulPath, "utf8");
+    const afterLegacyLines = afterLegacyMutation.split(/\r?\n/);
+    // Exactly one line-anchored start/end marker pair (line 3 backticked prose is NOT matched or spliced)
+    assert.equal(afterLegacyLines.filter((l) => l.trim() === SOUL_MARKER_START).length, 1);
+    assert.equal(afterLegacyLines.filter((l) => l.trim() === SOUL_MARKER_END).length, 1);
+    assert.ok(
+      afterLegacyLines.some(
+        (l) =>
+          l ===
+          `> Managed by \`tab-intent\`. Manual edits outside \`${SOUL_MARKER_START}\` / \`${SOUL_MARKER_END}\``,
+      ),
+      "Legacy line 3 must remain intact without a managed block spliced into it",
+    );
+    assert.ok(afterLegacyMutation.includes("User preamble note before legacy header."));
+    assert.ok(afterLegacyMutation.includes("User footer note after managed block."));
+    assert.ok(afterLegacyMutation.includes("rule_clear_errors"));
+
+    const packAfterLegacyMutation = soul.renderRuntimePack();
+    assert.equal(packAfterLegacyMutation.includedManualNotes, true);
+    assert.ok(packAfterLegacyMutation.text.includes("User preamble note before legacy header."));
+    assert.ok(packAfterLegacyMutation.text.includes("User footer note after managed block."));
+    assert.equal(packAfterLegacyMutation.text.includes("Managed by `tab-intent`"), false);
+    assert.equal(packAfterLegacyMutation.text.includes("testing_verification"), false);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+

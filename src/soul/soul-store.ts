@@ -249,12 +249,27 @@ export function validateSoulRuleIsolation(
 // Markdown Rendering & Manual-Edit Preservation
 // ---------------------------------------------------------------------------
 
-const DEFAULT_SOUL_HEADER = `# SOUL.md — Cross-Project Developer Preferences
+const LEGACY_DEFAULT_SOUL_HEADER = `# SOUL.md — Cross-Project Developer Preferences
 
 > Managed by \`tab-intent\`. Manual edits outside \`${SOUL_MARKER_START}\` / \`${SOUL_MARKER_END}\`
 > (and manual bullets without a \`[rule_...]\` prefix) are preserved automatically.
 > Global rules must remain project-agnostic (no paths, repo names, secrets, or task status).
 `;
+
+const DEFAULT_SOUL_HEADER = `# SOUL.md — Cross-Project Developer Preferences
+
+> Managed by \`tab-intent\`. Manual edits outside the managed \`tab:soul\` start/end markers
+> (and manual bullets without a \`[rule_...]\` prefix) are preserved automatically.
+> Global rules must remain project-agnostic (no paths, repo names, secrets, or task status).
+`;
+
+function stripDefaultSoulHeader(prefix: string): string {
+  const normalized = prefix.replace(/\r\n?/g, "\n");
+  return normalized
+    .replace(DEFAULT_SOUL_HEADER.trimEnd(), "")
+    .replace(LEGACY_DEFAULT_SOUL_HEADER.trimEnd(), "")
+    .trim();
+}
 
 const STATUS_RANK: Readonly<Record<SoulRuleStatus, number>> = {
   confirmed: 3,
@@ -306,10 +321,23 @@ function createEmptyManualBullets(): Record<SoulSectionId, string[]> {
 
 function parseExistingSoulFile(content: string): ParsedSoulFile {
   const manualSectionBullets = createEmptyManualBullets();
-  const startIdx = content.indexOf(SOUL_MARKER_START);
-  const endIdx = content.indexOf(SOUL_MARKER_END);
+  const lines = content.split(/\r?\n/);
 
-  if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) {
+  let startLineIdx = -1;
+  let endLineIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i]!.trim();
+    if (startLineIdx === -1) {
+      if (trimmed === SOUL_MARKER_START) {
+        startLineIdx = i;
+      }
+    } else if (trimmed === SOUL_MARKER_END) {
+      endLineIdx = i;
+      break;
+    }
+  }
+
+  if (startLineIdx === -1 || endLineIdx === -1 || endLineIdx < startLineIdx) {
     return {
       prefix: content.trimEnd(),
       suffix: "",
@@ -317,19 +345,24 @@ function parseExistingSoulFile(content: string): ParsedSoulFile {
     };
   }
 
-  const prefix = content.slice(0, startIdx).trimEnd();
-  const managedBody = content.slice(startIdx + SOUL_MARKER_START.length, endIdx);
-  const suffix = content.slice(endIdx + SOUL_MARKER_END.length).trim();
+  const prefix = lines.slice(0, startLineIdx).join("\n").trimEnd();
+  const managedLines = lines.slice(startLineIdx + 1, endLineIdx);
+  const suffix = lines.slice(endLineIdx + 1).join("\n").trim();
 
   // Preserve any handwritten user bullets added inside managed section headings
   let currentSection: SoulSectionId | null = null;
-  for (const rawLine of managedBody.split(/\r?\n/)) {
+  for (const rawLine of managedLines) {
     const headingMatch = /^##\s+.*?\(`([a-z_]+)`\)\s*$/.exec(rawLine.trim());
     if (headingMatch?.[1] && (SOUL_SECTIONS as readonly string[]).includes(headingMatch[1])) {
       currentSection = headingMatch[1] as SoulSectionId;
       continue;
     }
-    if (currentSection && /^\s*-\s+/.test(rawLine) && !/^\s*-\s+\*\*\[rule_/.test(rawLine)) {
+    if (
+      currentSection &&
+      /^\s*-\s+/.test(rawLine) &&
+      !/^\s*-\s+\*\*\[rule_/.test(rawLine) &&
+      !/^\s*-\s+\*\*\[[^\]]+\]\*\*\s+_\((?:confirmed|emerging|hypothesis|deprecated),\s*conf=/.test(rawLine)
+    ) {
       manualSectionBullets[currentSection].push(rawLine.trimEnd());
     }
   }
@@ -1142,10 +1175,8 @@ export class SoulStore {
     if (includeManualNotes && existingMd) {
       const parsed = parseExistingSoulFile(existingMd);
       const customParts: string[] = [];
-      // Exclude default boilerplate header lines; keep user-authored prose/bullets outside markers
-      const nonDefaultPrefix = parsed.prefix
-        .replace(DEFAULT_SOUL_HEADER.trimEnd(), "")
-        .trim();
+      // Exclude default boilerplate header lines (both current and legacy); keep user-authored prose/bullets outside markers
+      const nonDefaultPrefix = stripDefaultSoulHeader(parsed.prefix);
       if (nonDefaultPrefix) customParts.push(nonDefaultPrefix);
       for (const section of SOUL_SECTIONS) {
         const bullets = parsed.manualSectionBullets[section];
