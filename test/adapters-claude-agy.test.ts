@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { after, describe, it } from "node:test";
 import {
   ClaudeAdapter,
@@ -53,6 +53,11 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
+/** Mirror path.resolve() anchoring for POSIX-style test fixtures on Windows. */
+function winAnchored(p: string): string {
+  return process.platform === "win32" ? resolve(p) : p;
+}
+
 after(() => {
   for (const dir of tempDirs) {
     rmSync(dir, { recursive: true, force: true });
@@ -83,6 +88,7 @@ describe("ClaudeAdapter", () => {
     const captured: Array<{
       binary: string;
       args: string[];
+      stdin?: string;
       cwd: string;
       env: NodeJS.ProcessEnv;
     }> = [];
@@ -98,6 +104,7 @@ describe("ClaudeAdapter", () => {
         captured.push({
           binary: params.binary,
           args: params.args,
+          stdin: params.stdin,
           cwd: params.cwd,
           env: params.env,
         });
@@ -153,8 +160,13 @@ describe("ClaudeAdapter", () => {
     assert.equal(call.binary, "/usr/local/bin/claude");
     assert.equal(call.cwd, "/repo/demo");
 
-    // Required flags
-    assert.deepEqual(call.args, buildClaudeForkArgs(req));
+    // Required flags (Windows pipes the prompt via stdin to survive the .cmd shim + /c double-parse)
+    if (process.platform === "win32") {
+      assert.deepEqual(call.args, buildClaudeForkArgs(req).slice(0, -1));
+      assert.equal(call.stdin, req.prompt);
+    } else {
+      assert.deepEqual(call.args, buildClaudeForkArgs(req));
+    }
     assert.ok(call.args.includes("-p"));
     assert.ok(call.args.includes("--resume"));
     assert.ok(call.args.includes("main-sess-abc"));
@@ -1591,29 +1603,29 @@ describe("Claude & Antigravity verifier regression tests (P1-2, P1-3, P1-6)", ()
     const fakeWinHome = "/tmp/tab-fake-win-home";
 
     // Claude config dir & settings path
-    assert.equal(getClaudeConfigDir({ HOME: fakeUnixHome }), join(fakeUnixHome, ".claude"));
-    assert.equal(getClaudeConfigDir({ USERPROFILE: fakeWinHome }), join(fakeWinHome, ".claude"));
+    assert.equal(getClaudeConfigDir({ HOME: fakeUnixHome }), winAnchored(join(fakeUnixHome, ".claude")));
+    assert.equal(getClaudeConfigDir({ USERPROFILE: fakeWinHome }), winAnchored(join(fakeWinHome, ".claude")));
     assert.equal(
       getClaudeConfigDir({ HOME: fakeUnixHome, CLAUDE_CONFIG_DIR: "/tmp/custom-claude" }),
-      "/tmp/custom-claude",
+      winAnchored("/tmp/custom-claude"),
     );
     assert.equal(
       resolveClaudeSettingsPath("user", undefined, { env: { HOME: fakeUnixHome } }),
-      join(fakeUnixHome, ".claude", "settings.json"),
+      winAnchored(join(fakeUnixHome, ".claude", "settings.json")),
     );
 
     // Antigravity config dir (HOME, USERPROFILE, GEMINI_CONFIG_DIR fallback, ANTIGRAVITY_CONFIG_DIR precedence)
     assert.equal(
       getGeminiConfigDir({ HOME: fakeUnixHome }),
-      join(fakeUnixHome, ".gemini", "config"),
+      winAnchored(join(fakeUnixHome, ".gemini", "config")),
     );
     assert.equal(
       getGeminiConfigDir({ USERPROFILE: fakeWinHome }),
-      join(fakeWinHome, ".gemini", "config"),
+      winAnchored(join(fakeWinHome, ".gemini", "config")),
     );
     assert.equal(
       getGeminiConfigDir({ HOME: fakeUnixHome, GEMINI_CONFIG_DIR: "/tmp/custom-gemini" }),
-      "/tmp/custom-gemini",
+      winAnchored("/tmp/custom-gemini"),
     );
     assert.equal(
       getGeminiConfigDir({
@@ -1621,30 +1633,30 @@ describe("Claude & Antigravity verifier regression tests (P1-2, P1-3, P1-6)", ()
         GEMINI_CONFIG_DIR: "/tmp/custom-gemini",
         ANTIGRAVITY_CONFIG_DIR: "/tmp/custom-agy",
       }),
-      "/tmp/custom-agy",
+      winAnchored("/tmp/custom-agy"),
     );
     assert.equal(
       resolveAntigravityHooksPath("user", undefined, {
         env: { HOME: fakeUnixHome, GEMINI_CONFIG_DIR: "/tmp/custom-gemini" },
       }),
-      "/tmp/custom-gemini/hooks.json",
+      winAnchored(join("/tmp/custom-gemini", "hooks.json")),
     );
 
     // Antigravity CLI data dir
     assert.equal(
       getAntigravityCliDataDir({ HOME: fakeUnixHome }),
-      join(fakeUnixHome, ".gemini", "antigravity-cli"),
+      winAnchored(join(fakeUnixHome, ".gemini", "antigravity-cli")),
     );
     assert.equal(
       getAntigravityCliDataDir({ USERPROFILE: fakeWinHome }),
-      join(fakeWinHome, ".gemini", "antigravity-cli"),
+      winAnchored(join(fakeWinHome, ".gemini", "antigravity-cli")),
     );
     assert.equal(
       getAntigravityCliDataDir({
         HOME: fakeUnixHome,
         ANTIGRAVITY_CLI_DATA_DIR: "/tmp/custom-agy-data",
       }),
-      "/tmp/custom-agy-data",
+      winAnchored("/tmp/custom-agy-data"),
     );
   });
 
@@ -1713,9 +1725,11 @@ describe("Claude & Antigravity verifier regression tests (P1-2, P1-3, P1-6)", ()
     assert.match(guardRes.error ?? "", /12345/);
 
     // 4. Shell quoting in Claude & Antigravity installers escapes $, backticks, quotes, spaces
+    // (pinned to POSIX quoting so the assertions are host-independent; win32 quoting
+    // is covered by the dedicated quoteShellArg tests)
     const riskyBin = '/opt/$HOME/tab`id`/"bin"/index.js';
-    const claudeCmd = buildClaudeHookCommand(riskyBin, ["hook", "claude", "stop"]);
-    const agyCmd = buildAntigravityHookCommand(riskyBin, ["hook", "antigravity", "stop"]);
+    const claudeCmd = buildClaudeHookCommand(riskyBin, ["hook", "claude", "stop"], "linux");
+    const agyCmd = buildAntigravityHookCommand(riskyBin, ["hook", "antigravity", "stop"], "linux");
     assert.ok(claudeCmd.includes('"/opt/\\$HOME/tab\\`id\\`/\\"bin\\"/index.js"'));
     assert.ok(agyCmd.includes('"/opt/\\$HOME/tab\\`id\\`/\\"bin\\"/index.js"'));
   });

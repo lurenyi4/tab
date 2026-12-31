@@ -13,10 +13,13 @@
  *   external fallback model!
  */
 
-import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { performance } from "node:perf_hooks";
-import type { SessionRef } from "../../core/index.ts";
+import {
+  execFileSyncCrossPlatform,
+  resolveCommandPath,
+  type SessionRef,
+} from "../../core/index.ts";
 import {
   isPredictionBranchProcess,
   type AdapterCapabilities,
@@ -66,31 +69,21 @@ export interface PiAdapterOptions {
   lookupBinary?: () => PiBinaryInfo;
 }
 
-function defaultLookupPiBinary(): PiBinaryInfo {
+function defaultLookupPiBinary(env: NodeJS.ProcessEnv): PiBinaryInfo {
+  const binPath = resolveCommandPath("pi", env, { timeoutMs: 3_000 });
+  if (!binPath) return { found: false };
+  let version: string | undefined;
   try {
-    const cmd = process.platform === "win32" ? "where" : "which";
-    const binPath = execFileSync(cmd, ["pi"], {
+    version = execFileSyncCrossPlatform(binPath, ["--version"], {
+      env,
       encoding: "utf8",
       timeout: 3_000,
       stdio: ["ignore", "pipe", "ignore"],
-    })
-      .split(/\r?\n/)[0]
-      ?.trim();
-    if (!binPath) return { found: false };
-    let version: string | undefined;
-    try {
-      version = execFileSync(binPath, ["--version"], {
-        encoding: "utf8",
-        timeout: 3_000,
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-    } catch {
-      // Best-effort version probe
-    }
-    return { found: true, path: binPath, version };
+    }).trim();
   } catch {
-    return { found: false };
+    // Best-effort version probe
   }
+  return { found: true, path: binPath, version };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -146,7 +139,9 @@ export class PiAdapter implements AgentAdapter {
   }
 
   async detect(cwd?: string): Promise<InstallStatus> {
-    const bin = (this.options.lookupBinary ?? defaultLookupPiBinary)();
+    const bin = this.options.lookupBinary
+      ? this.options.lookupBinary()
+      : defaultLookupPiBinary(this.getEnv());
     const userSettingsPath = resolvePiSettingsPath(
       { scope: "user" },
       { piAgentDir: this.getPiAgentDir(), env: this.getEnv() },

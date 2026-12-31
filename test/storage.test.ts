@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 import {
   sha256,
@@ -653,7 +654,7 @@ test("Concurrent multi-process openTabDatabase/migrate(), monotonic nextPredicti
     // 1. Spawn 6 concurrent Node processes opening and migrating the same brand-new SQLite DB
     const storageEntry = resolve("src/storage/db.ts");
     const workerCode = `
-      import { openTabDatabase } from ${JSON.stringify(storageEntry)};
+      import { openTabDatabase } from ${JSON.stringify(pathToFileURL(storageEntry).href)};
       const db = openTabDatabase(${JSON.stringify(dbPath)});
       const ver = db.getSchemaVersion();
       db.close();

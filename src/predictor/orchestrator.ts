@@ -65,6 +65,7 @@ import {
 } from "../soul/index.ts";
 import {
   ClipboardManager,
+  createDefaultClipboardDeps,
   type ClipboardDeliveryResult,
 } from "../clipboard/index.ts";
 import {
@@ -319,6 +320,7 @@ export class TabOrchestrator {
       options.clipboard ??
       new ClipboardManager({
         config: this.config.clipboard,
+        deps: createDefaultClipboardDeps(this.env),
         db: this.db,
         ownerStatePath: this.paths.clipboardOwnerPath,
       });

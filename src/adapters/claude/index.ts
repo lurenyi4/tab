@@ -16,9 +16,15 @@
  *   cache degradation caveats (`anthropics/claude-code#77306`, `#111435`) honestly.
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { resolve } from "node:path";
 import type { CacheMetrics, CacheVerificationStatus, SessionRef } from "../../core/index.ts";
+import {
+  execFileSyncCrossPlatform,
+  resolveCommandPath,
+  spawnCrossPlatform,
+  terminateProcessTreeCrossPlatform,
+} from "../../core/index.ts";
 import {
   TAB_PREDICT_BRANCH_ENV,
   TAB_PREDICT_BRANCH_VALUE,
@@ -74,6 +80,8 @@ export const CLAUDE_CAPABILITIES: AdapterCapabilities = {
 export interface ClaudeCommandRunParams {
   binary: string;
   args: string[];
+  /** Optional text written to the child's stdin (Windows: prompt delivery via `claude -p` stdin pipe). */
+  stdin?: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
@@ -137,27 +145,15 @@ function modelsMatch(expected: string, actual: string): boolean {
 }
 
 /**
- * Safely terminate a detached child process group on POSIX (guarded by `pid > 1`)
- * or fall back to direct `child.kill()` on Windows.
+ * Safely terminate a child process tree across POSIX (`-pid` process group)
+ * and Windows (`taskkill /t /f`), falling back to direct `child.kill()`.
  */
 function signalProcessGroupSafe(
   pid: number | undefined,
   signal: NodeJS.Signals,
   fallbackKill: (sig: NodeJS.Signals) => void,
 ): void {
-  if (process.platform !== "win32" && typeof pid === "number" && pid > 1) {
-    try {
-      process.kill(-pid, signal);
-      return;
-    } catch {
-      // Process group may already have exited; fall back to direct child signal.
-    }
-  }
-  try {
-    fallbackKill(signal);
-  } catch {
-    // Already exited.
-  }
+  terminateProcessTreeCrossPlatform(pid, signal, fallbackKill);
 }
 
 /**
@@ -179,12 +175,20 @@ export async function defaultClaudeCommandRunner(
       return;
     }
 
-    const child = spawn(params.binary, params.args, {
+    const hasStdin = params.stdin !== undefined;
+    const child = spawnCrossPlatform(params.binary, params.args, {
       cwd: params.cwd,
       env: params.env,
       detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+      stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
+    }) as ChildProcessWithoutNullStreams;
+    if (hasStdin) {
+      child.stdin?.on("error", () => {
+        // Ignore EPIPE / early-exit / ENOENT stdin write errors; child error/close settles the promise.
+      });
+      child.stdin?.write(params.stdin as string);
+      child.stdin?.end();
+    }
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -250,39 +254,29 @@ export async function defaultClaudeCommandRunner(
 }
 
 function defaultProbeClaudeBinary(binary: string, env: NodeJS.ProcessEnv): ClaudeBinaryProbe {
+  const located = resolveCommandPath(binary, env, { timeoutMs: 3000 });
+  if (!located) {
+    return { found: false };
+  }
+
+  let version: string | undefined;
   try {
-    const locateCmd = process.platform === "win32" ? "where" : "which";
-    const located = execFileSync(locateCmd, [binary], {
+    const versionOut = execFileSyncCrossPlatform(located, ["--version"], {
       env,
       encoding: "utf8",
       timeout: 3000,
       stdio: ["ignore", "pipe", "ignore"],
-    })
-      .split(/\r?\n/)[0]
-      ?.trim();
-
-    const binaryPath = located || binary;
-    let version: string | undefined;
-    try {
-      const versionOut = execFileSync(binaryPath, ["--version"], {
-        env,
-        encoding: "utf8",
-        timeout: 3000,
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-      const match = /(\d+\.\d+\.\d+)/.exec(versionOut);
-      version = match?.[1] ?? (versionOut || undefined);
-    } catch {
-      // Binary found even if --version timed out
-    }
-    return {
-      found: true,
-      binaryPath,
-      ...(version ? { version } : {}),
-    };
+    }).trim();
+    const match = /(\d+\.\d+\.\d+)/.exec(versionOut);
+    version = match?.[1] ?? (versionOut || undefined);
   } catch {
-    return { found: false };
+    // Binary found even if --version timed out
   }
+  return {
+    found: true,
+    binaryPath: located,
+    ...(version ? { version } : {}),
+  };
 }
 
 function compareSemver(a: string, b: string): number {
@@ -958,17 +952,26 @@ export class ClaudeAdapter implements AgentAdapter {
       ...this.env,
       [TAB_PREDICT_BRANCH_ENV]: TAB_PREDICT_BRANCH_VALUE,
     };
+    const runParams: ClaudeCommandRunParams = {
+      binary: this.claudeBinary,
+      args,
+      cwd: request.session.cwd,
+      env: childEnv,
+      timeoutMs: request.timeoutMs,
+      ...(request.signal ? { signal: request.signal } : {}),
+    };
+    // On Windows the `claude` CLI is a `.cmd` shim: the `/c` command line is
+    // parsed once by cmd and the batch `%*` expansion is parsed a second time,
+    // which corrupts prompts containing embedded double quotes or pipes.
+    // Pipe the prompt via stdin instead (`claude -p` reads stdin when no
+    // prompt argument is given).
+    if (process.platform === "win32" && runParams.args.length > 0) {
+      runParams.stdin = runParams.args.pop() as string;
+    }
 
     let runResult: ClaudeCommandRunResult;
     try {
-      runResult = await this.commandRunner({
-        binary: this.claudeBinary,
-        args,
-        cwd: request.session.cwd,
-        env: childEnv,
-        timeoutMs: request.timeoutMs,
-        ...(request.signal ? { signal: request.signal } : {}),
-      });
+      runResult = await this.commandRunner(runParams);
     } catch (err) {
       return {
         rawText: null,

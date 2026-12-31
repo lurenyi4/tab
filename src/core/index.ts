@@ -7,3 +7,4 @@ export * from "./config.ts";
 export * from "./project.ts";
 export * from "./security.ts";
 export * from "./tokens.ts";
+export * from "./win-spawn.ts";

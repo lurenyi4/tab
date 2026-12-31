@@ -35,11 +35,50 @@ const repoRoot = resolve(__dirname, "..");
 
 const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
 
+function quoteWinCmdArg(value) {
+  const safe = String(value).replace(/[\0\r\n]/g, "");
+  if (safe.length === 0) return '""';
+  if (/^[A-Za-z0-9_.:\\/@+-]+$/.test(safe)) {
+    return safe;
+  }
+  const parts = [];
+  for (const token of safe.split(/(["%!])/)) {
+    if (token.length === 0) continue;
+    if (token === '"') {
+      parts.push('\\^"');
+    } else if (token === "%" || token === "!") {
+      parts.push(`^${token}`);
+    } else {
+      const escaped = token.replace(/(\\+)$/, "$1$1");
+      parts.push(`"${escaped}"`);
+    }
+  }
+  return parts.join("");
+}
+
 function runCommand(cmd, args, options = {}) {
-  const res = spawnSync(cmd, args, {
-    encoding: "utf8",
-    ...options,
-  });
+  const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cmd);
+  let res;
+  if (isWinBatch) {
+    const comspec =
+      options.env?.ComSpec ||
+      options.env?.COMSPEC ||
+      process.env.ComSpec ||
+      process.env.COMSPEC ||
+      "cmd.exe";
+    const safeCmd = cmd.replace(/[\0\r\n]/g, "").replace(/"/g, '""');
+    const commandLine = [`"${safeCmd}"`, ...args.map((a) => quoteWinCmdArg(a))].join(" ");
+    res = spawnSync(comspec, ["/d", "/s", "/c", `"${commandLine}"`], {
+      encoding: "utf8",
+      ...options,
+      windowsVerbatimArguments: true,
+    });
+  } else {
+    res = spawnSync(cmd, args, {
+      encoding: "utf8",
+      ...options,
+    });
+  }
   if (res.error) {
     throw res.error;
   }

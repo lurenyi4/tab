@@ -143,12 +143,27 @@ export function detectCodexWriterLock(
   return { locked: false };
 }
 
+/** Return true when `socketPath` is a Windows named pipe (`\\.\pipe\...` or `\\?\pipe\...`). */
+export function isWindowsNamedPipePath(socketPath: string): boolean {
+  return /^\\\\[.?]\\pipe\\/i.test(socketPath);
+}
+
 /** Check whether the managed daemon socket file exists on disk. */
 export function hasCodexControlSocket(
   socketPath: string,
+  platform: NodeJS.Platform = process.platform,
 ): boolean {
   try {
-    return statSync(socketPath).isSocket();
+    const st = statSync(socketPath);
+    // POSIX reports UDS via isSocket(); on Windows, stat of an existing
+    // named pipe reports as a regular file/FIFO, so gate that fallback
+    // strictly on Windows named pipe paths (`\\.\pipe\...` or `\\?\pipe\...`).
+    if (st.isSocket()) return true;
+    return (
+      platform === "win32" &&
+      isWindowsNamedPipePath(socketPath) &&
+      (st.isFile() || st.isFIFO())
+    );
   } catch {
     return false;
   }
