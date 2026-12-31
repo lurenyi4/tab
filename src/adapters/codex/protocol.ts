@@ -955,14 +955,25 @@ export function buildUnverifiedCodexCacheMetrics(
   };
 }
 
+const TURN_NOT_YET_IDLE_PATTERN = /sample source must be idle/i;
+
 const MUTATION_ERROR_PATTERNS = [
   /sample source changed/i,
   /sample source turn must be the latest finished turn/i,
   /sample source turn must be the latest turn/i,
-  /sample source must be idle/i,
+  TURN_NOT_YET_IDLE_PATTERN,
   /sample canceled/i,
   /aborted/i,
 ];
+
+/**
+ * Returns `true` when Codex rejected `thread/sample` solely because the parent
+ * turn has not finished settling (`turn/completed`) yet.
+ */
+export function isCodexTurnNotYetIdleError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return TURN_NOT_YET_IDLE_PATTERN.test(message);
+}
 
 /**
  * Convert a `thread/sample` call (or thrown RPC error) into the canonical

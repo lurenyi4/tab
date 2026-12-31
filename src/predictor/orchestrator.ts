@@ -331,6 +331,7 @@ export class TabOrchestrator {
 
   setConfig(config: TabConfig): void {
     this.config = config;
+    this.clipboard.updateConfig(config.clipboard);
   }
 
   /**
@@ -594,49 +595,65 @@ export class TabOrchestrator {
         // Handle hosts that supply lastUserInput directly without a flushed transcript file.
         if (!isV2InjectedText(options.lastUserInput)) {
           const trimmedInput = options.lastUserInput.trim();
-          const sourceMessageId = `hook-user:${sha256(trimmedInput).slice(0, 16)}`;
-          const pendingPred = this.predictionStore.findPendingPredictionForNextTurn(
-            session.agent,
-            session.sessionId,
-          );
-          if (pendingPred) {
-            calibrationOutcome = this.calibrator.observeNextUserTurn({
-              agent: session.agent,
-              sessionId: session.sessionId,
-              projectKey: session.projectKey,
-              projectRoot: session.projectRoot,
-              sourceMessageId,
-              messageIndex: visibleTurns.length,
-              text: trimmedInput,
-              timestamp: this.now().toISOString(),
-            });
-            if (
-              calibrationOutcome.ingested &&
-              calibrationOutcome.resolvedProvenance !== "ai_auto_injected" &&
-              calibrationOutcome.resolvedProvenance !== "system_synthetic"
-            ) {
-              this.v2Gate.recordHumanTurn(slotKey);
-            }
-          } else {
-            const ingestCheck = this.historyStore.ingestMessage({
-              agent: session.agent,
-              sessionId: session.sessionId,
-              projectKey: session.projectKey,
-              projectRoot: session.projectRoot,
-              sourceMessageId,
-              messageIndex: visibleTurns.length,
-              role: "user",
-              text: trimmedInput,
-              provenance: "human_direct",
-              timestamp: this.now().toISOString(),
-            });
-            if (
-              ingestCheck.inserted &&
-              ingestCheck.message &&
-              ingestCheck.message.provenance !== "ai_auto_injected" &&
-              ingestCheck.message.provenance !== "system_synthetic"
-            ) {
-              this.v2Gate.recordHumanTurn(slotKey);
+          const activeHumanPause = this.v2Gate.getHumanRequiredPause(slotKey);
+          const latestSessionUserMsg = activeHumanPause
+            ? this.historyStore.getLatestSessionUserMessage(session.agent, session.sessionId)
+            : null;
+          const isStalePausedRepeat =
+            Boolean(activeHumanPause) &&
+            latestSessionUserMsg !== null &&
+            latestSessionUserMsg.text.trim() === trimmedInput;
+
+          if (!isStalePausedRepeat) {
+            const turnDiscriminator = session.turnId?.trim()
+              ? `turn:${session.turnId.trim()}`
+              : fingerprintBefore || options.lastAssistantMessage?.trim()
+                ? `fp:${sha256(`${fingerprintBefore ?? ""}\0${options.lastAssistantMessage?.trim() ?? ""}`).slice(0, 16)}`
+                : `seq:${predictionSequence}`;
+            const sourceMessageId = `hook-user:${turnDiscriminator}:${sha256(trimmedInput).slice(0, 16)}`;
+            const pendingPred = this.predictionStore.findPendingPredictionForNextTurn(
+              session.agent,
+              session.sessionId,
+            );
+            if (pendingPred) {
+              calibrationOutcome = this.calibrator.observeNextUserTurn({
+                agent: session.agent,
+                sessionId: session.sessionId,
+                projectKey: session.projectKey,
+                projectRoot: session.projectRoot,
+                sourceMessageId,
+                messageIndex: visibleTurns.length,
+                text: trimmedInput,
+                timestamp: this.now().toISOString(),
+              });
+              if (
+                calibrationOutcome.ingested &&
+                calibrationOutcome.resolvedProvenance !== "ai_auto_injected" &&
+                calibrationOutcome.resolvedProvenance !== "system_synthetic"
+              ) {
+                this.v2Gate.recordHumanTurn(slotKey);
+              }
+            } else {
+              const ingestCheck = this.historyStore.ingestMessage({
+                agent: session.agent,
+                sessionId: session.sessionId,
+                projectKey: session.projectKey,
+                projectRoot: session.projectRoot,
+                sourceMessageId,
+                messageIndex: visibleTurns.length,
+                role: "user",
+                text: trimmedInput,
+                provenance: "human_direct",
+                timestamp: this.now().toISOString(),
+              });
+              if (
+                ingestCheck.inserted &&
+                ingestCheck.message &&
+                ingestCheck.message.provenance !== "ai_auto_injected" &&
+                ingestCheck.message.provenance !== "system_synthetic"
+              ) {
+                this.v2Gate.recordHumanTurn(slotKey);
+              }
             }
           }
         }
@@ -1150,7 +1167,9 @@ export function createPiRuntimeDeps(
   options: CreatePiRuntimeDepsOptions = {},
 ): TabPiExtensionDeps {
   return {
-    timeoutMs: orchestrator.getConfig().prediction.timeoutMs,
+    get timeoutMs() {
+      return orchestrator.getConfig().prediction.timeoutMs;
+    },
     recordUsageInPi: options.recordUsageInPi ?? false,
 
     async onSettled(stopEvent: StopEventContext, handle: PiLivePredictionHandle): Promise<void> {

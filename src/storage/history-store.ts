@@ -574,6 +574,18 @@ export class HistoryStore {
     return rows.map(mapMessageRow);
   }
 
+  /** Return the most recently ingested user message for a specific `(agent, sessionId)`. */
+  getLatestSessionUserMessage(agent: AgentId, sessionId: string): StoredMessage | null {
+    const row = this.db.get<RawMessageRow>(
+      `SELECT * FROM messages
+       WHERE agent = ? AND session_id = ? AND role = 'user'
+       ORDER BY id DESC
+       LIMIT 1`,
+      [agent, sessionId],
+    );
+    return row ? mapMessageRow(row) : null;
+  }
+
   /** Count messages stored for a project or globally. */
   countMessages(projectKey?: string): number {
     if (projectKey) {

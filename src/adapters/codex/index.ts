@@ -41,6 +41,7 @@ import {
   CodexJsonRpcClient,
   detectCodexWriterLock,
   hasCodexControlSocket,
+  isCodexTurnNotYetIdleError,
   mapCodexSampleErrorToBranchResponse,
   mapCodexSampleToBranchResponse,
   resolveCodexControlSocketPath,
@@ -73,6 +74,31 @@ export interface CodexAdapterOptions {
   lookupBinary?: () => CodexBinaryInfo;
   /** Optional zstd decompressor override for `.jsonl.zst` tests. */
   zstdDecompress?: ZstdDecompressFn;
+  /** Delay between `sample source must be idle` settlement retries in ms (default 100). */
+  idleRetryDelayMs?: number;
+  /** Total wait budget for Codex `turn/completed` settlement retries in ms (default 2000). */
+  idleRetryTimeoutMs?: number;
+  /** Maximum number of `sample source must be idle` retries before classifying stale (default 10). */
+  maxIdleRetries?: number;
+}
+
+const DEFAULT_CODEX_IDLE_RETRY_DELAY_MS = 100;
+const DEFAULT_CODEX_IDLE_RETRY_TIMEOUT_MS = 2_000;
+const DEFAULT_CODEX_MAX_IDLE_RETRIES = 10;
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolvePromise) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolvePromise();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolvePromise();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function defaultLookupCodexBinary(): CodexBinaryInfo {
@@ -545,19 +571,62 @@ export class CodexAdapter implements AgentAdapter {
         signal,
       });
 
-      const sample = await client.threadSample(
-        {
-          threadId: session.sessionId,
-          expectedTurnId,
-          allowInProgressTurn: false,
-          prompt,
-          stream: false,
-          model: null,
-          effort: null,
-          disableMcp: false,
-        },
-        { timeoutMs, signal },
+      const retryDelayMs = Math.max(
+        0,
+        Math.floor(this.options.idleRetryDelayMs ?? DEFAULT_CODEX_IDLE_RETRY_DELAY_MS),
       );
+      const retryBudgetMs = Math.max(
+        0,
+        Math.min(
+          timeoutMs,
+          Math.floor(this.options.idleRetryTimeoutMs ?? DEFAULT_CODEX_IDLE_RETRY_TIMEOUT_MS),
+        ),
+      );
+      const maxIdleRetries = Math.max(
+        0,
+        Math.floor(this.options.maxIdleRetries ?? DEFAULT_CODEX_MAX_IDLE_RETRIES),
+      );
+      const retryDeadline = started + retryBudgetMs;
+
+      let sample: Awaited<ReturnType<CodexJsonRpcClient["threadSample"]>>;
+      let attempt = 0;
+      while (true) {
+        const remainingTimeoutMs = Math.max(
+          50,
+          Math.floor(timeoutMs - (performance.now() - started)),
+        );
+        try {
+          sample = await client.threadSample(
+            {
+              threadId: session.sessionId,
+              expectedTurnId,
+              allowInProgressTurn: false,
+              prompt,
+              stream: false,
+              model: null,
+              effort: null,
+              disableMcp: false,
+            },
+            { timeoutMs: remainingTimeoutMs, signal },
+          );
+          break;
+        } catch (sampleErr) {
+          const remainingRetryMs = retryDeadline - performance.now();
+          if (
+            !isCodexTurnNotYetIdleError(sampleErr) ||
+            signal?.aborted ||
+            attempt >= maxIdleRetries ||
+            remainingRetryMs <= 0
+          ) {
+            throw sampleErr;
+          }
+          attempt += 1;
+          await sleepAbortable(Math.min(retryDelayMs, remainingRetryMs), signal);
+          if (signal?.aborted) {
+            throw sampleErr;
+          }
+        }
+      }
 
       const latencyMs = Math.round(performance.now() - started);
       return mapCodexSampleToBranchResponse(

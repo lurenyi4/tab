@@ -386,6 +386,36 @@ const MIGRATIONS: readonly Migration[] = [
         ON project_preferences(project_key, updated_at DESC);
     `,
   },
+  {
+    version: 4,
+    name: "project_preference_revisions",
+    sql: `
+      CREATE TABLE IF NOT EXISTS project_preference_revisions (
+        revision INTEGER PRIMARY KEY AUTOINCREMENT,
+        preference_id TEXT NOT NULL,
+        project_key TEXT NOT NULL,
+        preference_key TEXT NOT NULL,
+        judgment TEXT NOT NULL,
+        action TEXT NOT NULL,
+        evidence_count INTEGER NOT NULL DEFAULT 1,
+        evidence_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_project_pref_revisions_lookup
+        ON project_preference_revisions(project_key, preference_key, updated_at DESC, revision DESC);
+
+      INSERT INTO project_preference_revisions (
+        preference_id, project_key, preference_key, judgment, action,
+        evidence_count, evidence_json, created_at, updated_at
+      )
+      SELECT
+        id, project_key, preference_key, judgment, action,
+        evidence_count, evidence_json, created_at, updated_at
+      FROM project_preferences;
+    `,
+  },
 ];
 
 export class TabDatabase {

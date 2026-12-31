@@ -155,7 +155,7 @@ function delay(ms: number): Promise<void> {
 }
 
 export class ClipboardManager {
-  private readonly config: ClipboardConfig;
+  private config: ClipboardConfig;
   private readonly deps: ClipboardRuntimeDeps;
   private readonly db?: TabDatabase;
   private readonly ownerStatePath?: string;
@@ -393,6 +393,19 @@ export class ClipboardManager {
 
   private now(): number {
     return this.deps.now ? this.deps.now() : Date.now();
+  }
+
+  /** Inspect the current effective clipboard configuration. */
+  getConfig(): ClipboardConfig {
+    return { ...this.config };
+  }
+
+  /** Apply live configuration updates (e.g., on Pi config reload) without restarting the manager. */
+  updateConfig(nextConfig: Partial<ClipboardConfig>): void {
+    this.config = {
+      ...this.config,
+      ...nextConfig,
+    };
   }
 
   /** Inspect last recorded write-only ownership metadata (never contains clipboard text). */
