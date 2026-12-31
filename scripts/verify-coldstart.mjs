@@ -66,7 +66,23 @@ function runCommand(cmd, args, options = {}) {
       process.env.ComSpec ||
       process.env.COMSPEC ||
       "cmd.exe";
-    const safeCmd = cmd.replace(/[\0\r\n]/g, "").replace(/"/g, '""');
+    let safeCmd = cmd.replace(/[\0\r\n]/g, "").replace(/"/g, '""');
+    // Resolve bare command names (e.g. "npm.cmd") to full paths first: cmd's /s
+    // quote-stripping heuristic mangles `""name" ..."` lines for bare names,
+    // while full paths (spaced or not) survive the outer wrap reliably.
+    if (!/[\\/]/.test(cmd)) {
+      const located = spawnSync("where", [cmd], {
+        encoding: "utf8",
+        env: options.env ?? process.env,
+        timeout: 5000,
+        windowsHide: true,
+      });
+      const first =
+        located.status === 0
+          ? (located.stdout || "").split(/\r?\n/)[0]?.trim()
+          : "";
+      if (first) safeCmd = first.replace(/"/g, '""');
+    }
     const commandLine = [`"${safeCmd}"`, ...args.map((a) => quoteWinCmdArg(a))].join(" ");
     res = spawnSync(comspec, ["/d", "/s", "/c", `"${commandLine}"`], {
       encoding: "utf8",
