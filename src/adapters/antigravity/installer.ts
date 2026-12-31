@@ -2,9 +2,11 @@
  * Idempotent hook installer/uninstaller for Antigravity CLI (`hooks.json`).
  *
  * CRITICAL path rules (verified from `https://antigravity.google/docs/hooks`):
- * - User scope: `~/.gemini/config/hooks.json`
- * - Project scope: `<projectCwd>/.agents/hooks.json`
- * - NEVER writes hooks into `~/.gemini/antigravity-cli/settings.json` (not loaded!).
+ * - User scope hooks: `~/.gemini/config/hooks.json`
+ * - Project scope hooks: `<projectCwd>/.agents/hooks.json`
+ * - NEVER writes hooks into `~/.gemini/antigravity-cli/settings.json` (not loaded for hooks!).
+ * - Native `statusLine` DOES live in `~/.gemini/antigravity-cli/settings.json`
+ *   (`statusLine: { type: "command", command, enabled: true, stack_with_default: true }`).
  *
  * Strict camelCase protojson contract:
  * - Owns ONLY top-level key `"tab-intent-predictor"` and preserves all sibling
@@ -28,6 +30,24 @@ import {
   type StopHookFormattedOutput,
 } from "../types.ts";
 
+import {
+  ANTIGRAVITY_STATUSLINE_ARGS,
+  getAntigravitySettingsDir,
+  inspectAntigravitySettingsStatusLine,
+  isTabAntigravityStatusLineCommand,
+  planAntigravityStatusLineInstall,
+  planAntigravityStatusLineUninstall,
+  resolveAntigravitySettingsPath,
+} from "./statusline-installer.ts";
+
+export {
+  ANTIGRAVITY_STATUSLINE_ARGS,
+  getAntigravitySettingsDir,
+  inspectAntigravitySettingsStatusLine,
+  isTabAntigravityStatusLineCommand,
+  resolveAntigravitySettingsPath,
+};
+
 export const ANTIGRAVITY_HOOK_KEY = "tab-intent-predictor" as const;
 export const ANTIGRAVITY_STOP_HOOK_ARGS = ["hook", "antigravity", "stop"] as const;
 export const ANTIGRAVITY_PRETOOL_HOOK_ARGS = ["hook", "antigravity", "pretool-guard"] as const;
@@ -35,6 +55,8 @@ export const ANTIGRAVITY_PRETOOL_HOOK_ARGS = ["hook", "antigravity", "pretool-gu
 export interface AntigravityInstallerOptions {
   /** Override `~/.gemini/config` directory (primarily for tests). */
   geminiConfigDir?: string;
+  /** Override `~/.gemini/antigravity-cli` settings directory (primarily for tests). */
+  antigravitySettingsDir?: string;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -197,56 +219,62 @@ function serializeJson(obj: Record<string, unknown>): string {
   return `${JSON.stringify(obj, null, 2)}\n`;
 }
 
-/** Compute an idempotent dry-run plan for installing Antigravity CLI hooks. */
+/** Compute an idempotent dry-run plan for installing Antigravity CLI hooks and native statusLine. */
 export function planAntigravityHookInstall(
   options: HookInstallOptions,
   installerOptions: AntigravityInstallerOptions = {},
 ): HookInstallPlan {
   const filePath = resolveAntigravityHooksPath(options.scope, options.projectCwd, installerOptions);
   const loaded = readHooksObject(filePath);
+  const changes: HookInstallPlan["changes"] = [];
+  const warnings: string[] = [];
+  const manualSteps: string[] = [];
 
   if (loaded.parseError) {
-    return {
-      agent: "antigravity",
-      changes: [
-        {
-          filePath,
-          action: "unchanged",
-          description: `Cannot plan update: ${loaded.parseError}`,
-        },
-      ],
-      warnings: [loaded.parseError],
-    };
+    warnings.push(loaded.parseError);
+    changes.push({
+      filePath,
+      action: "unchanged",
+      description: `Cannot plan update: ${loaded.parseError}`,
+    });
+  } else {
+    const next: Record<string, unknown> = structuredClone(loaded.data);
+    next[ANTIGRAVITY_HOOK_KEY] = buildTabHookEntry(options);
+
+    const desiredJson = serializeJson(next);
+    const currentCanonical = loaded.exists ? serializeJson(loaded.data) : null;
+    const action = !loaded.exists
+      ? "create"
+      : currentCanonical === desiredJson
+        ? "unchanged"
+        : "update";
+
+    changes.push({
+      filePath,
+      action,
+      description:
+        action === "unchanged"
+          ? "Antigravity CLI Stop and fail-safe PreToolUse hooks are already up to date."
+          : `Install "${ANTIGRAVITY_HOOK_KEY}" Stop and fail-safe PreToolUse hooks in hooks.json.`,
+      preview: desiredJson,
+    });
   }
 
-  const next: Record<string, unknown> = structuredClone(loaded.data);
-  next[ANTIGRAVITY_HOOK_KEY] = buildTabHookEntry(options);
-
-  const desiredJson = serializeJson(next);
-  const currentCanonical = loaded.exists ? serializeJson(loaded.data) : null;
-  const action = !loaded.exists
-    ? "create"
-    : currentCanonical === desiredJson
-      ? "unchanged"
-      : "update";
+  // Native Antigravity `statusLine` lives in user-global `~/.gemini/antigravity-cli/settings.json`
+  const statusLinePlan = planAntigravityStatusLineInstall(options, installerOptions);
+  changes.push(...statusLinePlan.changes);
+  manualSteps.push(...statusLinePlan.manualSteps);
+  warnings.push(...statusLinePlan.warnings);
 
   return {
     agent: "antigravity",
-    changes: [
-      {
-        filePath,
-        action,
-        description:
-          action === "unchanged"
-            ? "Antigravity CLI Stop and fail-safe PreToolUse hooks are already up to date."
-            : `Install "${ANTIGRAVITY_HOOK_KEY}" Stop and fail-safe PreToolUse hooks in hooks.json.`,
-        preview: desiredJson,
-      },
-    ],
+    changes,
+    ...(manualSteps.length > 0 ? { manualSteps } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 
-/** Install Antigravity CLI Stop and PreToolUse guard hooks idempotently. */
+/** Install Antigravity CLI Stop, PreToolUse guard hooks, and native statusLine idempotently. */
 export function installAntigravityHooks(
   options: HookInstallOptions,
   installerOptions: AntigravityInstallerOptions = {},
@@ -255,79 +283,68 @@ export function installAntigravityHooks(
   if (plan.warnings && plan.warnings.length > 0) {
     throw new Error(plan.warnings.join("; "));
   }
-  const change = plan.changes[0];
-  if (change && (change.action === "create" || change.action === "update") && change.preview) {
-    writeFileAtomic(change.filePath, change.preview, 0o600);
+  for (const change of plan.changes) {
+    if ((change.action === "create" || change.action === "update") && change.preview) {
+      writeFileAtomic(change.filePath, change.preview, 0o600);
+    }
   }
   return plan;
 }
 
-/** Compute an idempotent dry-run plan for removing `"tab-intent-predictor"` from Antigravity `hooks.json`. */
+/** Compute an idempotent dry-run plan for removing `"tab-intent-predictor"` from Antigravity `hooks.json` and tab-owned `statusLine` from `settings.json`. */
 export function planAntigravityHookUninstall(
   options: Omit<HookInstallOptions, "tabBinPath">,
   installerOptions: AntigravityInstallerOptions = {},
 ): HookInstallPlan {
   const filePath = resolveAntigravityHooksPath(options.scope, options.projectCwd, installerOptions);
   const loaded = readHooksObject(filePath);
+  const changes: HookInstallPlan["changes"] = [];
+  const warnings: string[] = [];
 
   if (!loaded.exists) {
-    return {
-      agent: "antigravity",
-      changes: [
-        {
-          filePath,
-          action: "unchanged",
-          description: "Antigravity hooks.json does not exist; nothing to remove.",
-        },
-      ],
-    };
+    changes.push({
+      filePath,
+      action: "unchanged",
+      description: "Antigravity hooks.json does not exist; nothing to remove.",
+    });
+  } else if (loaded.parseError) {
+    warnings.push(loaded.parseError);
+    changes.push({
+      filePath,
+      action: "unchanged",
+      description: `Cannot plan uninstall: ${loaded.parseError}`,
+    });
+  } else if (!(ANTIGRAVITY_HOOK_KEY in loaded.data)) {
+    changes.push({
+      filePath,
+      action: "unchanged",
+      description: `No "${ANTIGRAVITY_HOOK_KEY}" hook entry found.`,
+    });
+  } else {
+    const next: Record<string, unknown> = structuredClone(loaded.data);
+    delete next[ANTIGRAVITY_HOOK_KEY];
+    const cleanedJson = serializeJson(next);
+    changes.push({
+      filePath,
+      action: "update",
+      description: `Removed "${ANTIGRAVITY_HOOK_KEY}" from hooks.json while preserving sibling hooks.`,
+      preview: cleanedJson,
+    });
   }
 
-  if (loaded.parseError) {
-    return {
-      agent: "antigravity",
-      changes: [
-        {
-          filePath,
-          action: "unchanged",
-          description: `Cannot plan uninstall: ${loaded.parseError}`,
-        },
-      ],
-      warnings: [loaded.parseError],
-    };
-  }
-
-  if (!(ANTIGRAVITY_HOOK_KEY in loaded.data)) {
-    return {
-      agent: "antigravity",
-      changes: [
-        {
-          filePath,
-          action: "unchanged",
-          description: `No "${ANTIGRAVITY_HOOK_KEY}" hook entry found.`,
-        },
-      ],
-    };
-  }
-
-  const next: Record<string, unknown> = structuredClone(loaded.data);
-  delete next[ANTIGRAVITY_HOOK_KEY];
-  const cleanedJson = serializeJson(next);
+  // Cleanly remove ONLY tab-owned `statusLine` from user-global `~/.gemini/antigravity-cli/settings.json`
+  const statusLineUninstallPlan = planAntigravityStatusLineUninstall(options, installerOptions);
+  changes.push(...statusLineUninstallPlan.changes);
+  warnings.push(...statusLineUninstallPlan.warnings);
 
   return {
     agent: "antigravity",
-    changes: [
-      {
-        filePath,
-        action: "update",
-        description: `Removed "${ANTIGRAVITY_HOOK_KEY}" from hooks.json while preserving sibling hooks.`,
-        preview: cleanedJson,
-      },
-    ],
+    changes,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 
-/** Uninstall ONLY `"tab-intent-predictor"` from Antigravity `hooks.json`, preserving all sibling hooks. */
+/** Uninstall ONLY `"tab-intent-predictor"` from Antigravity `hooks.json` and tab-owned `statusLine` from `settings.json`. */
 export function uninstallAntigravityHooks(
   options: Omit<HookInstallOptions, "tabBinPath">,
   installerOptions: AntigravityInstallerOptions = {},
@@ -336,9 +353,10 @@ export function uninstallAntigravityHooks(
   if (plan.warnings && plan.warnings.length > 0) {
     throw new Error(plan.warnings.join("; "));
   }
-  const change = plan.changes[0];
-  if (change && change.action === "update" && change.preview) {
-    writeFileAtomic(change.filePath, change.preview, 0o600);
+  for (const change of plan.changes) {
+    if (change.action === "update" && change.preview) {
+      writeFileAtomic(change.filePath, change.preview, 0o600);
+    }
   }
   return plan;
 }

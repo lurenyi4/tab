@@ -117,18 +117,40 @@ function defaultSpawnHookWorker(params: SpawnHookWorkerParams): void {
 }
 
 /** Safely read all UTF-8 stdin text without hanging when stdin is already ended/TTY. */
-export async function readStdinTextSafely(timeoutMs = 2_000): Promise<string> {
-  if (process.stdin.isTTY) return "";
+export interface StdinReadableStream {
+  isTTY?: boolean;
+  on(event: "data", listener: (chunk: Buffer | string) => void): unknown;
+  once(event: "end" | "error" | "close", listener: () => void): unknown;
+  removeListener(event: string, listener: (...args: unknown[]) => void): unknown;
+  resume(): unknown;
+  pause?(): unknown;
+  unref?(): unknown;
+}
+
+export async function readStdinTextSafely(
+  timeoutMs = 2_000,
+  stream: StdinReadableStream = process.stdin as unknown as StdinReadableStream,
+): Promise<string> {
+  if (stream.isTTY) return "";
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let settled = false;
-    const finish = (text: string): void => {
+    const finish = (text: string, timedOut: boolean): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      process.stdin.removeListener("data", onData);
-      process.stdin.removeListener("end", onEnd);
-      process.stdin.removeListener("error", onError);
+      stream.removeListener("data", onData as (...args: unknown[]) => void);
+      stream.removeListener("end", onEnd);
+      stream.removeListener("close", onClose);
+      stream.removeListener("error", onError);
+      if (timedOut) {
+        try {
+          stream.pause?.();
+          stream.unref?.();
+        } catch {
+          // Best-effort release of stalled stdin pipe so the process exits cleanly.
+        }
+      }
       resolve(text);
     };
 
@@ -136,21 +158,24 @@ export async function readStdinTextSafely(timeoutMs = 2_000): Promise<string> {
       chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
     };
     const onEnd = (): void => {
-      finish(Buffer.concat(chunks).toString("utf8"));
+      finish(Buffer.concat(chunks).toString("utf8"), false);
+    };
+    const onClose = (): void => {
+      finish(Buffer.concat(chunks).toString("utf8"), false);
     };
     const onError = (): void => {
-      finish("");
+      finish("", false);
     };
 
     const timer = setTimeout(() => {
-      finish(Buffer.concat(chunks).toString("utf8"));
-    }, timeoutMs);
-    timer.unref?.();
+      finish(Buffer.concat(chunks).toString("utf8"), true);
+    }, Math.max(10, timeoutMs));
 
-    process.stdin.on("data", onData);
-    process.stdin.once("end", onEnd);
-    process.stdin.once("error", onError);
-    process.stdin.resume();
+    stream.on("data", onData);
+    stream.once("end", onEnd);
+    stream.once("close", onClose);
+    stream.once("error", onError);
+    stream.resume();
   });
 }
 

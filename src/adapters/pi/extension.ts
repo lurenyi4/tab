@@ -28,6 +28,7 @@
 import { performance } from "node:perf_hooks";
 import type { CacheMetrics } from "../../core/index.ts";
 import { deriveProjectIdentity } from "../../core/index.ts";
+import { DEFAULT_STATUSLINE_TTL_MS } from "../../statusline/render.ts";
 import type { BranchPredictionResponse, StopEventContext } from "../types.ts";
 
 // ---------------------------------------------------------------------------
@@ -248,6 +249,7 @@ export interface PiExtensionUIContext {
   setStatus?(id: string, text: string | undefined): void;
   setWidget?(id: string, lines: string[] | undefined): void;
   setEditorText?(text: string): void;
+  getEditorText?(): string;
 }
 
 export interface PiExtensionContext {
@@ -320,6 +322,7 @@ export interface PiExtensionAPI {
 // ---------------------------------------------------------------------------
 
 export const PI_LIVE_HANDLE_BRAND = "tab-intent:pi-live-handle" as const;
+export const DEFAULT_PI_ACCEPT_SHORTCUT = "alt+y" as const;
 
 export interface PiLivePredictionHandle {
   readonly brand: typeof PI_LIVE_HANDLE_BRAND;
@@ -335,6 +338,8 @@ export interface PiLivePredictionHandle {
   readonly recordUsageInPi?: boolean;
   /** AbortController cancelled immediately on `input`, `agent_start`, `session_before_*`, etc. */
   readonly mutationController: AbortController;
+  /** Record or clear the latest accepted suggestion text for direct editor-insert shortcut. */
+  readonly setLatestSuggestion?: (suggestion: string | null) => void;
 }
 
 export interface PiV2GateDecision {
@@ -382,6 +387,10 @@ export interface TabPiExtensionDeps {
   env?: NodeJS.ProcessEnv;
   /** Disable lazy default `TabOrchestrator` bootstrap when `onSettled`/`buildPredictionPrompt` are omitted. */
   disableDefaultBootstrap?: boolean;
+  /** Optional non-conflicting shortcut key to insert latest prediction into Pi's editor (`false` disables; default `"alt+y"`). */
+  acceptShortcut?: string | false;
+  /** Optional clock override for deterministic TTL checks in tests (defaults to `Date.now`). */
+  now?: () => number;
 }
 
 export interface TabPiExtensionController {
@@ -1013,8 +1022,15 @@ export default function tabPiExtension(
   let capturedContextMessages: PiAgentMessage[] | null = null;
   let lastAssistantMessage: PiAssistantMessage | null = null;
   let lastV2EvaluatedLeafId: string | null = null;
+  let latestSuggestion: { text: string; createdAtMs: number } | null = null;
   let activeMutationController: AbortController | null = null;
   let pendingTask: Promise<void> = Promise.resolve();
+  const nowFn = runtimeDeps.now ?? Date.now;
+
+  const setLatestSuggestion = (suggestion: string | null): void => {
+    const trimmed = suggestion?.trim() ?? "";
+    latestSuggestion = trimmed.length > 0 ? { text: trimmed, createdAtMs: nowFn() } : null;
+  };
 
   const hasCustomHandlers = Boolean(
     runtimeDeps.onSettled || runtimeDeps.buildPredictionPrompt,
@@ -1117,7 +1133,32 @@ export default function tabPiExtension(
     capturedContextMessages = null;
     lastAssistantMessage = null;
     lastV2EvaluatedLeafId = null;
+    latestSuggestion = null;
   };
+
+  // Optional direct-to-editor acceptance shortcut when Pi exposes `registerShortcut` + `ui.setEditorText`.
+  if (typeof pi.registerShortcut === "function" && runtimeDeps.acceptShortcut !== false) {
+    const shortcutKey = runtimeDeps.acceptShortcut ?? DEFAULT_PI_ACCEPT_SHORTCUT;
+    pi.registerShortcut(shortcutKey, {
+      description: "Insert latest tab-intent predicted next input into editor",
+      handler: (ctx) => {
+        if (!latestSuggestion || !ctx.ui?.setEditorText) return;
+        if (nowFn() - latestSuggestion.createdAtMs > DEFAULT_STATUSLINE_TTL_MS) {
+          latestSuggestion = null;
+          ctx.ui.setStatus?.("tab-intent", undefined);
+          return;
+        }
+        const currentEditorText = ctx.ui.getEditorText?.();
+        if (typeof currentEditorText === "string" && currentEditorText.trim().length > 0) {
+          return;
+        }
+        const text = latestSuggestion.text;
+        latestSuggestion = null;
+        ctx.ui.setEditorText(text);
+        ctx.ui.setStatus?.("tab-intent", undefined);
+      },
+    });
+  }
 
   // 1. Capture exact post-transform prefix including runtime control messages (`oh-my-pi#22767`).
   pi.on("context_with_system", (event, _ctx) => {
@@ -1138,15 +1179,19 @@ export default function tabPiExtension(
   });
 
   // 3. Cancel active prediction immediately on any user input, new run, or session mutation.
-  pi.on("input", () => {
+  pi.on("input", (_event, ctx) => {
     abortActivePrediction();
     lastV2EvaluatedLeafId = null;
+    latestSuggestion = null;
+    ctx.ui?.setStatus?.("tab-intent", undefined);
     return undefined;
   });
 
-  pi.on("agent_start", () => {
+  pi.on("agent_start", (_event, ctx) => {
     abortActivePrediction();
     lastV2EvaluatedLeafId = null;
+    latestSuggestion = null;
+    ctx.ui?.setStatus?.("tab-intent", undefined);
     return undefined;
   });
 
@@ -1157,8 +1202,9 @@ export default function tabPiExtension(
     "session_before_compact",
     "model_select",
   ]) {
-    pi.on(resetEvent, () => {
+    pi.on(resetEvent, (_event, ctx) => {
       resetSessionSnapshot();
+      ctx.ui?.setStatus?.("tab-intent", undefined);
       return undefined;
     });
   }
@@ -1171,6 +1217,7 @@ export default function tabPiExtension(
       // Best-effort unobserved calibration flush on shutdown
     }
     resetSessionSnapshot();
+    ctx.ui?.setStatus?.("tab-intent", undefined);
     closeDefaultRuntime();
     return undefined;
   });
@@ -1339,6 +1386,7 @@ export default function tabPiExtension(
       convertToLlm: runtimeDeps.convertToLlm,
       recordUsageInPi: runtimeDeps.recordUsageInPi,
       mutationController,
+      setLatestSuggestion,
     };
 
     // Run prediction asynchronously without blocking Pi's `agent_settled` dispatch.

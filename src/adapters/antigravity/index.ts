@@ -44,10 +44,12 @@ import {
 } from "./acp-client.ts";
 import {
   inspectAntigravityHooksFile,
+  inspectAntigravitySettingsStatusLine,
   installAntigravityHooks,
   planAntigravityHookInstall,
   planAntigravityHookUninstall,
   resolveAntigravityHooksPath,
+  resolveAntigravitySettingsPath,
   uninstallAntigravityHooks,
   type AntigravityInstallerOptions,
 } from "./installer.ts";
@@ -319,6 +321,7 @@ export class AntigravityAdapter implements AgentAdapter {
   private get installerOptions(): AntigravityInstallerOptions {
     return {
       ...(this.geminiConfigDir ? { geminiConfigDir: this.geminiConfigDir } : {}),
+      ...(this.dataDir ? { antigravitySettingsDir: this.dataDir } : {}),
       env: this.env,
     };
   }
@@ -407,6 +410,38 @@ export class AntigravityAdapter implements AgentAdapter {
         status: "warn",
         message: installStatus.details ?? "Antigravity CLI hooks are not fully installed in hooks.json.",
         remediation: "Run `tab install antigravity` (writes ~/.gemini/config/hooks.json, never settings.json).",
+      });
+    }
+
+    const settingsPath = resolveAntigravitySettingsPath(this.installerOptions);
+    const statusLineInspect = inspectAntigravitySettingsStatusLine(settingsPath);
+    if (statusLineInspect.parseError) {
+      checks.push({
+        name: "statusline_installed",
+        status: "warn",
+        message: `Could not inspect Antigravity settings.json for statusLine: ${statusLineInspect.parseError}`,
+      });
+    } else if (statusLineInspect.hasStatusLine && statusLineInspect.enabled) {
+      checks.push({
+        name: "statusline_installed",
+        status: "ok",
+        message: `Antigravity native \`statusLine\` is wired to \`tab statusline --agent antigravity\` in ${settingsPath}.`,
+      });
+    } else if (statusLineInspect.hasCustomStatusLine) {
+      checks.push({
+        name: "statusline_installed",
+        status: "info",
+        message: `Custom user \`statusLine\` detected in ${settingsPath} and preserved.`,
+        remediation:
+          "Run `tab install antigravity --force-statusline` to replace it with `tab statusline --agent antigravity`, or call `tab statusline --agent antigravity` from your existing statusLine script.",
+      });
+    } else {
+      checks.push({
+        name: "statusline_installed",
+        status: "info",
+        message: `Antigravity native \`statusLine\` is not wired in ${settingsPath}.`,
+        remediation:
+          "Run `tab install antigravity` to enable the statusline with KV cache hit rate and clipboard paste hint.",
       });
     }
 
