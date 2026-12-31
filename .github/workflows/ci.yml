@@ -114,7 +114,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          npm run verify -- --json | tee ./.tab-live-verify.json
+          node --disable-warning=ExperimentalWarning ./dist/cli/index.js verify --json | tee ./.tab-live-verify.json
           node -e '
             const fs = require("node:fs");
             const report = JSON.parse(fs.readFileSync("./.tab-live-verify.json", "utf8"));
