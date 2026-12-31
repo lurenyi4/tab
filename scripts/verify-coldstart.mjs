@@ -56,6 +56,24 @@ function quoteWinCmdArg(value) {
   return parts.join("");
 }
 
+export function selectWinBatchFromWhereOutput(stdout) {
+  if (typeof stdout !== "string" || stdout.length === 0) return null;
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.length > 0 && /\.(cmd|bat)$/i.test(line)) {
+      return line;
+    }
+  }
+  return null;
+}
+
+export function buildWinBatchCommandLine(cmd, args) {
+  const safeCmd = String(cmd).replace(/[\0\r\n]/g, "");
+  const isBareSafe = !/[\\/]/.test(safeCmd) && /^[A-Za-z0-9_.-]+$/.test(safeCmd);
+  const shim = isBareSafe ? safeCmd : `"${safeCmd.replace(/"/g, '""')}"`;
+  return [shim, ...args.map((a) => quoteWinCmdArg(a))].join(" ");
+}
+
 function runCommand(cmd, args, options = {}) {
   const isWinBatch = process.platform === "win32" && /\.(cmd|bat)$/i.test(cmd);
   let res;
@@ -66,8 +84,22 @@ function runCommand(cmd, args, options = {}) {
       process.env.ComSpec ||
       process.env.COMSPEC ||
       "cmd.exe";
-    const safeCmd = cmd.replace(/[\0\r\n]/g, "").replace(/"/g, '""');
-    const commandLine = [`"${safeCmd}"`, ...args.map((a) => quoteWinCmdArg(a))].join(" ");
+    let resolvedCmd = cmd;
+    if (!/[\\/]/.test(cmd)) {
+      const located = spawnSync("where", [cmd], {
+        encoding: "utf8",
+        env: options.env ?? process.env,
+        timeout: 5000,
+        windowsHide: true,
+      });
+      if (!located.error && located.status === 0 && typeof located.stdout === "string") {
+        const candidate = selectWinBatchFromWhereOutput(located.stdout);
+        if (candidate) {
+          resolvedCmd = candidate;
+        }
+      }
+    }
+    const commandLine = buildWinBatchCommandLine(resolvedCmd, args);
     res = spawnSync(comspec, ["/d", "/s", "/c", `"${commandLine}"`], {
       encoding: "utf8",
       ...options,
@@ -111,11 +143,12 @@ function assertOutsideRepo(dirPath, label) {
   );
 }
 
-const packDir = mkdtempSync(join(tmpdir(), "tab-coldstart-pack-"));
-const installDir = mkdtempSync(join(tmpdir(), "tab-coldstart-install-"));
-const tabHome = mkdtempSync(join(tmpdir(), "tab-coldstart-home-"));
+function runColdstartVerification() {
+  const packDir = mkdtempSync(join(tmpdir(), "tab-coldstart-pack-"));
+  const installDir = mkdtempSync(join(tmpdir(), "tab-coldstart-install-"));
+  const tabHome = mkdtempSync(join(tmpdir(), "tab-coldstart-home-"));
 
-try {
+  try {
   assertOutsideRepo(packDir, "packDir");
   assertOutsideRepo(installDir, "installDir");
   assertOutsideRepo(tabHome, "tabHome");
@@ -306,4 +339,15 @@ try {
   rmSync(packDir, { recursive: true, force: true });
   rmSync(installDir, { recursive: true, force: true });
   rmSync(tabHome, { recursive: true, force: true });
+}
+}
+
+const isMain =
+  typeof process.argv[1] === "string" &&
+  (process.platform === "win32"
+    ? resolve(process.argv[1]).toLowerCase() === __filename.toLowerCase()
+    : resolve(process.argv[1]) === __filename);
+
+if (isMain) {
+  runColdstartVerification();
 }
