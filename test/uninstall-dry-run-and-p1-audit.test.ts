@@ -1123,17 +1123,21 @@ describe("P1.4 + Pass 2: Windows quoteShellArg semantics (cmd.exe vs PowerShell)
     for (const posixPlatform of ["linux", "darwin"] as const) {
       const quoted = quoteShellArg(payload, posixPlatform);
       assert.equal(quoted, '"C:\\\\\\$(id)"');
-      // Verify /bin/sh evaluates the quoted argument literally without executing $(id)
-      const echoed = execFileSync("/bin/sh", ["-c", `printf '%s' ${quoted}`], { encoding: "utf8" });
+    }
+    // /bin/sh literal-eval verification only runs on POSIX hosts (no /bin/sh on Windows)
+    if (process.platform !== "win32") {
+      const echoed = execFileSync("/bin/sh", ["-c", `printf '%s' ${quoteShellArg(payload, "linux")}`], { encoding: "utf8" });
       assert.equal(echoed, payload);
     }
 
     const uncPayload = "\\\\server\\share\\$(id)";
     const quotedUnc = quoteShellArg(uncPayload, "linux");
-    const echoedUnc = execFileSync("/bin/sh", ["-c", `printf '%s' ${quotedUnc}`], {
-      encoding: "utf8",
-    });
-    assert.equal(echoedUnc, uncPayload);
+    if (process.platform !== "win32") {
+      const echoedUnc = execFileSync("/bin/sh", ["-c", `printf '%s' ${quotedUnc}`], {
+        encoding: "utf8",
+      });
+      assert.equal(echoedUnc, uncPayload);
+    }
   });
 
   it("symmetrically removes tab-owned Pi packages entries (e.g. npm:tab-intent), preserves dry-run read-only, and passes hasPiTabExtension readback", async () => {

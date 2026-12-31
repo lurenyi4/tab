@@ -49,6 +49,17 @@ function createTempDir(prefix: string): string {
   return dir;
 }
 
+/**
+ * UDS socket path for mock daemons: a file path on POSIX, but a named pipe
+ * (`\\?\pipe\...`) on Windows where file-path `listen()` fails with EACCES.
+ */
+function mockUdsSocketPath(prefix: string): string {
+  if (process.platform === "win32") {
+    return join("\\\\?\\pipe", `${prefix}-${process.pid}-${Date.now()}`);
+  }
+  return join(tmpdir(), `${prefix}-${Date.now()}.sock`);
+}
+
 after(() => {
   for (const dir of tempDirs) {
     try {
@@ -252,7 +263,10 @@ describe("CodexAdapter — RFC-6455 WS-over-UDS thread/sample & safety invariant
     const codexHome = createTempDir("tab-codex-home-");
     const controlDir = join(codexHome, "app-server-control");
     mkdirSync(controlDir, { recursive: true });
-    const socketPath = join(controlDir, "app-server-control.sock");
+    const socketPath =
+      process.platform === "win32"
+        ? mockUdsSocketPath("tab-codex-home")
+        : join(controlDir, "app-server-control.sock");
 
     let mode: "hit" | "miss" | "unverified" = "hit";
     const daemon = await startMockCodexDaemon(socketPath, (call, reply) => {
@@ -374,7 +388,10 @@ describe("CodexAdapter — RFC-6455 WS-over-UDS thread/sample & safety invariant
     const codexHome = createTempDir("tab-codex-edge-");
     const controlDir = join(codexHome, "app-server-control");
     mkdirSync(controlDir, { recursive: true });
-    const socketPath = join(controlDir, "app-server-control.sock");
+    const socketPath =
+      process.platform === "win32"
+        ? mockUdsSocketPath("tab-codex-edge")
+        : join(controlDir, "app-server-control.sock");
 
     let scenario: "tool_null" | "mutated" | "hang_cancel" = "tool_null";
     let cancelReceivedForId: number | string | null = null;
@@ -1699,26 +1716,28 @@ describe("Codex & Pi Adapter Regression Suite (P0-1, P0-2, P1-2, P1-3, P1-6)", (
   });
 
   it("[P1-6] Codex and Pi path resolvers respect injected env.HOME and env.USERPROFILE instead of os.homedir()", () => {
-    const unixEnv: NodeJS.ProcessEnv = { HOME: "/tmp/isolated-unix-home" };
-    assert.equal(resolveCodexHome(unixEnv), "/tmp/isolated-unix-home/.codex");
+    const unixHome = "/tmp/isolated-unix-home";
+    const winHome = "/tmp/isolated-win-home";
+    const unixEnv: NodeJS.ProcessEnv = { HOME: unixHome };
+    assert.equal(resolveCodexHome(unixEnv), join(unixHome, ".codex"));
     assert.equal(
       resolveCodexControlSocketPath(undefined, unixEnv),
-      "/tmp/isolated-unix-home/.codex/app-server-control/app-server-control.sock",
+      join(unixHome, ".codex", "app-server-control", "app-server-control.sock"),
     );
-    assert.equal(resolvePiAgentDir(unixEnv), "/tmp/isolated-unix-home/.pi/agent");
+    assert.equal(resolvePiAgentDir(unixEnv), join(unixHome, ".pi", "agent"));
     assert.equal(
       resolvePiSettingsPath({ scope: "user" }, { env: unixEnv }),
-      "/tmp/isolated-unix-home/.pi/agent/settings.json",
+      join(unixHome, ".pi", "agent", "settings.json"),
     );
     assert.equal(
       resolvePiSessionsDir(unixEnv),
-      "/tmp/isolated-unix-home/.pi/agent/sessions",
+      join(unixHome, ".pi", "agent", "sessions"),
     );
 
-    const winEnv: NodeJS.ProcessEnv = { USERPROFILE: "/tmp/isolated-win-home" };
-    assert.equal(resolveCodexHome(winEnv), "/tmp/isolated-win-home/.codex");
-    assert.equal(resolvePiAgentDir(winEnv), "/tmp/isolated-win-home/.pi/agent");
-    assert.equal(resolvePiSessionsDir(winEnv), "/tmp/isolated-win-home/.pi/agent/sessions");
+    const winEnv: NodeJS.ProcessEnv = { USERPROFILE: winHome };
+    assert.equal(resolveCodexHome(winEnv), join(winHome, ".codex"));
+    assert.equal(resolvePiAgentDir(winEnv), join(winHome, ".pi", "agent"));
+    assert.equal(resolvePiSessionsDir(winEnv), join(winHome, ".pi", "agent", "sessions"));
   });
 
   it("Security & V2 Hardening: fail-closed Codex/Pi discovery (.jsonl.zst), Codex V2 capability=false, shell quoting, and Pi agent_before_settle abort", async () => {
@@ -1782,7 +1801,7 @@ describe("Codex & Pi Adapter Regression Suite (P0-1, P0-2, P1-2, P1-3, P1-6)", (
     assert.equal(CODEX_ADAPTER_CAPABILITIES.supportsV2ContinuationInject, false);
     const riskyBin = '/opt/$HOME/tab`id`/"bin"/index.js';
     assert.ok(
-      buildCodexHookCommand(riskyBin).includes(
+      buildCodexHookCommand(riskyBin, "linux").includes(
         '"/opt/\\$HOME/tab\\`id\\`/\\"bin\\"/index.js"',
       ),
     );

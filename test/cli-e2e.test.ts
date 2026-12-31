@@ -643,7 +643,10 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
 
     // --- (a) Real UDS mock Codex daemon ---
     const codexSockDir = makeTempDir("tab-codex-sock-");
-    const codexSockPath = join(codexSockDir, "app-server-control.sock");
+    const codexSockPath =
+      process.platform === "win32"
+        ? join("\\\\?\\pipe", `tab-codex-sock-${Date.now()}`)
+        : join(codexSockDir, "app-server-control.sock");
     const codexDaemon = await startMockCodexUdsDaemon(codexSockPath, {
       text: JSON.stringify({
         decision: "SUGGEST",
@@ -1536,7 +1539,7 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
           timestamp: "2026-12-27T00:00:05.000Z",
           message: { role: "assistant", content: [{ type: "text", text: longAssistantReply }] },
         }),
-      ].join("\n") + "\n",
+    ].join("\n") + "\n",
       "utf8",
     );
 
@@ -1839,10 +1842,7 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     writeFileSync(turnCounterPath, "0", "utf8");
 
     // Fake `claude` CLI emitting a fresh SUGGEST JSON per turn
-    const fakeClaudePath = join(fakeBinDir, "claude");
-    writeFileSync(
-      fakeClaudePath,
-      [
+    const fakeClaudeScript = [
         "#!/usr/bin/env node",
         'import { readFileSync, writeFileSync } from "node:fs";',
         `const counterPath = ${JSON.stringify(turnCounterPath)};`,
@@ -1861,9 +1861,20 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
         "  }),",
         "  usage: { input_tokens: 100, cache_read_input_tokens: 900, cache_creation_input_tokens: 0, output_tokens: 25 },",
         "}));",
-      ].join("\n") + "\n",
-      { mode: 0o755 },
-    );
+    ].join("\n") + "\n";
+    if (process.platform === "win32") {
+      // Node resolves extensionless commands via PATHEXT on Windows:
+      // provide claude.mjs plus a claude.cmd shim (shebang scripts are not executable)
+      writeFileSync(join(fakeBinDir, "claude.mjs"), fakeClaudeScript, "utf8");
+      writeFileSync(
+        join(fakeBinDir, "claude.cmd"),
+        "@echo off\r\nnode \"%~dp0claude.mjs\" %*\r\n",
+        "utf8",
+      );
+    } else {
+      const fakeClaudePath = join(fakeBinDir, "claude");
+      writeFileSync(fakeClaudePath, fakeClaudeScript, { mode: 0o755 });
+    }
 
     // Fake `xclip` binary that records stdin to clipLogPath and exits 0 cleanly
     const fakeXclipPath = join(fakeBinDir, "xclip");
@@ -1873,11 +1884,12 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
       { mode: 0o755 },
     );
 
+    const pathSep = process.platform === "win32" ? ";" : ":";
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       TAB_HOME: tabHome,
       DISPLAY: ":0",
-      PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+      PATH: `${fakeBinDir}${pathSep}${process.env.PATH ?? ""}`,
     };
     delete env[TAB_PREDICT_BRANCH_ENV];
     delete env.SSH_CONNECTION;
@@ -1944,12 +1956,22 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     }
 
     assert.deepEqual(sequences, [1, 2, 3], "Detached hook workers must strictly advance predictionSequence 1 -> 2 -> 3");
-    const clipLines = readFileSync(clipLogPath, "utf8").trim().split("\n");
-    assert.deepEqual(clipLines, [
-      "Run multi-turn verification step 1",
-      "Run multi-turn verification step 2",
-      "Run multi-turn verification step 3",
-    ]);
+    if (process.platform === "win32") {
+      // Windows uses the real clipboard (powershell backend): verify the final delivery content
+      const clipContent = execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", "[Console]::Out.Write((Get-Clipboard))"],
+        { encoding: "utf8", env },
+      ).replace(/\r?\n$/, "");
+      assert.equal(clipContent, "Run multi-turn verification step 3");
+    } else {
+      const clipLines = readFileSync(clipLogPath, "utf8").trim().split("\n");
+      assert.deepEqual(clipLines, [
+        "Run multi-turn verification step 1",
+        "Run multi-turn verification step 2",
+        "Run multi-turn verification step 3",
+      ]);
+    }
 
     const dbVerify = openTabDatabase(paths.dbPath);
     try {

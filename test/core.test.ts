@@ -94,7 +94,10 @@ test("config manager respects TAB_HOME, atomic 0600 writes, and V2 disabled defa
     saveConfig(modified, paths);
 
     const stat = statSync(paths.configPath);
-    assert.equal(stat.mode & 0o777, 0o600);
+    // POSIX mode bits are not preserved on Windows NTFS
+    if (process.platform !== "win32") {
+      assert.equal(stat.mode & 0o777, 0o600);
+    }
 
     const reloaded = loadConfig(paths);
     assert.equal(reloaded.prediction.confidenceThreshold, 0.72);
@@ -312,6 +315,8 @@ test("quotePosixShellArg neutralizes shell metacharacters ($, backticks, quotes,
   assert.equal(quoted, '"/tmp/\\$HOME/dir\\`id\\`/\\"quoted\\"\\\\end"');
 
   // Verify POSIX /bin/sh evaluates the quoted argument literally without command substitution
+  // (skipped on Windows: no /bin/sh unless Git Bash is on PATH)
+  if (process.platform === "win32") return;
   const echoed = execFileSync("/bin/sh", ["-c", `printf '%s' ${quoted}`], { encoding: "utf8" });
   assert.equal(echoed, raw);
 });
