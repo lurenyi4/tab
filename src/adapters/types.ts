@@ -209,6 +209,13 @@ export interface HookInstallOptions {
   syncStop?: boolean;
   /** Optional Stop hook timeout in seconds when `syncStop` is true (e.g. `Math.ceil(timeoutMs / 1000) + 10`). */
   stopTimeoutSeconds?: number;
+  /**
+   * Control Claude Code `statusLine` installation:
+   * - `true` / omitted (default): install `tab statusline` if absent or already `tab`-owned; preserve custom user `statusLine` safely.
+   * - `false`: do not touch `statusLine`.
+   * - `"force"`: overwrite even a custom user `statusLine`.
+   */
+  installStatusline?: boolean | "force";
 }
 
 export type StopHookDecision =

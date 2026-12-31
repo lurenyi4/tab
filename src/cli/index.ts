@@ -38,6 +38,7 @@ import {
   handleHookWorkerCommand,
   handlePreToolGuardCommand,
   handleStopHookCommand,
+  readStdinTextSafely,
   type SpawnHookWorkerFn,
 } from "./hook-handler.ts";
 
@@ -110,6 +111,11 @@ async function loadVerifyModule() {
   return import("../verify/index.ts");
 }
 
+async function loadStatuslineModule() {
+  suppressSqliteExperimentalWarning();
+  return import("../statusline/index.ts");
+}
+
 function formatHelp(): string {
   return `tab-intent v${TAB_CLI_VERSION} — Local-first, KV-Cache-friendly cross-Coding-Agent intent predictor
 
@@ -126,6 +132,8 @@ Commands:
                                                         Inspect, calibrate, drift-test, or revert global SOUL.md preferences
   clip [latest|list|copy [id] [--alt <n>]|osc52 [id] [--alt <n>]]
                                                         Recover queued suggestions or copy primary/alternate on demand
+  statusline [--cwd <dir>] [--session <id>] [--width <n>] [--color|--no-color] [--json]
+                                                        Render terminal statusline (KV cache hit rate, next-input preview & clipboard paste hint)
   history [search <query> --cwd <dir>|stats]            Project-isolated FTS5 history search & stats
   metrics [--agent <id>] [--cwd <dir>] [--json]         Show all 7 calibration metrics & honest KV-Cache telemetry
   eval [--agent <id>] [--cwd <dir>] [--live] [--sampling chronological|recent|stratified] [--timeout-ms <ms>] [--min-tasks <n>] [--check-root-cause <id>] [--strict-overfitting-gate] [--json]
@@ -307,6 +315,8 @@ async function cmdInstallOrUninstall(
       scope: { type: "string", default: "user" },
       cwd: { type: "string" },
       "dry-run": { type: "boolean", default: false },
+      "no-statusline": { type: "boolean", default: false },
+      "force-statusline": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -343,6 +353,11 @@ async function cmdInstallOrUninstall(
   const projectCwd = resolve(values.cwd ?? io.cwd ?? process.cwd());
   const tabBinPath = resolveDefaultTabBinPath(io);
   const dryRun = Boolean(values["dry-run"]);
+  const installStatusline: boolean | "force" = values["no-statusline"]
+    ? false
+    : values["force-statusline"]
+      ? "force"
+      : true;
   const syncStop = config.v2.enabled === true;
   const stopTimeoutSeconds = syncStop
     ? Math.ceil(config.prediction.timeoutMs / 1000) + 10
@@ -352,8 +367,22 @@ async function cmdInstallOrUninstall(
   for (const adapter of targets) {
     if (mode === "install") {
       const plan = dryRun
-        ? await adapter.planInstall({ tabBinPath, scope, projectCwd, syncStop, stopTimeoutSeconds })
-        : await adapter.install({ tabBinPath, scope, projectCwd, syncStop, stopTimeoutSeconds });
+        ? await adapter.planInstall({
+            tabBinPath,
+            scope,
+            projectCwd,
+            syncStop,
+            stopTimeoutSeconds,
+            installStatusline,
+          })
+        : await adapter.install({
+            tabBinPath,
+            scope,
+            projectCwd,
+            syncStop,
+            stopTimeoutSeconds,
+            installStatusline,
+          });
       plans.push(plan);
     } else {
       const plan = dryRun
@@ -373,6 +402,9 @@ async function cmdInstallOrUninstall(
     lines.push(`[${plan.agent}] ${mode}${dryRun ? " (dry-run)" : ""}:`);
     for (const change of plan.changes) {
       lines.push(`  - ${change.action}: ${change.filePath} (${change.description})`);
+    }
+    for (const step of plan.manualSteps ?? []) {
+      lines.push(`  * note: ${step}`);
     }
     for (const warning of plan.warnings ?? []) {
       lines.push(`  ! warning: ${warning}`);
@@ -907,6 +939,58 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
       });
       if (result.status === "written") {
         predictionStore.markSuggestionConsumed(item.id);
+        try {
+          const { recordStatuslineSnapshot } = await loadStatuslineModule();
+          const pred = predictionStore.getPrediction(item.predictionId);
+          const nowIso = new Date().toISOString();
+          recordStatuslineSnapshot(paths, {
+            predictionId: item.predictionId,
+            agent: item.agent,
+            sessionId: item.sessionId,
+            projectKey: item.projectKey,
+            projectRoot: item.projectRoot,
+            decision: "SUGGEST",
+            deliveryStatus: "clipboard",
+            suggestion: textToCopy,
+            kind: selectedAlternate ? selectedAlternate.kind : item.kind,
+            confidence: item.confidence,
+            ...(pred?.model ? { model: pred.model } : {}),
+            ...(pred?.provider ? { provider: pred.provider } : {}),
+            cacheMetrics: pred
+              ? {
+                  status: pred.cacheMetrics.status,
+                  hitRate: pred.cacheMetrics.hitRate,
+                  inputTokens: pred.cacheMetrics.inputTokens,
+                  cachedInputTokens: pred.cacheMetrics.cachedInputTokens,
+                  cacheCreationInputTokens: pred.cacheMetrics.cacheCreationInputTokens,
+                  outputTokens: pred.cacheMetrics.outputTokens,
+                  latencyMs: pred.cacheMetrics.latencyMs,
+                  prefixConsistent: pred.cacheMetrics.prefixConsistent,
+                }
+              : {
+                  status: item.cacheStatus,
+                  hitRate: null,
+                  inputTokens: null,
+                  cachedInputTokens: null,
+                  cacheCreationInputTokens: null,
+                  outputTokens: null,
+                  latencyMs: 0,
+                  prefixConsistent: false,
+                },
+            clipboard: {
+              written: true,
+              status: "written",
+              managerStatus: result.status,
+              backend: result.backend,
+              writtenAt: nowIso,
+            },
+            stale: false,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        } catch {
+          // Non-fatal statusline snapshot update
+        }
       }
 
       if (values.json) {
@@ -2021,6 +2105,115 @@ async function cmdVerify(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
   return report.passed ? 0 : 1;
 }
 
+function formatStatuslineHelp(): string {
+  return `Usage:
+  tab statusline [--cwd <dir>] [--session <id>] [--agent <id>] [--width <n>] [--ttl-ms <ms>] [--platform <darwin|linux|win32>] [--color|--no-color] [--json]
+
+Reads optional Claude Code \`statusLine\` JSON from stdin, merges it with local
+\`tab-intent\` prediction state, KV-Cache hit telemetry, and truthful clipboard
+status, and prints a single-line terminal statusline.
+
+Options:
+  --cwd <dir>         Project directory for local prediction lookup
+  --session <id>      Session ID override for local prediction lookup
+  --agent <id>        Filter local prediction lookup by agent (claude, codex, pi, antigravity)
+  --width <n>         Maximum terminal width in columns (default: $COLUMNS or 120)
+  --ttl-ms <ms>       Freshness TTL before marking predictions stale (default: 900000)
+  --platform <os>     Override paste-hint platform (darwin, linux, win32)
+  --color             Enable ANSI color styling
+  --no-color          Disable ANSI color styling (default)
+  --json              Emit structured JSON view-model and rendered text
+  -h, --help          Show help for \`tab statusline\`
+`;
+}
+
+async function cmdStatusline(
+  args: string[],
+  io: CliIo,
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  if (args.includes("-h") || args.includes("--help")) {
+    writeOut(io, formatStatuslineHelp());
+    return 0;
+  }
+
+  const { values } = parseArgs({
+    args,
+    options: {
+      cwd: { type: "string" },
+      session: { type: "string" },
+      agent: { type: "string" },
+      width: { type: "string" },
+      "ttl-ms": { type: "string" },
+      platform: { type: "string" },
+      color: { type: "boolean", default: false },
+      "no-color": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  let agent: AgentId | undefined;
+  if (values.agent) {
+    if (!isAgentId(values.agent)) {
+      writeErr(io, `Invalid --agent "${values.agent}". Expected: ${AGENT_IDS.join(", ")}.\n`);
+      return 1;
+    }
+    agent = values.agent;
+  }
+
+  let width: number | undefined;
+  if (values.width !== undefined) {
+    const parsedWidth = Number.parseInt(values.width.trim(), 10);
+    if (!Number.isSafeInteger(parsedWidth) || parsedWidth < 20) {
+      writeErr(io, `Invalid --width "${values.width}". Expected an integer >= 20.\n`);
+      return 1;
+    }
+    width = parsedWidth;
+  }
+
+  let staleTtlMs: number | undefined;
+  if (values["ttl-ms"] !== undefined) {
+    const parsedTtl = Number.parseInt(values["ttl-ms"].trim(), 10);
+    if (!Number.isSafeInteger(parsedTtl) || parsedTtl < 0) {
+      writeErr(io, `Invalid --ttl-ms "${values["ttl-ms"]}". Expected a non-negative integer.\n`);
+      return 1;
+    }
+    staleTtlMs = parsedTtl;
+  }
+
+  const platform = values.platform?.trim() as NodeJS.Platform | undefined;
+  const noColorEnv = env.NO_COLOR !== undefined && env.NO_COLOR !== "";
+  const color = values.color === true && !values["no-color"] && !noColorEnv;
+
+  let stdinText = io.stdinText;
+  if (stdinText === undefined && !process.stdin.isTTY) {
+    stdinText = await readStdinTextSafely(150);
+  }
+
+  const paths = resolveTabPaths(undefined, env);
+  const { buildStatuslineReport } = await loadStatuslineModule();
+  const report = buildStatuslineReport({
+    stdinText,
+    cwd: values.cwd ? resolve(values.cwd) : undefined,
+    sessionId: values.session?.trim() || undefined,
+    agent,
+    width,
+    color,
+    staleTtlMs,
+    platform,
+    paths,
+    env,
+  });
+
+  if (values.json) {
+    printJson(io, report);
+  } else {
+    writeOut(io, `${report.text}\n`);
+  }
+  return 0;
+}
+
 /**
  * Programmatic CLI entrypoint for in-process testing and direct execution.
  * Returns numeric process exit code without calling `process.exit()`.
@@ -2055,6 +2248,8 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
         return await cmdSoul(rest, io, env);
       case "clip":
         return await cmdClip(rest, io, env);
+      case "statusline":
+        return await cmdStatusline(rest, io, env);
       case "history":
         return await cmdHistory(rest, io, env);
       case "metrics":

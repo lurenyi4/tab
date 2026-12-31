@@ -23,6 +23,7 @@ import { getClaudeConfigDir } from "./transcript.ts";
 
 export const CLAUDE_STOP_HOOK_ARGS = ["hook", "claude", "stop"] as const;
 export const CLAUDE_PRETOOL_HOOK_ARGS = ["hook", "claude", "pretool-guard"] as const;
+export const CLAUDE_STATUSLINE_ARGS = ["statusline"] as const;
 
 export interface ClaudeInstallerOptions {
   claudeConfigDir?: string;
@@ -68,6 +69,14 @@ export function isTabClaudeHookCommand(command: unknown, kind: "stop" | "pretool
   if (typeof command !== "string") return false;
   const suffix = kind === "stop" ? "hook claude stop" : "hook claude pretool-guard";
   return command.includes(suffix);
+}
+
+/** Detect whether a Claude Code `statusLine.command` entry is owned by `tab`. */
+export function isTabClaudeStatusLineCommand(command: unknown): boolean {
+  if (typeof command !== "string") return false;
+  return /\btab\b[^\n]*\bstatusline\b|dist[/\\]cli[/\\]index\.js["']?\s+statusline\b|src[/\\]cli[/\\]index\.ts["']?\s+statusline\b/i.test(
+    command,
+  );
 }
 
 /** Resolve the target Claude Code `settings.json` path for a given scope. */
@@ -158,30 +167,45 @@ function hasTabHandlerInEventList(eventGroups: unknown, kind: "stop" | "pretool"
   return false;
 }
 
-/** Check whether `tab`'s Stop and PreToolUse hooks are installed in a `settings.json` file. */
+/** Check whether `tab`'s Stop, PreToolUse, and statusLine entries are installed in a `settings.json` file. */
 export function inspectClaudeSettingsHooks(filePath: string): {
   exists: boolean;
   hasStopHook: boolean;
   hasPreToolGuard: boolean;
+  hasStatusLine: boolean;
+  hasCustomStatusLine: boolean;
   parseError?: string;
 } {
   const loaded = readSettingsObject(filePath);
   if (!loaded.exists) {
-    return { exists: false, hasStopHook: false, hasPreToolGuard: false };
+    return {
+      exists: false,
+      hasStopHook: false,
+      hasPreToolGuard: false,
+      hasStatusLine: false,
+      hasCustomStatusLine: false,
+    };
   }
   if (loaded.parseError) {
     return {
       exists: true,
       hasStopHook: false,
       hasPreToolGuard: false,
+      hasStatusLine: false,
+      hasCustomStatusLine: false,
       parseError: loaded.parseError,
     };
   }
   const hooks = isRecord(loaded.data.hooks) ? loaded.data.hooks : {};
+  const statusLine = isRecord(loaded.data.statusLine) ? loaded.data.statusLine : null;
+  const hasStatusLine = Boolean(statusLine && isTabClaudeStatusLineCommand(statusLine.command));
+  const hasCustomStatusLine = Boolean(statusLine && !hasStatusLine);
   return {
     exists: true,
     hasStopHook: hasTabHandlerInEventList(hooks.Stop, "stop"),
     hasPreToolGuard: hasTabHandlerInEventList(hooks.PreToolUse, "pretool"),
+    hasStatusLine,
+    hasCustomStatusLine,
   };
 }
 
@@ -189,9 +213,10 @@ function buildDesiredSettings(
   existing: Record<string, unknown>,
   options: HookInstallOptions,
   installerOptions: ClaudeInstallerOptions,
-): Record<string, unknown> {
+): { desired: Record<string, unknown>; manualSteps: string[] } {
   const next: Record<string, unknown> = structuredClone(existing);
   const existingHooks = isRecord(next.hooks) ? { ...next.hooks } : {};
+  const manualSteps: string[] = [];
 
   // 1. Stop hook (V1 non-blocking `async: true` by default; synchronous when V2 enabled)
   const syncStop = options.syncStop ?? installerOptions.syncStop ?? false;
@@ -226,11 +251,36 @@ function buildDesiredSettings(
   ];
 
   next.hooks = existingHooks;
-  return next;
+
+  // 3. Claude Code `statusLine` integration (safe by default: never clobbers custom user statusLine)
+  const statuslineMode = options.installStatusline ?? true;
+  if (statuslineMode !== false) {
+    const existingStatusLine = isRecord(next.statusLine) ? next.statusLine : null;
+    const isExistingCustom =
+      existingStatusLine !== null && !isTabClaudeStatusLineCommand(existingStatusLine.command);
+
+    if (isExistingCustom && statuslineMode !== "force") {
+      manualSteps.push(
+        "Preserved existing custom Claude Code `statusLine` in settings.json. Re-run with `tab install claude --force-statusline` to replace it, or pipe stdin into `tab statusline` from your existing statusLine command.",
+      );
+    } else {
+      next.statusLine = {
+        type: "command",
+        command: buildClaudeHookCommand(options.tabBinPath, CLAUDE_STATUSLINE_ARGS),
+      };
+    }
+  }
+
+  return { desired: next, manualSteps };
 }
 
 function buildUninstalledSettings(existing: Record<string, unknown>): Record<string, unknown> {
   const next: Record<string, unknown> = structuredClone(existing);
+
+  if (isRecord(next.statusLine) && isTabClaudeStatusLineCommand(next.statusLine.command)) {
+    delete next.statusLine;
+  }
+
   if (!isRecord(next.hooks)) return next;
 
   const hooks: Record<string, unknown> = { ...next.hooks };
@@ -290,7 +340,7 @@ export function planClaudeHookInstall(
     };
   }
 
-  const desired = buildDesiredSettings(loaded.data, options, installerOptions);
+  const { desired, manualSteps } = buildDesiredSettings(loaded.data, options, installerOptions);
   const desiredJson = serializeSettings(desired);
   const currentCanonical = loaded.exists ? serializeSettings(loaded.data) : null;
 
@@ -308,11 +358,12 @@ export function planClaudeHookInstall(
         action,
         description:
           action === "unchanged"
-            ? "Claude Code Stop and PreToolUse guard hooks are already up to date."
-            : "Install Claude Code Stop hook and fail-closed PreToolUse (onFailure: block) guard.",
+            ? "Claude Code Stop hook, PreToolUse guard, and statusLine are already up to date."
+            : "Install Claude Code Stop hook, fail-closed PreToolUse (onFailure: block) guard, and statusLine.",
         preview: desiredJson,
       },
     ],
+    ...(manualSteps.length > 0 ? { manualSteps } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 }

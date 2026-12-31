@@ -807,6 +807,42 @@ export class ClaudeAdapter implements AgentAdapter {
       });
     }
 
+    const userSettingsPath = resolveClaudeSettingsPath("user", cwd, this.installerOptions);
+    const userInspect = inspectClaudeSettingsHooks(userSettingsPath);
+    const projectSettingsPath = cwd
+      ? resolveClaudeSettingsPath("project", cwd, this.installerOptions)
+      : null;
+    const projInspect =
+      projectSettingsPath && projectSettingsPath !== userSettingsPath
+        ? inspectClaudeSettingsHooks(projectSettingsPath)
+        : null;
+    const hasStatusLine = userInspect.hasStatusLine || Boolean(projInspect?.hasStatusLine);
+    const hasCustomStatusLine =
+      !hasStatusLine && (userInspect.hasCustomStatusLine || Boolean(projInspect?.hasCustomStatusLine));
+
+    if (hasStatusLine) {
+      checks.push({
+        name: "statusline_installed",
+        status: "ok",
+        message: "Claude Code `statusLine` is wired to `tab statusline` (shows KV cache hit rate, next-input preview & clipboard paste hint).",
+      });
+    } else if (hasCustomStatusLine) {
+      checks.push({
+        name: "statusline_installed",
+        status: "info",
+        message: "Custom user `statusLine` detected in settings.json and preserved.",
+        remediation:
+          "Run `tab install claude --force-statusline` to replace it with `tab statusline`, or call `tab statusline` from your existing statusLine script.",
+      });
+    } else {
+      checks.push({
+        name: "statusline_installed",
+        status: "info",
+        message: "Claude Code `statusLine` is not wired to `tab statusline`.",
+        remediation: "Run `tab install claude` to enable the statusline with KV cache hit rate and clipboard paste hint.",
+      });
+    }
+
     checks.push({
       name: "kv_cache_caveat",
       status: "info",

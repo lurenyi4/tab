@@ -88,6 +88,11 @@ import {
   parseBranchPredictionResponse,
   type ParsedPrediction,
 } from "./parser.ts";
+import {
+  formatPiStatusline,
+  recordStatuslineSnapshot,
+  type StatuslinePredictionSnapshot,
+} from "../statusline/index.ts";
 
 export interface TabOrchestratorOptions {
   registry: AdapterRegistry;
@@ -854,6 +859,39 @@ export class TabOrchestrator {
           createdAt,
         };
         this.predictionStore.savePrediction(staleRecord);
+        recordStatuslineSnapshot(this.paths, {
+          predictionId,
+          agent: session.agent,
+          sessionId: session.sessionId,
+          projectKey: session.projectKey,
+          projectRoot: session.projectRoot,
+          cwd: session.cwd,
+          decision: "ABSTAIN",
+          deliveryStatus: "stale",
+          suggestion: null,
+          kind: null,
+          confidence: 0,
+          model: staleRecord.model,
+          provider: staleRecord.provider,
+          cacheMetrics: {
+            status: effectiveCacheMetrics.status,
+            hitRate: effectiveCacheMetrics.hitRate,
+            inputTokens: effectiveCacheMetrics.inputTokens,
+            cachedInputTokens: effectiveCacheMetrics.cachedInputTokens,
+            cacheCreationInputTokens: effectiveCacheMetrics.cacheCreationInputTokens,
+            outputTokens: effectiveCacheMetrics.outputTokens,
+            latencyMs: effectiveCacheMetrics.latencyMs,
+            prefixConsistent: effectiveCacheMetrics.prefixConsistent,
+          },
+          clipboard: {
+            written: false,
+            status: "skipped_disabled",
+            reason: "Discarded stale prediction",
+          },
+          stale: true,
+          createdAt,
+          updatedAt: createdAt,
+        });
 
         return {
           outcomeStatus: "discarded_stale",
@@ -1096,6 +1134,45 @@ export class TabOrchestrator {
       };
       this.predictionStore.savePrediction(record);
 
+      const clipboardWritten = clipboardResult?.status === "written";
+      const statusSnapshot: StatuslinePredictionSnapshot = {
+        predictionId: record.id,
+        agent: session.agent,
+        sessionId: session.sessionId,
+        projectKey: session.projectKey,
+        projectRoot: session.projectRoot,
+        cwd: session.cwd,
+        decision: record.decision,
+        deliveryStatus: record.deliveryStatus,
+        suggestion: record.suggestion,
+        kind: record.kind,
+        confidence: record.confidence,
+        model: record.model,
+        provider: record.provider,
+        cacheMetrics: {
+          status: record.cacheMetrics.status,
+          hitRate: record.cacheMetrics.hitRate,
+          inputTokens: record.cacheMetrics.inputTokens,
+          cachedInputTokens: record.cacheMetrics.cachedInputTokens,
+          cacheCreationInputTokens: record.cacheMetrics.cacheCreationInputTokens,
+          outputTokens: record.cacheMetrics.outputTokens,
+          latencyMs: record.cacheMetrics.latencyMs,
+          prefixConsistent: record.cacheMetrics.prefixConsistent,
+        },
+        clipboard: {
+          written: clipboardWritten,
+          status: clipboardResult?.clipboardStatus ?? "skipped_disabled",
+          ...(clipboardResult?.status ? { managerStatus: clipboardResult.status } : {}),
+          ...(clipboardResult?.backend ? { backend: clipboardResult.backend } : {}),
+          ...(clipboardResult?.reason ? { reason: clipboardResult.reason } : {}),
+          ...(clipboardWritten ? { writtenAt: createdAt } : {}),
+        },
+        stale: record.stale,
+        createdAt: record.createdAt,
+        updatedAt: createdAt,
+      };
+      recordStatuslineSnapshot(this.paths, statusSnapshot);
+
       return {
         outcomeStatus,
         deliveryStatus,
@@ -1178,15 +1255,43 @@ export function createPiRuntimeDeps(
         signal: handle.mutationController.signal,
       });
 
-      if (
-        result.prediction?.decision === "SUGGEST" &&
-        result.prediction.suggestion &&
-        handle.ctx.ui?.setStatus
-      ) {
-        const deliveryTag =
-          result.clipboardResult?.status === "written" ? "copied" : "queued";
-        const preview = result.prediction.suggestion.slice(0, 60);
-        handle.ctx.ui.setStatus("tab-intent", `tab (${deliveryTag}): ${preview}`);
+      if (result.record && handle.ctx.ui?.setStatus) {
+        const clipboardWritten = result.clipboardResult?.status === "written";
+        const piSnapshot: StatuslinePredictionSnapshot = {
+          predictionId: result.record.id,
+          agent: result.record.agent,
+          sessionId: result.record.sessionId,
+          projectKey: result.record.projectKey,
+          decision: result.record.decision,
+          deliveryStatus: result.record.deliveryStatus,
+          suggestion: result.record.suggestion,
+          kind: result.record.kind,
+          confidence: result.record.confidence,
+          model: result.record.model,
+          provider: result.record.provider,
+          cacheMetrics: {
+            status: result.record.cacheMetrics.status,
+            hitRate: result.record.cacheMetrics.hitRate,
+            inputTokens: result.record.cacheMetrics.inputTokens,
+            cachedInputTokens: result.record.cacheMetrics.cachedInputTokens,
+            cacheCreationInputTokens: result.record.cacheMetrics.cacheCreationInputTokens,
+            outputTokens: result.record.cacheMetrics.outputTokens,
+            latencyMs: result.record.cacheMetrics.latencyMs,
+            prefixConsistent: result.record.cacheMetrics.prefixConsistent,
+          },
+          clipboard: {
+            written: clipboardWritten,
+            status: result.clipboardResult?.clipboardStatus ?? "skipped_disabled",
+            ...(result.clipboardResult?.status ? { managerStatus: result.clipboardResult.status } : {}),
+            ...(result.clipboardResult?.backend ? { backend: result.clipboardResult.backend } : {}),
+            ...(result.clipboardResult?.reason ? { reason: result.clipboardResult.reason } : {}),
+            ...(clipboardWritten ? { writtenAt: result.record.createdAt } : {}),
+          },
+          stale: result.stale,
+          createdAt: result.record.createdAt,
+          updatedAt: result.record.createdAt,
+        };
+        handle.ctx.ui.setStatus("tab-intent", formatPiStatusline(piSnapshot));
       }
 
       if (options.onResult) {

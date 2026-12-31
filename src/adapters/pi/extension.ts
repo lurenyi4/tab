@@ -1138,15 +1138,17 @@ export default function tabPiExtension(
   });
 
   // 3. Cancel active prediction immediately on any user input, new run, or session mutation.
-  pi.on("input", () => {
+  pi.on("input", (_event, ctx) => {
     abortActivePrediction();
     lastV2EvaluatedLeafId = null;
+    ctx.ui?.setStatus?.("tab-intent", undefined);
     return undefined;
   });
 
-  pi.on("agent_start", () => {
+  pi.on("agent_start", (_event, ctx) => {
     abortActivePrediction();
     lastV2EvaluatedLeafId = null;
+    ctx.ui?.setStatus?.("tab-intent", undefined);
     return undefined;
   });
 
@@ -1157,8 +1159,9 @@ export default function tabPiExtension(
     "session_before_compact",
     "model_select",
   ]) {
-    pi.on(resetEvent, () => {
+    pi.on(resetEvent, (_event, ctx) => {
       resetSessionSnapshot();
+      ctx.ui?.setStatus?.("tab-intent", undefined);
       return undefined;
     });
   }
