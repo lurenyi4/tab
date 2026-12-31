@@ -17,8 +17,10 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { resolve } from "node:path";
 import type { CacheMetrics, CacheVerificationStatus, SessionRef } from "../../core/index.ts";
+import { quoteWindowsCmdArg } from "../../core/index.ts";
 import {
   TAB_PREDICT_BRANCH_ENV,
   TAB_PREDICT_BRANCH_VALUE,
@@ -74,6 +76,8 @@ export const CLAUDE_CAPABILITIES: AdapterCapabilities = {
 export interface ClaudeCommandRunParams {
   binary: string;
   args: string[];
+  /** Optional text written to the child's stdin (Windows: prompt delivery via `claude -p` stdin pipe). */
+  stdin?: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
   timeoutMs: number;
@@ -161,6 +165,51 @@ function signalProcessGroupSafe(
 }
 
 /**
+ * Spawn a command, handling Windows shim resolution. Node's `spawn` cannot
+ * resolve extensionless PATH names (e.g. `claude` -> `claude.cmd`) and
+ * `CreateProcess` rejects `.cmd`/`.bat` targets directly (EINVAL), so on win32
+ * the name is resolved with PATHEXT-aware `where` and batch shims are wrapped
+ * in `cmd.exe /d /s /c`. POSIX spawns pass through unchanged.
+ */
+function spawnCommandCompat(
+  binary: string,
+  args: readonly string[],
+  options: { cwd?: string; env?: NodeJS.ProcessEnv; detached: boolean; stdio: ("ignore" | "pipe" | "inherit")[] },
+): ChildProcessWithoutNullStreams {
+  if (process.platform !== "win32") {
+    return spawn(binary, args as string[], options) as ChildProcessWithoutNullStreams;
+  }
+  let target = binary;
+  if (!/\.[A-Za-z0-9]{1,8}$/.test(binary)) {
+    try {
+      const located = execFileSync("where", [binary], {
+        env: options.env,
+        encoding: "utf8",
+        timeout: 3000,
+        stdio: ["ignore", "pipe", "ignore"],
+      })
+        .split(/\r?\n/)[0]
+        ?.trim();
+      if (located) target = located;
+    } catch {
+      // Keep the original name: spawn will surface ENOENT as before.
+    }
+  }
+  if (/\.(cmd|bat)$/i.test(target)) {
+    // Node's default Windows arg serialization escapes inner quotes with
+    // backslashes which cmd.exe misparses, so pass a verbatim command line:
+    // outer quote pair (stripped by /s) + always-quoted shim path + cmd-quoted args.
+    const shim = `"${target.replace(/"/g, "\\\"")}"`;
+    const commandLine = [shim, ...args.map((a) => quoteWindowsCmdArg(String(a)))].join(" ");
+    return spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", `"${commandLine}"`], {
+      ...options,
+      windowsVerbatimArguments: true,
+    }) as ChildProcessWithoutNullStreams;
+  }
+  return spawn(target, args as string[], options) as ChildProcessWithoutNullStreams;
+}
+
+/**
  * Default subprocess runner executing the user's `claude` binary with process-group
  * isolation so `AbortSignal` / timeouts clean up child trees reliably.
  */
@@ -179,12 +228,17 @@ export async function defaultClaudeCommandRunner(
       return;
     }
 
-    const child = spawn(params.binary, params.args, {
+    const hasStdin = params.stdin !== undefined;
+    const child = spawnCommandCompat(params.binary, params.args, {
       cwd: params.cwd,
       env: params.env,
       detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
     });
+    if (hasStdin) {
+      child.stdin?.write(params.stdin as string);
+      child.stdin?.end();
+    }
 
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
@@ -958,17 +1012,26 @@ export class ClaudeAdapter implements AgentAdapter {
       ...this.env,
       [TAB_PREDICT_BRANCH_ENV]: TAB_PREDICT_BRANCH_VALUE,
     };
+    const runParams: ClaudeCommandRunParams = {
+      binary: this.claudeBinary,
+      args,
+      cwd: request.session.cwd,
+      env: childEnv,
+      timeoutMs: request.timeoutMs,
+      ...(request.signal ? { signal: request.signal } : {}),
+    };
+    // On Windows the `claude` CLI is a `.cmd` shim: the `/c` command line is
+    // parsed once by cmd and the batch `%*` expansion is parsed a second time,
+    // which corrupts prompts containing embedded double quotes or pipes.
+    // Pipe the prompt via stdin instead (`claude -p` reads stdin when no
+    // prompt argument is given).
+    if (process.platform === "win32" && runParams.args.length > 0) {
+      runParams.stdin = runParams.args.pop() as string;
+    }
 
     let runResult: ClaudeCommandRunResult;
     try {
-      runResult = await this.commandRunner({
-        binary: this.claudeBinary,
-        args,
-        cwd: request.session.cwd,
-        env: childEnv,
-        timeoutMs: request.timeoutMs,
-        ...(request.signal ? { signal: request.signal } : {}),
-      });
+      runResult = await this.commandRunner(runParams);
     } catch (err) {
       return {
         rawText: null,

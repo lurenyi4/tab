@@ -148,7 +148,11 @@ export function hasCodexControlSocket(
   socketPath: string,
 ): boolean {
   try {
-    return statSync(socketPath).isSocket();
+    const st = statSync(socketPath);
+    // POSIX reports UDS via isSocket(); on Windows, stat of an existing
+    // named pipe reports as a regular file, so accept file/fifo there.
+    if (st.isSocket()) return true;
+    return process.platform === "win32" && (st.isFile() || st.isFIFO());
   } catch {
     return false;
   }
