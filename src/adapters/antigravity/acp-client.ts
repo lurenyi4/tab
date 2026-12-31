@@ -19,8 +19,13 @@
  *   whenever `cachedReadTokens` is absent, and annotates upstream `#2498` when 0.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
-import type { CacheMetrics, CacheVerificationStatus } from "../../core/index.ts";
+import type { ChildProcess } from "node:child_process";
+import {
+  spawnCrossPlatform,
+  terminateProcessTreeCrossPlatform,
+  type CacheMetrics,
+  type CacheVerificationStatus,
+} from "../../core/index.ts";
 import {
   TAB_PREDICT_BRANCH_ENV,
   TAB_PREDICT_BRANCH_VALUE,
@@ -101,7 +106,7 @@ function asFiniteNumber(value: unknown): number | null {
 }
 
 function defaultSpawnAcp(params: AcpProcessLaunchParams): ChildProcess {
-  return spawn(params.binary, params.args, {
+  return spawnCrossPlatform(params.binary, params.args, {
     cwd: params.cwd,
     env: params.env,
     detached: process.platform !== "win32",
@@ -114,7 +119,11 @@ function terminateChildProcessTree(child: ChildProcess): void {
     return;
   }
   const pid = child.pid;
-  if (process.platform !== "win32" && typeof pid === "number" && pid > 1) {
+  if (process.platform === "win32") {
+    terminateProcessTreeCrossPlatform(pid, "SIGTERM", (sig) => child.kill(sig));
+    return;
+  }
+  if (typeof pid === "number" && pid > 1) {
     try {
       process.kill(-pid, "SIGTERM");
     } catch {

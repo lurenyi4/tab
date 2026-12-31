@@ -18,9 +18,13 @@
  *   `verified_miss` with `#2498` note when `0`) and applies a context-size cost guardrail.
  */
 
-import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
-import { DEFAULT_PREDICTION_CONFIG, type SessionRef } from "../../core/index.ts";
+import {
+  DEFAULT_PREDICTION_CONFIG,
+  execFileSyncCrossPlatform,
+  resolveCommandPath,
+  type SessionRef,
+} from "../../core/index.ts";
 import {
   isPredictionBranchProcess,
   type AdapterCapabilities,
@@ -129,39 +133,29 @@ function asFiniteNumber(value: unknown): number | undefined {
 }
 
 function defaultProbeAgyBinary(binary: string, env: NodeJS.ProcessEnv): AntigravityBinaryProbe {
+  const located = resolveCommandPath(binary, env, { timeoutMs: 3000 });
+  if (!located) {
+    return { found: false };
+  }
+
+  let version: string | undefined;
   try {
-    const locateCmd = process.platform === "win32" ? "where" : "which";
-    const located = execFileSync(locateCmd, [binary], {
+    const versionOut = execFileSyncCrossPlatform(located, ["--version"], {
       env,
       encoding: "utf8",
       timeout: 3000,
       stdio: ["ignore", "pipe", "ignore"],
-    })
-      .split(/\r?\n/)[0]
-      ?.trim();
-
-    const binaryPath = located || binary;
-    let version: string | undefined;
-    try {
-      const versionOut = execFileSync(binaryPath, ["--version"], {
-        env,
-        encoding: "utf8",
-        timeout: 3000,
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-      const match = /(\d+\.\d+\.\d+)/.exec(versionOut);
-      version = match?.[1] ?? (versionOut || undefined);
-    } catch {
-      // Binary found even if --version timed out
-    }
-    return {
-      found: true,
-      binaryPath,
-      ...(version ? { version } : {}),
-    };
+    }).trim();
+    const match = /(\d+\.\d+\.\d+)/.exec(versionOut);
+    version = match?.[1] ?? (versionOut || undefined);
   } catch {
-    return { found: false };
+    // Binary found even if --version timed out
   }
+  return {
+    found: true,
+    binaryPath: located,
+    ...(version ? { version } : {}),
+  };
 }
 
 function compareSemver(a: string, b: string): number {
@@ -537,7 +531,7 @@ export class AntigravityAdapter implements AgentAdapter {
     if (!this.cleanupForkedConversation) return undefined;
     return (forkedSessionId: string) => {
       try {
-        execFileSync(this.agyBinary, ["conversations", "clean", forkedSessionId, "--yes"], {
+        execFileSyncCrossPlatform(this.agyBinary, ["conversations", "clean", forkedSessionId, "--yes"], {
           env: this.env,
           timeout: 5000,
           stdio: "ignore",

@@ -7,10 +7,13 @@
  * KV-Cache-preserving, zero-tool-execution predictions.
  */
 
-import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { performance } from "node:perf_hooks";
-import type { SessionRef } from "../../core/index.ts";
+import {
+  execFileSyncCrossPlatform,
+  resolveCommandPath,
+  type SessionRef,
+} from "../../core/index.ts";
 import {
   isPredictionBranchProcess,
   type AdapterCapabilities,
@@ -101,45 +104,25 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function defaultLookupCodexBinary(): CodexBinaryInfo {
+function defaultLookupCodexBinary(env: NodeJS.ProcessEnv): CodexBinaryInfo {
+  const binPath = resolveCommandPath("codex", env, { timeoutMs: 3_000 });
+  if (!binPath) return { found: false };
+  let version: string | undefined;
   try {
-    const cmd = process.platform === "win32" ? "where" : "which";
-    const binPath = execFileSync(cmd, ["codex"], {
+    version = execFileSyncCrossPlatform(binPath, ["--version"], {
+      env,
       encoding: "utf8",
       timeout: 3_000,
       stdio: ["ignore", "pipe", "ignore"],
-    })
-      .split(/\r?\n/)[0]
-      ?.trim();
-    if (!binPath) return { found: false };
-    let version: string | undefined;
-    try {
-      version = execFileSync(binPath, ["--version"], {
-        encoding: "utf8",
-        timeout: 3_000,
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-    } catch {
-      // Version query is best-effort
-    }
-    return { found: true, path: binPath, version };
+    }).trim();
   } catch {
-    return { found: false };
+    // Version query is best-effort
   }
+  return { found: true, path: binPath, version };
 }
 
-function isCommandAvailable(command: string): boolean {
-  try {
-    const cmd = process.platform === "win32" ? "where" : "which";
-    execFileSync(cmd, [command], {
-      encoding: "utf8",
-      timeout: 2_000,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    return true;
-  } catch {
-    return false;
-  }
+function isCommandAvailable(command: string, env: NodeJS.ProcessEnv): boolean {
+  return resolveCommandPath(command, env, { timeoutMs: 2_000 }) !== null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -194,7 +177,9 @@ export class CodexAdapter implements AgentAdapter {
   }
 
   async detect(cwd?: string): Promise<InstallStatus> {
-    const bin = (this.options.lookupBinary ?? defaultLookupCodexBinary)();
+    const bin = this.options.lookupBinary
+      ? this.options.lookupBinary()
+      : defaultLookupCodexBinary(this.getEnv());
     const userHooksPath = resolveCodexHooksFilePath(
       { scope: "user" },
       { codexHome: this.getCodexHome(), env: this.getEnv() },
@@ -281,7 +266,7 @@ export class CodexAdapter implements AgentAdapter {
           },
     );
 
-    const zstdAvailable = isCommandAvailable("zstd");
+    const zstdAvailable = isCommandAvailable("zstd", this.getEnv());
     checks.push(
       zstdAvailable
         ? {
