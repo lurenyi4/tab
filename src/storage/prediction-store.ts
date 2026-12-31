@@ -1659,73 +1659,90 @@ export class PredictionStore {
       ...e,
       excerpt: e.excerpt ? redactSecrets(e.excerpt) : undefined,
     }));
-    const existing = this.db.get<{
-      id: string;
-      created_at: string;
-    }>(
-      `SELECT id, created_at FROM project_preferences WHERE project_key = ? AND preference_key = ?`,
-      [input.projectKey, input.preferenceKey],
-    );
+    const evidenceJson = JSON.stringify(safeEvidence);
 
-    const id = existing?.id ?? `pp_${randomUUID().slice(0, 12)}`;
-    const createdAt = existing?.created_at ?? now;
+    return this.db.transaction(() => {
+      const existing = this.db.get<{
+        id: string;
+        created_at: string;
+      }>(
+        `SELECT id, created_at FROM project_preferences WHERE project_key = ? AND preference_key = ?`,
+        [input.projectKey, input.preferenceKey],
+      );
 
-    this.db.run(
-      `INSERT INTO project_preferences (
-        id, project_key, preference_key, judgment, action,
-        evidence_count, evidence_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(project_key, preference_key) DO UPDATE SET
-        judgment = excluded.judgment,
-        action = excluded.action,
-        evidence_count = excluded.evidence_count,
-        evidence_json = excluded.evidence_json,
-        updated_at = excluded.updated_at`,
-      [
+      const id = existing?.id ?? `pp_${randomUUID().slice(0, 12)}`;
+      const createdAt = existing?.created_at ?? now;
+
+      this.db.run(
+        `INSERT INTO project_preferences (
+          id, project_key, preference_key, judgment, action,
+          evidence_count, evidence_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_key, preference_key) DO UPDATE SET
+          judgment = excluded.judgment,
+          action = excluded.action,
+          evidence_count = excluded.evidence_count,
+          evidence_json = excluded.evidence_json,
+          updated_at = excluded.updated_at`,
+        [
+          id,
+          input.projectKey,
+          input.preferenceKey,
+          safeJudgment,
+          safeAction,
+          safeEvidence.length,
+          evidenceJson,
+          createdAt,
+          now,
+        ],
+      );
+
+      this.db.run(
+        `INSERT INTO project_preference_revisions (
+          preference_id, project_key, preference_key, judgment, action,
+          evidence_count, evidence_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          input.projectKey,
+          input.preferenceKey,
+          safeJudgment,
+          safeAction,
+          safeEvidence.length,
+          evidenceJson,
+          createdAt,
+          now,
+        ],
+      );
+
+      return {
         id,
-        input.projectKey,
-        input.preferenceKey,
-        safeJudgment,
-        safeAction,
-        safeEvidence.length,
-        JSON.stringify(safeEvidence),
+        projectKey: input.projectKey,
+        preferenceKey: input.preferenceKey,
+        judgment: safeJudgment,
+        action: safeAction,
+        evidenceCount: safeEvidence.length,
+        evidence: safeEvidence,
         createdAt,
-        now,
-      ],
-    );
-
-    return {
-      id,
-      projectKey: input.projectKey,
-      preferenceKey: input.preferenceKey,
-      judgment: safeJudgment,
-      action: safeAction,
-      evidenceCount: safeEvidence.length,
-      evidence: safeEvidence,
-      createdAt,
-      updatedAt: now,
-    };
+        updatedAt: now,
+      };
+    });
   }
 
   /**
    * Strictly project-scoped learned preferences (`WHERE project_key = ?`).
-   * Supports `beforeTimestamp` for leak-free historical offline replay.
+   * Supports point-in-time `asOf` (inclusive `<=`) and `beforeTimestamp`
+   * (exclusive `<`) reconstruction from append-only `project_preference_revisions`
+   * so offline replay never leaks future preference updates.
    */
   listProjectPreferences(
     projectKey: string,
-    options: { beforeTimestamp?: string; limit?: number } = {},
+    options: { asOf?: string; beforeTimestamp?: string; limit?: number } = {},
   ): ProjectPreferenceRecord[] {
     const limit = Math.max(1, Math.min(50, options.limit ?? 8));
-    const where: string[] = ["project_key = ?"];
-    const params: Array<string | number> = [projectKey];
+    const hasTemporalScope = Boolean(options.asOf || options.beforeTimestamp);
 
-    if (options.beforeTimestamp) {
-      where.push("created_at < ?");
-      params.push(options.beforeTimestamp);
-    }
-    params.push(limit);
-
-    const rows = this.db.all<{
+    type RawProjectPrefRow = {
       id: string;
       project_key: string;
       preference_key: string;
@@ -1735,13 +1752,66 @@ export class PredictionStore {
       evidence_json: string;
       created_at: string;
       updated_at: string;
-    }>(
-      `SELECT * FROM project_preferences
-       WHERE ${where.join(" AND ")}
-       ORDER BY evidence_count DESC, updated_at DESC
-       LIMIT ?`,
-      params,
-    );
+    };
+
+    let rows: RawProjectPrefRow[];
+    if (hasTemporalScope) {
+      const where: string[] = ["project_key = ?"];
+      const params: Array<string | number> = [projectKey];
+      if (options.asOf) {
+        where.push("created_at <= ?", "updated_at <= ?");
+        params.push(options.asOf, options.asOf);
+      }
+      if (options.beforeTimestamp) {
+        where.push("created_at < ?", "updated_at < ?");
+        params.push(options.beforeTimestamp, options.beforeTimestamp);
+      }
+      params.push(limit);
+
+      rows = this.db.all<RawProjectPrefRow>(
+        `WITH ranked AS (
+           SELECT
+             preference_id AS id,
+             project_key,
+             preference_key,
+             judgment,
+             action,
+             evidence_count,
+             evidence_json,
+             created_at,
+             updated_at,
+             ROW_NUMBER() OVER (
+               PARTITION BY preference_key
+               ORDER BY updated_at DESC, revision DESC
+             ) AS rn
+           FROM project_preference_revisions
+           WHERE ${where.join(" AND ")}
+         )
+         SELECT
+           id, project_key, preference_key, judgment, action,
+           evidence_count, evidence_json, created_at, updated_at
+         FROM ranked
+         WHERE rn = 1
+         ORDER BY evidence_count DESC, updated_at DESC
+         LIMIT ?`,
+        params,
+      );
+    } else {
+      rows = this.db.all<RawProjectPrefRow>(
+        `SELECT * FROM project_preferences
+         WHERE project_key = ?
+         ORDER BY evidence_count DESC, updated_at DESC
+         LIMIT ?`,
+        [projectKey, limit],
+      );
+    }
+
+    const isEvidenceWithinScope = (ev: EvidenceRef): boolean => {
+      if (!ev.timestamp) return true;
+      if (options.asOf && ev.timestamp > options.asOf) return false;
+      if (options.beforeTimestamp && ev.timestamp >= options.beforeTimestamp) return false;
+      return true;
+    };
 
     return rows.map((r) => {
       let evidence: EvidenceRef[] = [];
@@ -1751,14 +1821,21 @@ export class PredictionStore {
       } catch {
         evidence = [];
       }
+      const scopedEvidence = hasTemporalScope
+        ? evidence.filter(isEvidenceWithinScope)
+        : evidence;
+      const evidenceCount =
+        hasTemporalScope && evidence.length > 0
+          ? scopedEvidence.length
+          : Number(r.evidence_count);
       return {
         id: r.id,
         projectKey: r.project_key,
         preferenceKey: r.preference_key,
         judgment: r.judgment,
         action: r.action,
-        evidenceCount: Number(r.evidence_count),
-        evidence,
+        evidenceCount,
+        evidence: scopedEvidence,
         createdAt: r.created_at,
         updatedAt: r.updated_at,
       };

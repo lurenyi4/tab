@@ -220,7 +220,7 @@ export async function handleStopHookCommand(
 
     // Validate host stop event before spawning a worker or opening SQLite
     const stopEvent = adapter.parseStopEvent(parsedPayload);
-    if (!stopEvent) {
+    if (!stopEvent || stopEvent.isSubagent || stopEvent.hasBackgroundWork) {
       return {
         exitCode: 0,
         stdout: "{}",
@@ -430,7 +430,7 @@ export async function handleHookWorkerCommand(
     }
 
     const stopEvent = adapter.parseStopEvent(parsedPayload);
-    if (!stopEvent) {
+    if (!stopEvent || stopEvent.isSubagent || stopEvent.hasBackgroundWork) {
       return { exitCode: 0, skippedReason: "stop_event_filtered" };
     }
 

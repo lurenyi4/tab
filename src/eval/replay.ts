@@ -511,7 +511,7 @@ export async function runOfflineReplay(
         // 3. Temporal leak-free project-scoped learned preferences (strictly < turnTimestamp)
         const projectPreferences = options.predictionStore
           ? options.predictionStore.listProjectPreferences(sample.projectKey, {
-              beforeTimestamp: sample.turnTimestamp,
+              asOf: strictAsOf,
               limit: 6,
             })
           : [];
@@ -519,8 +519,22 @@ export async function runOfflineReplay(
           assertStrictlyEarlierTimestamp(
             pref.createdAt,
             sample.turnTimestamp,
-            `project_preference ${pref.id}`,
+            `project_preference ${pref.id} createdAt`,
           );
+          assertStrictlyEarlierTimestamp(
+            pref.updatedAt,
+            sample.turnTimestamp,
+            `project_preference ${pref.id} updatedAt`,
+          );
+          for (const ev of pref.evidence) {
+            if (ev.timestamp) {
+              assertStrictlyEarlierTimestamp(
+                ev.timestamp,
+                sample.turnTimestamp,
+                `project_preference ${pref.id} evidence`,
+              );
+            }
+          }
           if (pref.projectKey !== sample.projectKey) {
             throw new Error(
               `Cross-project leakage detected in project_preferences: expected ${sample.projectKey}, got ${pref.projectKey}`,
@@ -709,7 +723,7 @@ export async function runOfflineReplay(
   }
 
   const notes: string[] = [
-    "Strict temporal leak-free guard verified: all retrieved project history messages and SOUL.md rules satisfy timestamp < turnTimestamp.",
+    "Strict temporal leak-free guard verified: all retrieved project history messages, SOUL.md rules, and project_preferences revisions satisfy timestamp < turnTimestamp.",
   ];
   if (runnerMode === "offline_heuristic_simulator") {
     notes.push(
