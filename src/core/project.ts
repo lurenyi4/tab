@@ -42,7 +42,7 @@ export interface CollectProjectStateOptions {
 function safeRealpath(targetPath: string): string {
   const abs = resolve(targetPath);
   try {
-    return realpathSync(abs);
+    return realpathSync.native(abs);
   } catch {
     return abs;
   }

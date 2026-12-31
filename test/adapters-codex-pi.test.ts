@@ -57,7 +57,8 @@ function mockUdsSocketPath(prefix: string): string {
   if (process.platform === "win32") {
     return join("\\\\?\\pipe", `${prefix}-${process.pid}-${Date.now()}`);
   }
-  return join(tmpdir(), `${prefix}-${Date.now()}.sock`);
+  const baseDir = process.platform === "darwin" ? "/tmp" : tmpdir();
+  return join(baseDir, `${prefix}-${process.pid}-${Date.now()}.sock`);
 }
 
 after(() => {
@@ -264,7 +265,7 @@ describe("CodexAdapter — RFC-6455 WS-over-UDS thread/sample & safety invariant
     const controlDir = join(codexHome, "app-server-control");
     mkdirSync(controlDir, { recursive: true });
     const socketPath =
-      process.platform === "win32"
+      process.platform === "win32" || process.platform === "darwin"
         ? mockUdsSocketPath("tab-codex-home")
         : join(controlDir, "app-server-control.sock");
 
@@ -389,7 +390,7 @@ describe("CodexAdapter — RFC-6455 WS-over-UDS thread/sample & safety invariant
     const controlDir = join(codexHome, "app-server-control");
     mkdirSync(controlDir, { recursive: true });
     const socketPath =
-      process.platform === "win32"
+      process.platform === "win32" || process.platform === "darwin"
         ? mockUdsSocketPath("tab-codex-edge")
         : join(controlDir, "app-server-control.sock");
 

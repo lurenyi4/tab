@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -183,7 +183,7 @@ describe("Windows compatibility P1 regressions", () => {
     });
 
     it("forwards options.env into CodexAdapter and PiAdapter default binary lookups", async () => {
-      const tmp = mkdtempSync(join(tmpdir(), "tab-win-p1-env-"));
+      const tmp = realpathSync.native(mkdtempSync(join(tmpdir(), "tab-win-p1-env-")));
       try {
         const isWin = process.platform === "win32";
         const fakeCodex = join(tmp, isWin ? "codex.cmd" : "codex");
@@ -218,13 +218,19 @@ describe("Windows compatibility P1 regressions", () => {
         const codexAdapter = new CodexAdapter({ codexHome: join(tmp, ".codex"), env: isolatedEnv });
         const codexStatus = await codexAdapter.detect();
         assert.equal(codexStatus.binaryFound, true);
-        assert.equal(codexStatus.binaryPath?.toLowerCase(), fakeCodex.toLowerCase());
+        assert.equal(
+          codexStatus.binaryPath ? realpathSync.native(codexStatus.binaryPath).toLowerCase() : undefined,
+          fakeCodex.toLowerCase(),
+        );
         assert.equal(codexStatus.version, "codex-cli 0.99.1");
 
         const piAdapter = new PiAdapter({ piAgentDir: join(tmp, ".pi"), env: isolatedEnv });
         const piStatus = await piAdapter.detect();
         assert.equal(piStatus.binaryFound, true);
-        assert.equal(piStatus.binaryPath?.toLowerCase(), fakePi.toLowerCase());
+        assert.equal(
+          piStatus.binaryPath ? realpathSync.native(piStatus.binaryPath).toLowerCase() : undefined,
+          fakePi.toLowerCase(),
+        );
         assert.equal(piStatus.version, "pi 1.2.3");
       } finally {
         rmSync(tmp, { recursive: true, force: true });

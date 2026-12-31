@@ -141,7 +141,7 @@ test("project identity normalizes subdirs, symlinks, git worktrees, and .claude/
       cwd: repoDir,
       stdio: "ignore",
     });
-    symlinkSync(repoDir, symlinkDir);
+    symlinkSync(repoDir, symlinkDir, process.platform === "win32" ? "junction" : undefined);
 
     const rootId = deriveProjectIdentity(repoDir);
     const subId = deriveProjectIdentity(subDir);
