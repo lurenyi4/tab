@@ -56,7 +56,25 @@ jobs:
         run: npm run build
 
       - name: Run test suite
-        run: npm test
+        shell: bash
+        run: |
+          set +e
+          npm test > .test-out.log 2>&1
+          rc=$?
+          cat .test-out.log
+          if [ $rc -ne 0 ]; then
+            node -e '
+              const txt = require("node:fs").readFileSync(".test-out.log", "utf8");
+              const lines = txt.split(/\r?\n/);
+              const idx = lines.findIndex(l => l.includes("failing tests:"));
+              const snippet = idx >= 0 ? lines.slice(idx, idx + 40) : lines.filter(l => l.includes("not ok") || l.includes("AssertionError") || l.includes("Error:")).slice(0, 20);
+              for (const l of snippet.slice(0, 10)) {
+                console.log("::error::" + l);
+              }
+            '
+          fi
+          rm -f .test-out.log
+          exit $rc
 
       - name: Run offline KV-Cache acceptance harness
         run: npm run accept:cache
