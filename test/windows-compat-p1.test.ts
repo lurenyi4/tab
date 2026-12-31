@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   buildWindowsCmdInvocation,
   isWindowsBatchFile,
@@ -162,6 +164,48 @@ describe("Windows compatibility P1 regressions", () => {
         [".exe", ".cmd", ".bat"],
       );
     });
+
+    it("matches explicitly requested Windows executable extensions even when omitted from PATHEXT", () => {
+      const resolved = resolveCommandPath(
+        "npm.cmd",
+        { PATHEXT: ".EXE" },
+        {
+          platform: "win32",
+          runLocate: () =>
+            [
+              "",
+              "C:\\Program Files\\nodejs\\npm",
+              "C:\\Program Files\\nodejs\\npm.ps1",
+              "C:\\Program Files\\nodejs\\npm.cmd",
+            ].join("\r\n"),
+        },
+      );
+      assert.equal(resolved, "C:\\Program Files\\nodejs\\npm.cmd");
+
+      const preservedPathOrder = resolveCommandPath(
+        "tool.bat",
+        { PATHEXT: ".EXE" },
+        {
+          platform: "win32",
+          runLocate: () =>
+            [
+              "C:\\first\\tool.bat",
+              "C:\\second\\tool.exe",
+            ].join("\r\n"),
+        },
+      );
+      assert.equal(preservedPathOrder, "C:\\first\\tool.bat");
+
+      const rejectsPs1 = resolveCommandPath(
+        "tool.ps1",
+        { PATHEXT: ".EXE" },
+        {
+          platform: "win32",
+          runLocate: () => "C:\\tools\\tool.ps1\r\n",
+        },
+      );
+      assert.equal(rejectsPs1, null);
+    });
   });
 
   describe("P1-3: Cross-platform wrapper & adapter env forwarding", () => {
@@ -180,6 +224,74 @@ describe("Windows compatibility P1 regressions", () => {
       assert.ok(inv.args[3]!.startsWith('""C:\\Program Files\\npm\\claude.cmd"'));
       assert.ok(inv.args[3]!.includes("--version"));
       assert.ok(inv.args[3]!.includes("^%"));
+
+      const bareSafe = buildWindowsCmdInvocation(
+        "npm.cmd",
+        ["pack", "--pack-destination", "C:\\tmp\\my dir"],
+      );
+      assert.deepEqual(bareSafe.args, [
+        "/d",
+        "/s",
+        "/c",
+        '"npm.cmd pack --pack-destination "C:\\tmp\\my dir""',
+      ]);
+
+      const fullPath = buildWindowsCmdInvocation(
+        "C:\\Program Files\\nodejs\\npm.cmd",
+        ["pack"],
+      );
+      assert.deepEqual(fullPath.args, [
+        "/d",
+        "/s",
+        "/c",
+        '""C:\\Program Files\\nodejs\\npm.cmd" pack"',
+      ]);
+
+      const bareWithSpace = buildWindowsCmdInvocation(
+        "my tool.cmd",
+        ["arg"],
+      );
+      assert.deepEqual(bareWithSpace.args, [
+        "/d",
+        "/s",
+        "/c",
+        '""my tool.cmd" arg"',
+      ]);
+    });
+
+    it("hardens scripts/verify-coldstart.mjs where-output filtering and bare batch quoting", () => {
+      const scriptUrl = pathToFileURL(resolve("scripts/verify-coldstart.mjs")).href;
+      const checkScript = `
+        import assert from "node:assert/strict";
+        import {
+          selectWinBatchFromWhereOutput,
+          buildWinBatchCommandLine,
+        } from ${JSON.stringify(scriptUrl)};
+
+        assert.equal(
+          selectWinBatchFromWhereOutput("\\r\\nC:\\\\Program Files\\\\nodejs\\\\npm\\r\\nC:\\\\Program Files\\\\nodejs\\\\npm.cmd\\r\\n"),
+          "C:\\\\Program Files\\\\nodejs\\\\npm.cmd",
+        );
+        assert.equal(
+          selectWinBatchFromWhereOutput("C:\\\\Program Files\\\\nodejs\\\\npm\\r\\n"),
+          null,
+        );
+        assert.equal(
+          buildWinBatchCommandLine("npm.cmd", ["pack", "--pack-destination", "C:\\\\tmp\\\\my dir"]),
+          'npm.cmd pack --pack-destination "C:\\\\tmp\\\\my dir"',
+        );
+        assert.equal(
+          buildWinBatchCommandLine("C:\\\\Program Files\\\\nodejs\\\\npm.cmd", ["pack"]),
+          '"C:\\\\Program Files\\\\nodejs\\\\npm.cmd" pack',
+        );
+        assert.equal(
+          buildWinBatchCommandLine("my tool.cmd", ["arg"]),
+          '"my tool.cmd" arg',
+        );
+      `;
+      execFileSync(process.execPath, ["--input-type=module", "-e", checkScript], {
+        encoding: "utf8",
+      });
     });
 
     it("forwards options.env into CodexAdapter and PiAdapter default binary lookups", async () => {
