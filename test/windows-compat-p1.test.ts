@@ -198,9 +198,22 @@ describe("Windows compatibility P1 regressions", () => {
           chmodSync(fakePi, 0o755);
         }
 
-        const isolatedEnv: NodeJS.ProcessEnv = isWin
-          ? { ...process.env, PATH: `${tmp};${process.env.PATH ?? ""}`, USERPROFILE: tmp }
-          : { PATH: `${tmp}:/usr/bin:/bin`, HOME: tmp };
+        const isolatedEnv: NodeJS.ProcessEnv = {};
+        if (isWin) {
+          let basePath = "";
+          for (const [k, v] of Object.entries(process.env)) {
+            if (k.toLowerCase() === "path") {
+              if (v) basePath = v;
+              continue;
+            }
+            isolatedEnv[k] = v;
+          }
+          isolatedEnv.PATH = basePath ? `${tmp};${basePath}` : tmp;
+          isolatedEnv.USERPROFILE = tmp;
+        } else {
+          isolatedEnv.PATH = `${tmp}:/usr/bin:/bin`;
+          isolatedEnv.HOME = tmp;
+        }
 
         const codexAdapter = new CodexAdapter({ codexHome: join(tmp, ".codex"), env: isolatedEnv });
         const codexStatus = await codexAdapter.detect();

@@ -1876,21 +1876,29 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
       writeFileSync(fakeClaudePath, fakeClaudeScript, { mode: 0o755 });
     }
 
-    // Fake `xclip` binary that records stdin to clipLogPath and exits 0 cleanly
-    const fakeXclipPath = join(fakeBinDir, "xclip");
-    writeFileSync(
-      fakeXclipPath,
-      `#!/bin/sh\ncat >> ${JSON.stringify(clipLogPath)}\nprintf '\\n' >> ${JSON.stringify(clipLogPath)}\nexit 0\n`,
-      { mode: 0o755 },
-    );
+    // Fake clipboard binary (`pbcopy` on macOS, `xclip` on Linux) that records stdin to clipLogPath and exits 0 cleanly
+    if (process.platform !== "win32") {
+      const fakeClipBin = join(fakeBinDir, process.platform === "darwin" ? "pbcopy" : "xclip");
+      writeFileSync(
+        fakeClipBin,
+        `#!/bin/sh\ncat >> ${JSON.stringify(clipLogPath)}\nprintf '\\n' >> ${JSON.stringify(clipLogPath)}\nexit 0\n`,
+        { mode: 0o755 },
+      );
+    }
 
     const pathSep = process.platform === "win32" ? ";" : ":";
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      TAB_HOME: tabHome,
-      DISPLAY: ":0",
-      PATH: `${fakeBinDir}${pathSep}${process.env.PATH ?? ""}`,
-    };
+    const env: NodeJS.ProcessEnv = {};
+    let basePath = "";
+    for (const [k, v] of Object.entries(process.env)) {
+      if (k.toLowerCase() === "path") {
+        if (v) basePath = v;
+        continue;
+      }
+      env[k] = v;
+    }
+    env.TAB_HOME = tabHome;
+    env.DISPLAY = ":0";
+    env.PATH = basePath ? `${fakeBinDir}${pathSep}${basePath}` : fakeBinDir;
     delete env[TAB_PREDICT_BRANCH_ENV];
     delete env.SSH_CONNECTION;
     delete env.SSH_CLIENT;
