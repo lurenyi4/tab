@@ -1637,6 +1637,7 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
             ...(isProjectScope ? { projectCwd: cwd } : {}),
             syncStop,
             stopTimeoutSeconds,
+            installStatusline: false,
           });
           for (const change of plan.changes) {
             syncedFiles.push(change.filePath);

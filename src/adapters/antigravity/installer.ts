@@ -30,10 +30,27 @@ import {
   type StopHookFormattedOutput,
 } from "../types.ts";
 
+import {
+  ANTIGRAVITY_STATUSLINE_ARGS,
+  getAntigravitySettingsDir,
+  inspectAntigravitySettingsStatusLine,
+  isTabAntigravityStatusLineCommand,
+  planAntigravityStatusLineInstall,
+  planAntigravityStatusLineUninstall,
+  resolveAntigravitySettingsPath,
+} from "./statusline-installer.ts";
+
+export {
+  ANTIGRAVITY_STATUSLINE_ARGS,
+  getAntigravitySettingsDir,
+  inspectAntigravitySettingsStatusLine,
+  isTabAntigravityStatusLineCommand,
+  resolveAntigravitySettingsPath,
+};
+
 export const ANTIGRAVITY_HOOK_KEY = "tab-intent-predictor" as const;
 export const ANTIGRAVITY_STOP_HOOK_ARGS = ["hook", "antigravity", "stop"] as const;
 export const ANTIGRAVITY_PRETOOL_HOOK_ARGS = ["hook", "antigravity", "pretool-guard"] as const;
-export const ANTIGRAVITY_STATUSLINE_ARGS = ["statusline", "--agent", "antigravity"] as const;
 
 export interface AntigravityInstallerOptions {
   /** Override `~/.gemini/config` directory (primarily for tests). */
@@ -70,65 +87,6 @@ export function getGeminiConfigDir(
   if (fromEnv) return resolve(fromEnv);
   const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
   return join(resolve(home), ".gemini", "config");
-}
-
-/** Resolve `~/.gemini/antigravity-cli` settings directory (honoring `ANTIGRAVITY_SETTINGS_DIR`, `ANTIGRAVITY_CLI_DATA_DIR`, and `HOME`/`USERPROFILE`). */
-export function getAntigravitySettingsDir(
-  env: NodeJS.ProcessEnv = process.env,
-  explicitDir?: string,
-): string {
-  if (explicitDir?.trim()) return resolve(explicitDir.trim());
-  const fromEnv = env.ANTIGRAVITY_SETTINGS_DIR?.trim() || env.ANTIGRAVITY_CLI_DATA_DIR?.trim();
-  if (fromEnv) return resolve(fromEnv);
-  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
-  return join(resolve(home), ".gemini", "antigravity-cli");
-}
-
-/** Resolve Antigravity CLI `settings.json` path (`~/.gemini/antigravity-cli/settings.json`). */
-export function resolveAntigravitySettingsPath(
-  installerOptions: AntigravityInstallerOptions = {},
-): string {
-  const settingsDir = getAntigravitySettingsDir(
-    installerOptions.env,
-    installerOptions.antigravitySettingsDir,
-  );
-  return join(settingsDir, "settings.json");
-}
-
-/** Detect whether an Antigravity `statusLine.command` entry is owned by `tab`. */
-export function isTabAntigravityStatusLineCommand(command: unknown): boolean {
-  if (typeof command !== "string") return false;
-  return /\btab\b[^\n]*\bstatusline\b|dist[/\\]cli[/\\]index\.js["']?\s+statusline\b|src[/\\]cli[/\\]index\.ts["']?\s+statusline\b/i.test(
-    command,
-  );
-}
-
-/** Inspect `~/.gemini/antigravity-cli/settings.json` for `tab`-owned or custom `statusLine` entries. */
-export function inspectAntigravitySettingsStatusLine(filePath: string): {
-  exists: boolean;
-  hasStatusLine: boolean;
-  hasCustomStatusLine: boolean;
-  enabled: boolean;
-  parseError?: string;
-} {
-  const loaded = readHooksObject(filePath);
-  if (!loaded.exists) {
-    return { exists: false, hasStatusLine: false, hasCustomStatusLine: false, enabled: false };
-  }
-  if (loaded.parseError) {
-    return {
-      exists: true,
-      hasStatusLine: false,
-      hasCustomStatusLine: false,
-      enabled: false,
-      parseError: loaded.parseError,
-    };
-  }
-  const statusLine = isRecord(loaded.data.statusLine) ? loaded.data.statusLine : null;
-  const hasStatusLine = Boolean(statusLine && isTabAntigravityStatusLineCommand(statusLine.command));
-  const hasCustomStatusLine = Boolean(statusLine && !hasStatusLine);
-  const enabled = hasStatusLine && statusLine?.enabled !== false;
-  return { exists: true, hasStatusLine, hasCustomStatusLine, enabled };
 }
 
 /** Resolve target `hooks.json` path (`~/.gemini/config/hooks.json` or `<project>/.agents/hooks.json`). */
@@ -302,61 +260,11 @@ export function planAntigravityHookInstall(
     });
   }
 
-  // Native Antigravity `statusLine` lives in `~/.gemini/antigravity-cli/settings.json`
-  const statuslineMode = options.installStatusline ?? true;
-  if (statuslineMode !== false) {
-    const settingsPath = resolveAntigravitySettingsPath(installerOptions);
-    const loadedSettings = readHooksObject(settingsPath);
-    if (loadedSettings.parseError) {
-      warnings.push(loadedSettings.parseError);
-      changes.push({
-        filePath: settingsPath,
-        action: "unchanged",
-        description: `Cannot plan statusLine update: ${loadedSettings.parseError}`,
-      });
-    } else {
-      const nextSettings: Record<string, unknown> = structuredClone(loadedSettings.data);
-      const existingStatusLine = isRecord(nextSettings.statusLine) ? nextSettings.statusLine : null;
-      const isExistingCustom =
-        existingStatusLine !== null && !isTabAntigravityStatusLineCommand(existingStatusLine.command);
-
-      if (isExistingCustom && statuslineMode !== "force") {
-        manualSteps.push(
-          "Preserved existing custom Antigravity `statusLine` in settings.json. Re-run with `tab install antigravity --force-statusline` to replace it, or call `tab statusline --agent antigravity` from your existing statusLine command.",
-        );
-        changes.push({
-          filePath: settingsPath,
-          action: "unchanged",
-          description: "Preserved existing custom Antigravity statusLine in settings.json.",
-        });
-      } else {
-        nextSettings.statusLine = {
-          type: "command",
-          command: buildAntigravityHookCommand(options.tabBinPath, ANTIGRAVITY_STATUSLINE_ARGS),
-          enabled: true,
-          stack_with_default: true,
-        };
-        const desiredSettingsJson = serializeJson(nextSettings);
-        const currentSettingsCanonical = loadedSettings.exists
-          ? serializeJson(loadedSettings.data)
-          : null;
-        const settingsAction = !loadedSettings.exists
-          ? "create"
-          : currentSettingsCanonical === desiredSettingsJson
-            ? "unchanged"
-            : "update";
-        changes.push({
-          filePath: settingsPath,
-          action: settingsAction,
-          description:
-            settingsAction === "unchanged"
-              ? "Antigravity CLI native statusLine is already up to date."
-              : "Install Antigravity CLI native statusLine in ~/.gemini/antigravity-cli/settings.json.",
-          preview: desiredSettingsJson,
-        });
-      }
-    }
-  }
+  // Native Antigravity `statusLine` lives in user-global `~/.gemini/antigravity-cli/settings.json`
+  const statusLinePlan = planAntigravityStatusLineInstall(options, installerOptions);
+  changes.push(...statusLinePlan.changes);
+  manualSteps.push(...statusLinePlan.manualSteps);
+  warnings.push(...statusLinePlan.warnings);
 
   return {
     agent: "antigravity",
@@ -424,31 +332,10 @@ export function planAntigravityHookUninstall(
     });
   }
 
-  // Cleanly remove ONLY tab-owned `statusLine` from `~/.gemini/antigravity-cli/settings.json`
-  const settingsPath = resolveAntigravitySettingsPath(installerOptions);
-  const loadedSettings = readHooksObject(settingsPath);
-  if (loadedSettings.exists) {
-    if (loadedSettings.parseError) {
-      warnings.push(loadedSettings.parseError);
-      changes.push({
-        filePath: settingsPath,
-        action: "unchanged",
-        description: `Cannot plan statusLine uninstall: ${loadedSettings.parseError}`,
-      });
-    } else if (
-      isRecord(loadedSettings.data.statusLine) &&
-      isTabAntigravityStatusLineCommand(loadedSettings.data.statusLine.command)
-    ) {
-      const nextSettings: Record<string, unknown> = structuredClone(loadedSettings.data);
-      delete nextSettings.statusLine;
-      changes.push({
-        filePath: settingsPath,
-        action: "update",
-        description: "Removed tab-owned statusLine from Antigravity settings.json while preserving all other settings.",
-        preview: serializeJson(nextSettings),
-      });
-    }
-  }
+  // Cleanly remove ONLY tab-owned `statusLine` from user-global `~/.gemini/antigravity-cli/settings.json`
+  const statusLineUninstallPlan = planAntigravityStatusLineUninstall(options, installerOptions);
+  changes.push(...statusLineUninstallPlan.changes);
+  warnings.push(...statusLineUninstallPlan.warnings);
 
   return {
     agent: "antigravity",

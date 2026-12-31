@@ -18,7 +18,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { quoteShellArg, writeFileAtomic, type QuoteShellArgOptions } from "../../core/index.ts";
-import type { HookInstallOptions, HookInstallPlan } from "../types.ts";
+import {
+  isTabOwnedStatusLineCommand,
+  type HookInstallOptions,
+  type HookInstallPlan,
+} from "../types.ts";
 import { getClaudeConfigDir } from "./transcript.ts";
 
 export const CLAUDE_STOP_HOOK_ARGS = ["hook", "claude", "stop"] as const;
@@ -73,10 +77,7 @@ export function isTabClaudeHookCommand(command: unknown, kind: "stop" | "pretool
 
 /** Detect whether a Claude Code `statusLine.command` entry is owned by `tab`. */
 export function isTabClaudeStatusLineCommand(command: unknown): boolean {
-  if (typeof command !== "string") return false;
-  return /\btab\b[^\n]*\bstatusline\b|dist[/\\]cli[/\\]index\.js["']?\s+statusline\b|src[/\\]cli[/\\]index\.ts["']?\s+statusline\b/i.test(
-    command,
-  );
+  return isTabOwnedStatusLineCommand(command);
 }
 
 /** Resolve the target Claude Code `settings.json` path for a given scope. */

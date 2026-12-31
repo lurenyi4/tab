@@ -28,6 +28,7 @@
 import { performance } from "node:perf_hooks";
 import type { CacheMetrics } from "../../core/index.ts";
 import { deriveProjectIdentity } from "../../core/index.ts";
+import { DEFAULT_STATUSLINE_TTL_MS } from "../../statusline/render.ts";
 import type { BranchPredictionResponse, StopEventContext } from "../types.ts";
 
 // ---------------------------------------------------------------------------
@@ -248,6 +249,7 @@ export interface PiExtensionUIContext {
   setStatus?(id: string, text: string | undefined): void;
   setWidget?(id: string, lines: string[] | undefined): void;
   setEditorText?(text: string): void;
+  getEditorText?(): string;
 }
 
 export interface PiExtensionContext {
@@ -387,6 +389,8 @@ export interface TabPiExtensionDeps {
   disableDefaultBootstrap?: boolean;
   /** Optional non-conflicting shortcut key to insert latest prediction into Pi's editor (`false` disables; default `"alt+y"`). */
   acceptShortcut?: string | false;
+  /** Optional clock override for deterministic TTL checks in tests (defaults to `Date.now`). */
+  now?: () => number;
 }
 
 export interface TabPiExtensionController {
@@ -1018,13 +1022,14 @@ export default function tabPiExtension(
   let capturedContextMessages: PiAgentMessage[] | null = null;
   let lastAssistantMessage: PiAssistantMessage | null = null;
   let lastV2EvaluatedLeafId: string | null = null;
-  let latestSuggestion: string | null = null;
+  let latestSuggestion: { text: string; createdAtMs: number } | null = null;
   let activeMutationController: AbortController | null = null;
   let pendingTask: Promise<void> = Promise.resolve();
+  const nowFn = runtimeDeps.now ?? Date.now;
 
   const setLatestSuggestion = (suggestion: string | null): void => {
     const trimmed = suggestion?.trim() ?? "";
-    latestSuggestion = trimmed.length > 0 ? trimmed : null;
+    latestSuggestion = trimmed.length > 0 ? { text: trimmed, createdAtMs: nowFn() } : null;
   };
 
   const hasCustomHandlers = Boolean(
@@ -1138,7 +1143,16 @@ export default function tabPiExtension(
       description: "Insert latest tab-intent predicted next input into editor",
       handler: (ctx) => {
         if (!latestSuggestion || !ctx.ui?.setEditorText) return;
-        const text = latestSuggestion;
+        if (nowFn() - latestSuggestion.createdAtMs > DEFAULT_STATUSLINE_TTL_MS) {
+          latestSuggestion = null;
+          ctx.ui.setStatus?.("tab-intent", undefined);
+          return;
+        }
+        const currentEditorText = ctx.ui.getEditorText?.();
+        if (typeof currentEditorText === "string" && currentEditorText.trim().length > 0) {
+          return;
+        }
+        const text = latestSuggestion.text;
         latestSuggestion = null;
         ctx.ui.setEditorText(text);
         ctx.ui.setStatus?.("tab-intent", undefined);

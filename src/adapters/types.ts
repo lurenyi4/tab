@@ -271,3 +271,95 @@ export interface AgentAdapter {
   /** Format native Stop hook stdout/exit code for V1 passive observation or V2 opt-in injection. */
   formatStopHookOutput?(decision: StopHookDecision): StopHookFormattedOutput;
 }
+
+/**
+ * Split a simple shell command into tokens supporting single/double quotes.
+ * Returns `null` if quotes are unclosed.
+ */
+function splitSimpleShellTokens(input: string): string[] | null {
+  const tokens: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+
+  if (quote !== null) return null;
+  if (inToken) tokens.push(current);
+  return tokens;
+}
+
+/**
+ * Strictly detect whether a host `statusLine.command` is owned solely by `tab`:
+ * - Rejects shell chaining/piping/subshell/newline metacharacters (`&&`, `||`, `;`, `|`, `` ` ``, `$(`, `\n`, `\r`).
+ * - Anchors the sole executable to `[<dir>/]tab[.cmd|.exe]` or
+ *   `[<dir>/]node[.cmd|.exe] [flags...] <path>/(dist/cli/index.js|src/cli/index.ts)`
+ *   followed directly by `statusline` and only flags/flag-values.
+ */
+export function isTabOwnedStatusLineCommand(command: unknown): boolean {
+  if (typeof command !== "string") return false;
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  if (/(?:[\r\n;|`]|&&|\$\()/.test(trimmed)) return false;
+
+  const tokens = splitSimpleShellTokens(trimmed);
+  if (!tokens || tokens.length < 2) return false;
+
+  const executable = tokens[0]!;
+  let subcommandIdx = -1;
+
+  if (/(?:^|[/\\])tab(?:\.(?:cmd|exe))?$/i.test(executable)) {
+    subcommandIdx = 1;
+  } else if (/(?:^|[/\\])node(?:\.(?:cmd|exe))?$/i.test(executable)) {
+    let idx = 1;
+    while (idx < tokens.length && tokens[idx]!.startsWith("-")) {
+      idx += 1;
+    }
+    const scriptToken = tokens[idx];
+    if (
+      scriptToken &&
+      /(?:^|[/\\])(?:dist[/\\]cli[/\\]index\.js|src[/\\]cli[/\\]index\.ts)$/i.test(scriptToken)
+    ) {
+      subcommandIdx = idx + 1;
+    }
+  }
+
+  if (subcommandIdx < 0 || tokens[subcommandIdx] !== "statusline") {
+    return false;
+  }
+
+  for (let i = subcommandIdx + 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok.startsWith("-")) continue;
+    const prev = tokens[i - 1]!;
+    if (prev.startsWith("-") && !prev.includes("=")) continue;
+    return false;
+  }
+
+  return true;
+}
