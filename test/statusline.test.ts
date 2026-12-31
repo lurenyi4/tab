@@ -10,7 +10,6 @@ import {
   AntigravityAdapter,
   ClaudeAdapter,
   ClipboardManager,
-  CodexAdapter,
   DEFAULT_PI_ACCEPT_SHORTCUT,
   PiAdapter,
   PredictionStore,
@@ -600,7 +599,7 @@ describe("statusline: Claude Code installer/doctor wiring & Pi extension native 
   });
 });
 
-describe("statusline: Antigravity native statusLine installer, stdin JSON & Codex doctor", () => {
+describe("statusline: Antigravity native statusLine installer & stdin JSON", () => {
   it("installs, preserves custom user statusLine, supports --force-statusline/--no-statusline, and cleanly uninstalls in ~/.gemini/antigravity-cli/settings.json", async () => {
     const fakeHome = makeTempDir("tab-agy-sl-home-");
     const geminiConfigDir = join(fakeHome, ".gemini", "config");
@@ -770,19 +769,7 @@ describe("statusline: Antigravity native statusLine installer, stdin JSON & Code
     assert.ok(displayWidth(report.text) <= 96);
   });
 
-  it("reports Codex standalone & tmux statusline guidance in doctor and CLI help", async () => {
-    const fakeHome = makeTempDir("tab-codex-sl-home-");
-    const adapter = new CodexAdapter({
-      codexHome: fakeHome,
-      lookupBinary: () => ({ found: true, path: "/usr/bin/codex", version: "0.1.0" }),
-    });
-    const doc = await adapter.doctor();
-    const slCheck = doc.checks.find((c) => c.name === "statusline_integration");
-    assert.ok(slCheck);
-    assert.equal(slCheck.status, "info");
-    assert.match(slCheck.remediation ?? "", /tab statusline --agent codex/);
-    assert.match(slCheck.remediation ?? "", /tmux/);
-
+  it("prints Claude Code, Antigravity, and Pi statusline integrations in CLI help without Codex/tmux", async () => {
     let helpOut = "";
     const code = await runCli(["statusline", "--help"], {
       stdout: (s) => {
@@ -790,9 +777,11 @@ describe("statusline: Antigravity native statusLine installer, stdin JSON & Code
       },
     });
     assert.equal(code, 0);
+    assert.match(helpOut, /Claude Code/);
     assert.match(helpOut, /Antigravity/);
-    assert.match(helpOut, /tab statusline --agent codex/);
-    assert.match(helpOut, /tmux:/);
+    assert.match(helpOut, /Pi:/);
+    assert.doesNotMatch(helpOut, /codex/i);
+    assert.doesNotMatch(helpOut, /tmux/i);
   });
 });
 

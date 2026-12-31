@@ -2116,7 +2116,7 @@ clipboard status, and prints a single-line terminal statusline.
 Options:
   --cwd <dir>         Project directory for local prediction lookup
   --session <id>      Session ID override for local prediction lookup
-  --agent <id>        Filter local prediction lookup by agent (claude, codex, pi, antigravity)
+  --agent <id>        Filter local prediction lookup by agent (claude, antigravity, pi)
   --width <n>         Maximum terminal width in columns (default: stdin terminal_width, stdout columns, $COLUMNS, or 120)
   --ttl-ms <ms>       Freshness TTL before marking predictions stale (default: 900000)
   --platform <os>     Override paste-hint platform (darwin, linux, win32)
@@ -2128,9 +2128,7 @@ Options:
 Host Integrations:
   Claude Code:  Wired automatically via \`tab install claude\` (~/.claude/settings.json)
   Antigravity:  Wired automatically via \`tab install antigravity\` (~/.gemini/antigravity-cli/settings.json)
-  Codex:        Codex [tui] status_line only supports built-in items; use standalone or tmux/shell:
-                tab statusline --agent codex [--json]
-                tmux: set -g status-right '#(tab statusline --agent codex --width 80)'
+  Pi:           Wired automatically via the Pi extension (\`ctx.ui.setStatus("tab-intent", ...)\`)
 `;
 }
 

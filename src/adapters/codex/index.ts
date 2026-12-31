@@ -296,15 +296,6 @@ export class CodexAdapter implements AgentAdapter {
           },
     );
 
-    checks.push({
-      name: "statusline_integration",
-      status: "info",
-      message:
-        "Codex `[tui] status_line` in `~/.codex/config.toml` only supports built-in item names (no external command hook); use standalone `tab statusline --agent codex`.",
-      remediation:
-        "Run `tab statusline --agent codex` (or `--json`), or add `set -g status-right '#(tab statusline --agent codex --width 80)'` to ~/.tmux.conf.",
-    });
-
     const overall: AdapterDoctorReport["overall"] = !installStatus.binaryFound
       ? "unavailable"
       : installStatus.installed && daemonAvailable
