@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, it } from "node:test";
 import {
   AdapterRegistry,
+  AntigravityAdapter,
   ClaudeAdapter,
   ClipboardManager,
+  CodexAdapter,
+  DEFAULT_PI_ACCEPT_SHORTCUT,
   PiAdapter,
   PredictionStore,
   TabOrchestrator,
@@ -14,10 +19,13 @@ import {
   createPiRuntimeDeps,
   deriveProjectIdentity,
   displayWidth,
+  formatFreshnessAge,
   formatPiStatusline,
+  inspectAntigravitySettingsStatusLine,
   inspectClaudeSettingsHooks,
   openTabDatabase,
   parseHostStatuslineStdin,
+  readStdinTextSafely,
   recordStatuslineSnapshot,
   renderStatuslineText,
   resolveStatuslineViewModel,
@@ -586,6 +594,401 @@ describe("statusline: Claude Code installer/doctor wiring & Pi extension native 
       );
       assert.ok(failedPi.includes("clipboard failed"));
       assert.ok(!failedPi.includes("to paste"));
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("statusline: Antigravity native statusLine installer, stdin JSON & Codex doctor", () => {
+  it("installs, preserves custom user statusLine, supports --force-statusline/--no-statusline, and cleanly uninstalls in ~/.gemini/antigravity-cli/settings.json", async () => {
+    const fakeHome = makeTempDir("tab-agy-sl-home-");
+    const geminiConfigDir = join(fakeHome, ".gemini", "config");
+    const agySettingsDir = join(fakeHome, ".gemini", "antigravity-cli");
+    const settingsPath = join(agySettingsDir, "settings.json");
+
+    const adapter = new AntigravityAdapter({
+      env: { HOME: fakeHome },
+      probeBinary: () => ({ found: true, binaryPath: "/usr/bin/agy", version: "1.5.30" }),
+    });
+
+    // 1. Default install creates hooks.json AND ~/.gemini/antigravity-cli/settings.json statusLine
+    const plan1 = await adapter.install({ scope: "user", tabBinPath: "/usr/local/bin/tab" });
+    assert.equal(plan1.changes.length, 2);
+    assert.equal(plan1.changes[0]?.filePath, join(geminiConfigDir, "hooks.json"));
+    assert.equal(plan1.changes[1]?.filePath, settingsPath);
+    assert.equal(existsSync(settingsPath), true);
+
+    const installed = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+    assert.deepEqual(installed.statusLine, {
+      type: "command",
+      command: "/usr/local/bin/tab statusline --agent antigravity",
+      enabled: true,
+      stack_with_default: true,
+    });
+    const inspect1 = inspectAntigravitySettingsStatusLine(settingsPath);
+    assert.equal(inspect1.hasStatusLine, true);
+    assert.equal(inspect1.enabled, true);
+    assert.equal(inspect1.hasCustomStatusLine, false);
+
+    const doc1 = await adapter.doctor();
+    assert.ok(doc1.checks.some((c) => c.name === "statusline_installed" && c.status === "ok"));
+
+    // Idempotent second plan
+    const plan2 = await adapter.planInstall({ scope: "user", tabBinPath: "/usr/local/bin/tab" });
+    assert.equal(plan2.changes[0]?.action, "unchanged");
+    assert.equal(plan2.changes[1]?.action, "unchanged");
+
+    // Clean uninstall removes tab-owned statusLine while preserving sibling keys
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({ ...installed, theme: "midnight", telemetry: false }, null, 2),
+      "utf8",
+    );
+    await adapter.uninstall({ scope: "user" });
+    const afterUninstall = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+    assert.equal("statusLine" in afterUninstall, false);
+    assert.equal(afterUninstall.theme, "midnight");
+    assert.equal(afterUninstall.telemetry, false);
+
+    // 2. Existing custom user statusLine is preserved safely with manualSteps
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        theme: "midnight",
+        statusLine: { type: "command", command: "~/bin/my-agy-status.sh", enabled: true },
+      }),
+      "utf8",
+    );
+    const preservePlan = await adapter.install({ scope: "user", tabBinPath: "/usr/local/bin/tab" });
+    assert.ok(preservePlan.manualSteps?.some((s) => s.includes("Preserved existing custom Antigravity")));
+    const afterPreserve = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+    assert.deepEqual(afterPreserve.statusLine, {
+      type: "command",
+      command: "~/bin/my-agy-status.sh",
+      enabled: true,
+    });
+    const docCustom = await adapter.doctor();
+    assert.ok(docCustom.checks.some((c) => c.name === "statusline_installed" && c.status === "info"));
+
+    // Uninstall MUST NOT remove custom user statusLine
+    await adapter.uninstall({ scope: "user" });
+    const afterUninstallCustom = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+    assert.deepEqual(afterUninstallCustom.statusLine, {
+      type: "command",
+      command: "~/bin/my-agy-status.sh",
+      enabled: true,
+    });
+
+    // 3. --force-statusline replaces custom statusLine while preserving theme
+    await adapter.install({
+      scope: "user",
+      tabBinPath: "/usr/local/bin/tab",
+      installStatusline: "force",
+    });
+    const afterForce = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+    assert.equal(afterForce.theme, "midnight");
+    assert.deepEqual(afterForce.statusLine, {
+      type: "command",
+      command: "/usr/local/bin/tab statusline --agent antigravity",
+      enabled: true,
+      stack_with_default: true,
+    });
+
+    // 4. --no-statusline leaves settings.json untouched
+    await adapter.uninstall({ scope: "user" });
+    const noSlPlan = await adapter.install({
+      scope: "user",
+      tabBinPath: "/usr/local/bin/tab",
+      installStatusline: false,
+    });
+    assert.equal(noSlPlan.changes.length, 1);
+    const afterNoSl = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+    assert.equal("statusLine" in afterNoSl, false);
+  });
+
+  it("parses Antigravity stdin JSON (terminal_width, model, plan_tier, vcs, workspace, context_window, quota) and auto-detects agent", () => {
+    const tabHome = makeTempDir("tab-agy-stdin-home-");
+    const repoDir = makeTempDir("tab-agy-stdin-repo-");
+    const env = { ...process.env, TAB_HOME: tabHome };
+    const paths = resolveTabPaths(undefined, env);
+    const projectKey = deriveProjectIdentity(repoDir).projectKey;
+    const nowMs = Date.parse("2026-12-31T12:02:00.000Z");
+
+    recordStatuslineSnapshot(
+      paths,
+      makeSnapshot({
+        agent: "antigravity",
+        sessionId: "agy-conv-7",
+        projectKey,
+        createdAt: "2026-12-31T12:01:00.000Z",
+        updatedAt: "2026-12-31T12:01:00.000Z",
+      }),
+    );
+
+    const agyStdin = JSON.stringify({
+      terminal_width: 96,
+      conversation_id: "agy-conv-7",
+      model: { id: "gemini-2.5-pro", display_name: "Gemini 2.5 Pro" },
+      plan_tier: "pro",
+      vcs: { branch: "feat/statusline", dirty: true },
+      workspace: { current_dir: repoDir },
+      context_window: {
+        context_window_size: 1000000,
+        used_percentage: 18,
+        current_usage: {
+          input_tokens: 2000,
+          cached_read_tokens: 8000,
+          output_tokens: 150,
+        },
+      },
+      quota: { remaining_percentage: 92 },
+    });
+
+    const parsedRes = parseHostStatuslineStdin(agyStdin);
+    assert.equal(parsedRes.parseError, undefined);
+    assert.equal(parsedRes.parsed?.detectedAgent, "antigravity");
+    assert.equal(parsedRes.parsed?.terminalWidth, 96);
+    assert.equal(parsedRes.parsed?.planTier, "pro");
+    assert.equal(parsedRes.parsed?.vcs?.branch, "feat/statusline");
+    assert.equal(parsedRes.parsed?.vcs?.dirty, true);
+    assert.equal(parsedRes.parsed?.quota?.remainingPercentage, 92);
+    assert.equal(parsedRes.parsed?.cache?.hitRate, 0.8);
+
+    const report = buildStatuslineReport({
+      stdinText: agyStdin,
+      paths,
+      env,
+      platform: "darwin",
+      nowMs,
+    });
+    assert.equal(report.effectiveWidth, 96);
+    assert.equal(report.snapshot?.agent, "antigravity");
+    assert.equal(report.viewModel.kvCacheAgeLabel, "1m");
+    assert.ok(report.text.includes("KV 80% (1m)"));
+    assert.ok(report.text.includes("Cmd+V"));
+    assert.ok(displayWidth(report.text) <= 96);
+  });
+
+  it("reports Codex standalone & tmux statusline guidance in doctor and CLI help", async () => {
+    const fakeHome = makeTempDir("tab-codex-sl-home-");
+    const adapter = new CodexAdapter({
+      codexHome: fakeHome,
+      lookupBinary: () => ({ found: true, path: "/usr/bin/codex", version: "0.1.0" }),
+    });
+    const doc = await adapter.doctor();
+    const slCheck = doc.checks.find((c) => c.name === "statusline_integration");
+    assert.ok(slCheck);
+    assert.equal(slCheck.status, "info");
+    assert.match(slCheck.remediation ?? "", /tab statusline --agent codex/);
+    assert.match(slCheck.remediation ?? "", /tmux/);
+
+    let helpOut = "";
+    const code = await runCli(["statusline", "--help"], {
+      stdout: (s) => {
+        helpOut += s;
+      },
+    });
+    assert.equal(code, 0);
+    assert.match(helpOut, /Antigravity/);
+    assert.match(helpOut, /tab statusline --agent codex/);
+    assert.match(helpOut, /tmux:/);
+  });
+});
+
+describe("statusline: responsive width truncation, freshness indicator, stalled-stdin guard & Pi shortcut", () => {
+  it("always preserves KV cache hit % and truthful paste hint intact across narrow terminal widths", () => {
+    const nowMs = Date.parse("2026-12-31T12:00:42.000Z");
+    const snap = makeSnapshot({
+      suggestion: "Refactor the entire authentication middleware pipeline and add integration tests for every route",
+    });
+    const vm = resolveStatuslineViewModel({
+      host: {
+        modelDisplayName: "Claude Opus 4.6",
+        contextUsedPercentage: 64,
+        cache: {
+          inputTokens: 1000,
+          cacheReadTokens: 9000,
+          cacheCreationTokens: 0,
+          outputTokens: 100,
+          totalPromptTokens: 10000,
+          hitRate: 0.9,
+        },
+      },
+      snapshot: snap,
+      platform: "darwin",
+      nowMs,
+    });
+
+    assert.equal(vm.kvCacheAgeLabel, "42s");
+    assert.equal(formatFreshnessAge(0), "0s");
+    assert.equal(formatFreshnessAge(125_000), "2m");
+    assert.equal(formatFreshnessAge(7_200_000), "2h");
+
+    // Host-only without snapshot must NOT fabricate a freshness age
+    const hostOnlyVm = resolveStatuslineViewModel({
+      host: {
+        modelDisplayName: "Opus 4.6",
+        cache: { inputTokens: 100, cacheReadTokens: 900, cacheCreationTokens: 0, outputTokens: 20, totalPromptTokens: 1000, hitRate: 0.9 },
+      },
+      snapshot: null,
+      platform: "darwin",
+      nowMs,
+    });
+    assert.equal(hostOnlyVm.kvCacheAgeLabel, null);
+
+    for (const width of [65, 50, 40, 28]) {
+      const rendered = renderStatuslineText(vm, { width });
+      assert.ok(
+        displayWidth(rendered) <= width,
+        `rendered width ${displayWidth(rendered)} exceeded ${width}: ${rendered}`,
+      );
+      assert.ok(rendered.includes("KV 90%"), `KV cache hit % clipped at width ${width}: ${rendered}`);
+      assert.ok(rendered.includes("Cmd+V"), `paste hint clipped at width ${width}: ${rendered}`);
+    }
+  });
+
+  it("times out cleanly on a stalled non-TTY stdin pipe without hanging (unit + CLI subprocess)", async () => {
+    // 1. Direct unit test with a PassThrough stream that never closes
+    const stalled = new PassThrough();
+    let paused = false;
+    const origPause = stalled.pause.bind(stalled);
+    stalled.pause = () => {
+      paused = true;
+      return origPause();
+    };
+    const started = Date.now();
+    const text = await readStdinTextSafely(60, stalled);
+    const elapsed = Date.now() - started;
+    assert.equal(text, "");
+    assert.equal(paused, true);
+    assert.ok(elapsed < 1000, `stalled stdin took too long: ${elapsed}ms`);
+
+    // 2. Subprocess CLI test: open stdin pipe that never sends EOF must still exit 0 promptly
+    const cliDist = join(process.cwd(), "dist", "cli", "index.js");
+    if (existsSync(cliDist)) {
+      const tabHome = makeTempDir("tab-stalled-cli-");
+      const subStarted = Date.now();
+      const result = await new Promise<{ code: number | null; stdout: string }>((resolvePromise, rejectPromise) => {
+        const child = spawn(process.execPath, [cliDist, "statusline", "--json"], {
+          env: { ...process.env, TAB_HOME: tabHome },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let stdout = "";
+        child.stdout.on("data", (d: Buffer) => {
+          stdout += d.toString("utf8");
+        });
+        const killTimer = setTimeout(() => {
+          child.kill("SIGKILL");
+          rejectPromise(new Error("CLI hung on stalled stdin pipe"));
+        }, 3000);
+        child.on("close", (code) => {
+          clearTimeout(killTimer);
+          resolvePromise({ code, stdout });
+        });
+        // Intentionally do NOT call child.stdin.end() to simulate a stalled host pipe!
+      });
+      const subElapsed = Date.now() - subStarted;
+      assert.equal(result.code, 0);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.viewModel.state, "idle");
+      assert.ok(subElapsed < 2500, `stalled CLI subprocess took ${subElapsed}ms`);
+    }
+  });
+
+  it("supports optional Pi shortcut (alt+y) to accept latest prediction into setEditorText and clears status on session_shutdown", async () => {
+    const tabHome = makeTempDir("tab-pi-shortcut-home-");
+    const repoDir = makeTempDir("tab-pi-shortcut-repo-");
+    const env = { ...process.env, TAB_HOME: tabHome };
+    const paths = resolveTabPaths(undefined, env);
+    const db = openTabDatabase(paths.dbPath);
+
+    try {
+      const handlers = new Map<string, PiEventHandler[]>();
+      const shortcuts = new Map<string, (ctx: PiExtensionContext) => void | Promise<void>>();
+      const statuses: Array<string | undefined> = [];
+      let editorText = "";
+
+      const mockPi: PiExtensionAPI = {
+        on(event, handler) {
+          const list = handlers.get(event) ?? [];
+          list.push(handler);
+          handlers.set(event, list);
+        },
+        registerShortcut(key, opts) {
+          shortcuts.set(key, opts.handler);
+        },
+      };
+
+      const registry = new AdapterRegistry([new PiAdapter({ env })]);
+      const orchestrator = new TabOrchestrator({ registry, db, paths, env });
+
+      const piCtx: PiExtensionContext = {
+        cwd: repoDir,
+        model: { id: "claude-sonnet-4-5", provider: "anthropic", api: "anthropic-messages" },
+        isIdle: () => true,
+        ui: {
+          setStatus(_id, text) {
+            statuses.push(text);
+          },
+          setEditorText(text) {
+            editorText = text;
+          },
+        },
+        sessionManager: {
+          getCwd: () => repoDir,
+          getSessionId: () => "pi-shortcut-1",
+          getSessionFile: () => undefined,
+          getLeafId: () => "leaf-1",
+          getBranch: () => [],
+          buildSessionProjection: () => ({ entries: [], messages: [] }),
+        },
+        modelRegistry: {
+          streamSimple: () => ({
+            result: async (): Promise<PiAssistantMessage> => ({
+              role: "assistant",
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    decision: "SUGGEST",
+                    suggestion: "git diff --stat",
+                    kind: "verify",
+                    confidence: 0.9,
+                    reasoning: "Check diff",
+                  }),
+                },
+              ],
+              model: "claude-sonnet-4-5",
+              provider: "anthropic",
+              stopReason: "stop",
+              usage: { input: 100, output: 20, cacheRead: 900, cacheWrite: 0, totalTokens: 1020 },
+              timestamp: Date.now(),
+            }),
+          }),
+        },
+      };
+
+      const controller = tabPiExtension(mockPi, createPiRuntimeDeps(orchestrator));
+      assert.ok(shortcuts.has(DEFAULT_PI_ACCEPT_SHORTCUT));
+
+      for (const h of handlers.get("agent_settled") ?? []) {
+        await h({ type: "agent_settled", aborted: false }, piCtx);
+      }
+      await controller.waitForPendingPrediction();
+      assert.ok(statuses[statuses.length - 1]?.includes("git diff --stat"));
+
+      // Trigger shortcut -> inserts directly into Pi editor and clears status
+      await shortcuts.get(DEFAULT_PI_ACCEPT_SHORTCUT)?.(piCtx);
+      assert.equal(editorText, "git diff --stat");
+      assert.equal(statuses[statuses.length - 1], undefined);
+
+      // Re-set a status and verify session_shutdown clears it
+      statuses.push("stale-status");
+      for (const h of handlers.get("session_shutdown") ?? []) {
+        await h({ type: "session_shutdown" }, piCtx);
+      }
+      assert.equal(statuses[statuses.length - 1], undefined);
     } finally {
       db.close();
     }

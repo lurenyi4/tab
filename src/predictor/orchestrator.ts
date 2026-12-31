@@ -1255,6 +1255,14 @@ export function createPiRuntimeDeps(
         signal: handle.mutationController.signal,
       });
 
+      if (result.record) {
+        const usableSuggestion =
+          !result.stale && result.record.decision === "SUGGEST" && result.record.suggestion
+            ? result.record.suggestion
+            : null;
+        handle.setLatestSuggestion?.(usableSuggestion);
+      }
+
       if (result.record && handle.ctx.ui?.setStatus) {
         const clipboardWritten = result.clipboardResult?.status === "written";
         const piSnapshot: StatuslinePredictionSnapshot = {

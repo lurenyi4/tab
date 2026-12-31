@@ -320,6 +320,7 @@ export interface PiExtensionAPI {
 // ---------------------------------------------------------------------------
 
 export const PI_LIVE_HANDLE_BRAND = "tab-intent:pi-live-handle" as const;
+export const DEFAULT_PI_ACCEPT_SHORTCUT = "alt+y" as const;
 
 export interface PiLivePredictionHandle {
   readonly brand: typeof PI_LIVE_HANDLE_BRAND;
@@ -335,6 +336,8 @@ export interface PiLivePredictionHandle {
   readonly recordUsageInPi?: boolean;
   /** AbortController cancelled immediately on `input`, `agent_start`, `session_before_*`, etc. */
   readonly mutationController: AbortController;
+  /** Record or clear the latest accepted suggestion text for direct editor-insert shortcut. */
+  readonly setLatestSuggestion?: (suggestion: string | null) => void;
 }
 
 export interface PiV2GateDecision {
@@ -382,6 +385,8 @@ export interface TabPiExtensionDeps {
   env?: NodeJS.ProcessEnv;
   /** Disable lazy default `TabOrchestrator` bootstrap when `onSettled`/`buildPredictionPrompt` are omitted. */
   disableDefaultBootstrap?: boolean;
+  /** Optional non-conflicting shortcut key to insert latest prediction into Pi's editor (`false` disables; default `"alt+y"`). */
+  acceptShortcut?: string | false;
 }
 
 export interface TabPiExtensionController {
@@ -1013,8 +1018,14 @@ export default function tabPiExtension(
   let capturedContextMessages: PiAgentMessage[] | null = null;
   let lastAssistantMessage: PiAssistantMessage | null = null;
   let lastV2EvaluatedLeafId: string | null = null;
+  let latestSuggestion: string | null = null;
   let activeMutationController: AbortController | null = null;
   let pendingTask: Promise<void> = Promise.resolve();
+
+  const setLatestSuggestion = (suggestion: string | null): void => {
+    const trimmed = suggestion?.trim() ?? "";
+    latestSuggestion = trimmed.length > 0 ? trimmed : null;
+  };
 
   const hasCustomHandlers = Boolean(
     runtimeDeps.onSettled || runtimeDeps.buildPredictionPrompt,
@@ -1117,7 +1128,23 @@ export default function tabPiExtension(
     capturedContextMessages = null;
     lastAssistantMessage = null;
     lastV2EvaluatedLeafId = null;
+    latestSuggestion = null;
   };
+
+  // Optional direct-to-editor acceptance shortcut when Pi exposes `registerShortcut` + `ui.setEditorText`.
+  if (typeof pi.registerShortcut === "function" && runtimeDeps.acceptShortcut !== false) {
+    const shortcutKey = runtimeDeps.acceptShortcut ?? DEFAULT_PI_ACCEPT_SHORTCUT;
+    pi.registerShortcut(shortcutKey, {
+      description: "Insert latest tab-intent predicted next input into editor",
+      handler: (ctx) => {
+        if (!latestSuggestion || !ctx.ui?.setEditorText) return;
+        const text = latestSuggestion;
+        latestSuggestion = null;
+        ctx.ui.setEditorText(text);
+        ctx.ui.setStatus?.("tab-intent", undefined);
+      },
+    });
+  }
 
   // 1. Capture exact post-transform prefix including runtime control messages (`oh-my-pi#22767`).
   pi.on("context_with_system", (event, _ctx) => {
@@ -1141,6 +1168,7 @@ export default function tabPiExtension(
   pi.on("input", (_event, ctx) => {
     abortActivePrediction();
     lastV2EvaluatedLeafId = null;
+    latestSuggestion = null;
     ctx.ui?.setStatus?.("tab-intent", undefined);
     return undefined;
   });
@@ -1148,6 +1176,7 @@ export default function tabPiExtension(
   pi.on("agent_start", (_event, ctx) => {
     abortActivePrediction();
     lastV2EvaluatedLeafId = null;
+    latestSuggestion = null;
     ctx.ui?.setStatus?.("tab-intent", undefined);
     return undefined;
   });
@@ -1174,6 +1203,7 @@ export default function tabPiExtension(
       // Best-effort unobserved calibration flush on shutdown
     }
     resetSessionSnapshot();
+    ctx.ui?.setStatus?.("tab-intent", undefined);
     closeDefaultRuntime();
     return undefined;
   });
@@ -1342,6 +1372,7 @@ export default function tabPiExtension(
       convertToLlm: runtimeDeps.convertToLlm,
       recordUsageInPi: runtimeDeps.recordUsageInPi,
       mutationController,
+      setLatestSuggestion,
     };
 
     // Run prediction asynchronously without blocking Pi's `agent_settled` dispatch.

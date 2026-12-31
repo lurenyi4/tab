@@ -122,6 +122,7 @@ describe("P1 Data-Loss Bug (db6a4665): tab uninstall --dry-run leaves all 4 host
         `${JSON.stringify({ "user-sibling-hook": { enabled: true, Stop: [{ type: "command", command: "echo user-agy-hook" }] } }, null, 2)}\n`,
       );
 
+      const agySettingsDir = join(dir, "agy-settings");
       const env: NodeJS.ProcessEnv = {
         ...process.env,
         TAB_HOME: tabHome,
@@ -129,6 +130,7 @@ describe("P1 Data-Loss Bug (db6a4665): tab uninstall --dry-run leaves all 4 host
         PI_AGENT_DIR: piAgentDir,
         CLAUDE_CONFIG_DIR: claudeCfg,
         ANTIGRAVITY_CONFIG_DIR: geminiCfg,
+        ANTIGRAVITY_SETTINGS_DIR: agySettingsDir,
       };
 
       // Install tab hooks/extensions across all 4 adapters
@@ -141,7 +143,8 @@ describe("P1 Data-Loss Bug (db6a4665): tab uninstall --dry-run leaves all 4 host
       assert.equal(installCode, 0);
 
       // Snapshot exact file contents on disk after install
-      const files = [codexHooksPath, piSettingsPath, claudeSettingsPath, agyHooksPath];
+      const agySettingsPath = join(agySettingsDir, "settings.json");
+      const files = [codexHooksPath, piSettingsPath, claudeSettingsPath, agyHooksPath, agySettingsPath];
       const beforeDryRun = new Map<string, string>();
       for (const f of files) {
         assert.equal(existsSync(f), true, `Expected installed file ${f}`);
@@ -170,13 +173,16 @@ describe("P1 Data-Loss Bug (db6a4665): tab uninstall --dry-run leaves all 4 host
       assert.equal(parsedDry.plans.length, 4);
 
       for (const plan of parsedDry.plans) {
-        assert.equal(plan.changes.length, 1);
-        assert.equal(
-          plan.changes[0]!.action,
-          "update",
-          `Expected dry-run uninstall plan for ${plan.agent} to report "update"`,
-        );
-        assert.ok(plan.changes[0]!.preview, `Expected preview for ${plan.agent}`);
+        const expectedChanges = plan.agent === "antigravity" ? 2 : 1;
+        assert.equal(plan.changes.length, expectedChanges);
+        for (const change of plan.changes) {
+          assert.equal(
+            change.action,
+            "update",
+            `Expected dry-run uninstall plan for ${plan.agent} (${change.filePath}) to report "update"`,
+          );
+          assert.ok(change.preview, `Expected preview for ${plan.agent} (${change.filePath})`);
+        }
       }
 
       // CRITICAL INVARIANT: every single file on disk MUST be byte-for-byte untouched!

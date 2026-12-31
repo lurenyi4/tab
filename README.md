@@ -102,9 +102,11 @@ tab clip latest
 tab clip copy           # writes latest suggestion to system clipboard on demand
 tab clip osc52          # opt-in OSC 52 copy over compatible SSH terminals
 
-# 4b. Terminal statusline (KV cache hit %, next-input preview & truthful clipboard paste hint)
-tab statusline          # standalone or piped Claude Code statusLine JSON (auto-wired by `tab install claude`)
-tab statusline --json   # structured view-model for debugging/scripting
+# 4b. Terminal statusline (KV cache hit %, freshness age, next-input preview & truthful clipboard paste hint)
+tab statusline                 # standalone or piped Claude Code / Antigravity (`agy`) statusLine JSON
+                               # (auto-wired by `tab install claude` & `tab install antigravity`)
+tab statusline --agent codex   # standalone for Codex (or tmux: `set -g status-right '#(tab statusline --agent codex --width 80)'`)
+tab statusline --json          # structured view-model for debugging/scripting
 
 # 5. Inspect, calibrate, drift-test, or revert global SOUL.md preferences
 tab soul show

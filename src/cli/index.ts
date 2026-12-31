@@ -2109,21 +2109,28 @@ function formatStatuslineHelp(): string {
   return `Usage:
   tab statusline [--cwd <dir>] [--session <id>] [--agent <id>] [--width <n>] [--ttl-ms <ms>] [--platform <darwin|linux|win32>] [--color|--no-color] [--json]
 
-Reads optional Claude Code \`statusLine\` JSON from stdin, merges it with local
-\`tab-intent\` prediction state, KV-Cache hit telemetry, and truthful clipboard
-status, and prints a single-line terminal statusline.
+Reads optional host \`statusLine\` JSON from stdin (Claude Code or Antigravity CLI \`agy\`),
+merges it with local \`tab-intent\` prediction state, KV-Cache hit telemetry, and truthful
+clipboard status, and prints a single-line terminal statusline.
 
 Options:
   --cwd <dir>         Project directory for local prediction lookup
   --session <id>      Session ID override for local prediction lookup
   --agent <id>        Filter local prediction lookup by agent (claude, codex, pi, antigravity)
-  --width <n>         Maximum terminal width in columns (default: $COLUMNS or 120)
+  --width <n>         Maximum terminal width in columns (default: stdin terminal_width, stdout columns, $COLUMNS, or 120)
   --ttl-ms <ms>       Freshness TTL before marking predictions stale (default: 900000)
   --platform <os>     Override paste-hint platform (darwin, linux, win32)
   --color             Enable ANSI color styling
   --no-color          Disable ANSI color styling (default)
   --json              Emit structured JSON view-model and rendered text
   -h, --help          Show help for \`tab statusline\`
+
+Host Integrations:
+  Claude Code:  Wired automatically via \`tab install claude\` (~/.claude/settings.json)
+  Antigravity:  Wired automatically via \`tab install antigravity\` (~/.gemini/antigravity-cli/settings.json)
+  Codex:        Codex [tui] status_line only supports built-in items; use standalone or tmux/shell:
+                tab statusline --agent codex [--json]
+                tmux: set -g status-right '#(tab statusline --agent codex --width 80)'
 `;
 }
 
@@ -2188,7 +2195,7 @@ async function cmdStatusline(
 
   let stdinText = io.stdinText;
   if (stdinText === undefined && !process.stdin.isTTY) {
-    stdinText = await readStdinTextSafely(150);
+    stdinText = await readStdinTextSafely(200);
   }
 
   const paths = resolveTabPaths(undefined, env);
@@ -2199,6 +2206,7 @@ async function cmdStatusline(
     sessionId: values.session?.trim() || undefined,
     agent,
     width,
+    stdoutColumns: process.stdout.columns,
     color,
     staleTtlMs,
     platform,

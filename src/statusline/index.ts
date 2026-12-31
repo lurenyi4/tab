@@ -32,6 +32,7 @@ export interface BuildStatuslineOptions {
   sessionId?: string;
   agent?: AgentId;
   width?: number;
+  stdoutColumns?: number;
   color?: boolean;
   staleTtlMs?: number;
   platform?: NodeJS.Platform;
@@ -46,6 +47,7 @@ export interface StatuslineReport {
   host: ParsedHostStatuslinePayload | null;
   snapshot: StatuslinePredictionSnapshot | null;
   snapshotSource: "state_file" | "sqlite_readonly" | "none";
+  effectiveWidth: number;
   stdinParseError?: string;
 }
 
@@ -62,11 +64,21 @@ export function buildStatuslineReport(options: BuildStatuslineOptions = {}): Sta
   const effectiveCwd = options.cwd?.trim() || host?.cwd || host?.projectDir;
   const projectKey = effectiveCwd ? deriveProjectIdentity(effectiveCwd).projectKey : undefined;
 
-  const lookup = readStatuslineSnapshot(paths, {
+  const preferredAgent = options.agent ?? host?.detectedAgent;
+  let lookup = readStatuslineSnapshot(paths, {
     ...(effectiveSessionId ? { sessionId: effectiveSessionId, strictSession: true } : {}),
     ...(projectKey ? { projectKey } : {}),
-    ...(options.agent ? { agent: options.agent } : {}),
+    ...(preferredAgent ? { agent: preferredAgent } : {}),
   });
+
+  // If agent was only auto-detected (not explicitly requested via --agent) and no
+  // agent-scoped snapshot matched, fall back to unscoped lookup for the same session/project.
+  if (!lookup.snapshot && !options.agent && host?.detectedAgent) {
+    lookup = readStatuslineSnapshot(paths, {
+      ...(effectiveSessionId ? { sessionId: effectiveSessionId, strictSession: true } : {}),
+      ...(projectKey ? { projectKey } : {}),
+    });
+  }
 
   const viewModel = resolveStatuslineViewModel({
     host,
@@ -77,12 +89,18 @@ export function buildStatuslineReport(options: BuildStatuslineOptions = {}): Sta
   });
 
   const envCols = env.COLUMNS ? Number.parseInt(env.COLUMNS, 10) : NaN;
-  const width =
+  const stdoutCols =
+    options.stdoutColumns !== undefined && Number.isFinite(options.stdoutColumns) && options.stdoutColumns > 0
+      ? Math.floor(options.stdoutColumns)
+      : undefined;
+  const effectiveWidth =
     options.width ??
+    host?.terminalWidth ??
+    stdoutCols ??
     (Number.isFinite(envCols) && envCols > 0 ? envCols : DEFAULT_STATUSLINE_WIDTH);
 
   const text = renderStatuslineText(viewModel, {
-    width,
+    width: effectiveWidth,
     color: options.color === true,
   });
 
@@ -92,6 +110,7 @@ export function buildStatuslineReport(options: BuildStatuslineOptions = {}): Sta
     host,
     snapshot: lookup.snapshot,
     snapshotSource: lookup.source,
+    effectiveWidth,
     ...(stdinParseError ? { stdinParseError } : {}),
   };
 }

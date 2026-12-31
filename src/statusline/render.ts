@@ -29,6 +29,8 @@ export interface StatuslineViewModel {
   costUsd: number | null;
   kvCacheHitRate: number | null;
   kvCacheSource: KvCacheSource;
+  /** Concise truthful freshness age label (e.g., "12s", "2m") when a real timestamp exists; null otherwise. */
+  kvCacheAgeLabel: string | null;
   hostKvCacheHitRate: number | null;
   tabKvCacheHitRate: number | null;
   state: StatuslinePredictionState;
@@ -133,6 +135,16 @@ function formatPercent(ratio: number): string {
   return `${pct}%`;
 }
 
+/** Format a truthful, concise elapsed age string (e.g. "0s", "42s", "3m", "2h"). */
+export function formatFreshnessAge(ageMs: number): string {
+  const secs = Math.max(0, Math.floor(ageMs / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  return `${hours}h`;
+}
+
 function formatHonestNonClipboardBadge(status: ClipboardWriteStatus): string {
   switch (status) {
     case "failed":
@@ -202,6 +214,7 @@ export function resolveStatuslineViewModel(
       costUsd,
       kvCacheHitRate,
       kvCacheSource,
+      kvCacheAgeLabel: null,
       hostKvCacheHitRate,
       tabKvCacheHitRate,
       state: "idle",
@@ -220,6 +233,8 @@ export function resolveStatuslineViewModel(
   const ageMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : null;
   const expiredByTtl = staleTtlMs > 0 && ageMs !== null && ageMs > staleTtlMs;
   const isStale = snapshot.stale || snapshot.deliveryStatus === "stale" || expiredByTtl;
+  const kvCacheAgeLabel =
+    kvCacheHitRate !== null && ageMs !== null && !isStale ? formatFreshnessAge(ageMs) : null;
 
   if (isStale) {
     return {
@@ -228,6 +243,7 @@ export function resolveStatuslineViewModel(
       costUsd,
       kvCacheHitRate,
       kvCacheSource,
+      kvCacheAgeLabel: null,
       hostKvCacheHitRate,
       tabKvCacheHitRate,
       state: "stale",
@@ -249,6 +265,7 @@ export function resolveStatuslineViewModel(
       costUsd,
       kvCacheHitRate,
       kvCacheSource,
+      kvCacheAgeLabel,
       hostKvCacheHitRate,
       tabKvCacheHitRate,
       state: "human_required",
@@ -270,6 +287,7 @@ export function resolveStatuslineViewModel(
       costUsd,
       kvCacheHitRate,
       kvCacheSource,
+      kvCacheAgeLabel,
       hostKvCacheHitRate,
       tabKvCacheHitRate,
       state: "abstained",
@@ -292,6 +310,7 @@ export function resolveStatuslineViewModel(
       costUsd,
       kvCacheHitRate,
       kvCacheSource,
+      kvCacheAgeLabel,
       hostKvCacheHitRate,
       tabKvCacheHitRate,
       state: "abstained",
@@ -313,6 +332,7 @@ export function resolveStatuslineViewModel(
       costUsd,
       kvCacheHitRate,
       kvCacheSource,
+      kvCacheAgeLabel,
       hostKvCacheHitRate,
       tabKvCacheHitRate,
       state: "v2_injected",
@@ -339,6 +359,7 @@ export function resolveStatuslineViewModel(
       costUsd,
       kvCacheHitRate,
       kvCacheSource,
+      kvCacheAgeLabel,
       hostKvCacheHitRate,
       tabKvCacheHitRate,
       state: "clipboard_ready",
@@ -366,6 +387,7 @@ export function resolveStatuslineViewModel(
     costUsd,
     kvCacheHitRate,
     kvCacheSource,
+    kvCacheAgeLabel,
     hostKvCacheHitRate,
     tabKvCacheHitRate,
     state: nonClipState,
@@ -400,21 +422,36 @@ export function renderStatuslineText(
   const sep = " │ ";
   const sepWidth = displayWidth(sep);
 
-  const metricSegments: Array<{ plain: string; styled: string }> = [];
+  const secondarySegments: Array<{ plain: string; styled: string }> = [];
   if (vm.model) {
-    metricSegments.push({ plain: vm.model, styled: ansiWrap(vm.model, "1;36", color) });
+    secondarySegments.push({ plain: vm.model, styled: ansiWrap(vm.model, "1;36", color) });
   }
   if (vm.contextUsedPercentage !== null) {
     const label = `Ctx ${vm.contextUsedPercentage}%`;
-    metricSegments.push({ plain: label, styled: ansiWrap(label, "33", color) });
+    secondarySegments.push({ plain: label, styled: ansiWrap(label, "33", color) });
   }
-  if (vm.kvCacheHitRate !== null) {
-    const label = `KV ${formatPercent(vm.kvCacheHitRate)}`;
-    metricSegments.push({ plain: label, styled: ansiWrap(label, "32", color) });
-  } else if (vm.model !== null || vm.predictionPreview !== null) {
-    const label = "KV n/a";
-    metricSegments.push({ plain: label, styled: ansiWrap(label, "90", color) });
-  }
+
+  const kvBaseLabel =
+    vm.kvCacheHitRate !== null
+      ? `KV ${formatPercent(vm.kvCacheHitRate)}`
+      : vm.model !== null || vm.predictionPreview !== null
+        ? "KV n/a"
+        : null;
+  const kvFullLabel =
+    kvBaseLabel && vm.kvCacheHitRate !== null && vm.kvCacheAgeLabel
+      ? `${kvBaseLabel} (${vm.kvCacheAgeLabel})`
+      : kvBaseLabel;
+  const kvColor = vm.kvCacheHitRate !== null ? "32" : "90";
+  const kvSegmentFull = kvFullLabel
+    ? { plain: kvFullLabel, styled: ansiWrap(kvFullLabel, kvColor, color) }
+    : null;
+  const kvSegmentShort = kvBaseLabel
+    ? { plain: kvBaseLabel, styled: ansiWrap(kvBaseLabel, kvColor, color) }
+    : null;
+
+  const metricSegments = kvSegmentFull
+    ? [...secondarySegments, kvSegmentFull]
+    : [...secondarySegments];
 
   const badgeColor =
     vm.clipboardReady
@@ -433,46 +470,88 @@ export function renderStatuslineText(
     if (displayWidth(plainLine) <= maxWidth) {
       return [...metricSegments.map((s) => s.styled), badgeStyled].join(sep);
     }
+    // Drop secondary metrics first so KV cache hit % and status badge stay intact
+    for (const kvSeg of [kvSegmentFull, kvSegmentShort]) {
+      if (!kvSeg) continue;
+      const kvOnlyPlain = `${kvSeg.plain}${sep}${badgePlain}`;
+      if (displayWidth(kvOnlyPlain) <= maxWidth) {
+        return `${kvSeg.styled}${sep}${badgeStyled}`;
+      }
+    }
     return truncateToDisplayWidth(plainLine, maxWidth);
   }
 
-  // Compute remaining column budget for `Next: "<preview>"`
+  const nextPrefix = 'Next: "';
+  const nextSuffix = '"';
+  const quoteOverhead = displayWidth(nextPrefix) + displayWidth(nextSuffix);
+
+  // Tier 1: Full metrics (model, Ctx, KV + freshness) + Next preview + full badge
   const metricsWidth =
     metricSegments.reduce((sum, s) => sum + displayWidth(s.plain), 0) +
     (metricSegments.length > 0 ? metricSegments.length * sepWidth : 0);
-  const badgeWidth = displayWidth(badgePlain) + sepWidth;
-  const nextPrefix = 'Next: "';
-  const nextSuffix = '"';
-  const fixedOverhead = metricsWidth + badgeWidth + displayWidth(nextPrefix) + displayWidth(nextSuffix);
-
-  const previewBudget = maxWidth - fixedOverhead;
-  if (previewBudget >= 8) {
-    const truncatedPreview = truncateToDisplayWidth(vm.predictionPreview, previewBudget);
+  const fullBadgeWidth = displayWidth(badgePlain) + sepWidth;
+  const fullPreviewBudget = maxWidth - (metricsWidth + fullBadgeWidth + quoteOverhead);
+  if (fullPreviewBudget >= 8) {
+    const truncatedPreview = truncateToDisplayWidth(vm.predictionPreview, fullPreviewBudget);
     const nextStyled = `${ansiWrap("Next:", "1", color)} "${truncatedPreview}"`;
     return [...metricSegments.map((s) => s.styled), nextStyled, badgeStyled].join(sep);
   }
 
-  // Very narrow terminal fallback: prioritize KV cache + preview + paste badge.
-  const compactSegments: string[] = [];
-  if (vm.kvCacheHitRate !== null) {
-    compactSegments.push(`KV ${formatPercent(vm.kvCacheHitRate)}`);
+  // Tier 2: Drop secondary metrics (model, Ctx), keeping KV(+age) + Next preview + full badge
+  for (const kvSeg of [kvSegmentFull, kvSegmentShort]) {
+    const kvParts = kvSeg ? [kvSeg] : [];
+    const kvOverhead = kvSeg ? displayWidth(kvSeg.plain) + sepWidth : 0;
+    const tier2Budget = maxWidth - (kvOverhead + fullBadgeWidth + quoteOverhead);
+    if (tier2Budget >= 6) {
+      const truncatedPreview = truncateToDisplayWidth(vm.predictionPreview, tier2Budget);
+      const nextStyled = `${ansiWrap("Next:", "1", color)} "${truncatedPreview}"`;
+      return [...kvParts.map((s) => s.styled), nextStyled, badgeStyled].join(sep);
+    }
   }
-  const compactBadge = vm.clipboardReady ? `📋 ${vm.pasteShortcut}` : badgePlain;
-  const compactOverhead =
-    compactSegments.reduce((sum, s) => sum + displayWidth(s) + sepWidth, 0) +
-    displayWidth(compactBadge) +
-    sepWidth +
-    displayWidth(nextPrefix) +
-    displayWidth(nextSuffix);
-  const compactPreviewBudget = Math.max(6, maxWidth - compactOverhead);
-  const compactPreview = truncateToDisplayWidth(vm.predictionPreview, compactPreviewBudget);
-  const compactLine = [...compactSegments, `${nextPrefix}${compactPreview}${nextSuffix}`, compactBadge].join(sep);
-  return truncateToDisplayWidth(compactLine, maxWidth);
+
+  // Tier 3: Narrow terminal — keep KV cache hit % and truthful paste hint intact,
+  // truncating or dropping preview so the paste hint is NEVER clipped off-screen.
+  const compactBadgePlain = vm.clipboardReady
+    ? `📋 ${vm.pasteShortcut}`
+    : vm.state === "clipboard_failed"
+      ? "⚠ clip failed"
+      : vm.state === "clipboard_disabled"
+        ? "clip off"
+        : badgePlain;
+  const compactBadgeStyled = ansiWrap(compactBadgePlain, badgeColor, color);
+  const compactBadgeWidth = displayWidth(compactBadgePlain);
+
+  for (const kvSeg of [kvSegmentFull, kvSegmentShort]) {
+    const kvWidth = kvSeg ? displayWidth(kvSeg.plain) : 0;
+    const kvPlusSep = kvSeg ? kvWidth + sepWidth : 0;
+    // Try with `"<preview>"`
+    const minimalQuoteOverhead = 2; // opening + closing `"`
+    const previewBudget = maxWidth - (kvPlusSep + minimalQuoteOverhead + sepWidth + compactBadgeWidth);
+    if (previewBudget >= 4) {
+      const truncatedPreview = truncateToDisplayWidth(vm.predictionPreview, previewBudget);
+      const parts = [
+        ...(kvSeg ? [kvSeg.styled] : []),
+        `"${truncatedPreview}"`,
+        compactBadgeStyled,
+      ];
+      return parts.join(sep);
+    }
+    // Ultra-narrow: drop preview entirely, preserve KV + compact paste hint intact
+    if (kvSeg && kvWidth + sepWidth + compactBadgeWidth <= maxWidth) {
+      return `${kvSeg.styled}${sep}${compactBadgeStyled}`;
+    }
+  }
+
+  // Extreme-narrow fallback: preserve compact paste hint intact if it fits
+  if (compactBadgeWidth <= maxWidth) {
+    return compactBadgeStyled;
+  }
+  return truncateToDisplayWidth(compactBadgePlain, maxWidth);
 }
 
 /**
  * Format a concise statusline string for Pi's native `ctx.ui.setStatus("tab-intent", ...)`.
- * Always preserves truthful clipboard readiness and honest KV cache hit rate.
+ * Always preserves truthful clipboard readiness, honest KV cache hit rate, and freshness age.
  */
 export function formatPiStatusline(
   snapshot: StatuslinePredictionSnapshot,
@@ -487,14 +566,25 @@ export function formatPiStatusline(
   });
 
   const maxWidth = options.width ?? 100;
-  const kvTag = vm.kvCacheHitRate !== null ? `KV ${formatPercent(vm.kvCacheHitRate)}` : "KV n/a";
+  const kvBase = vm.kvCacheHitRate !== null ? `KV ${formatPercent(vm.kvCacheHitRate)}` : "KV n/a";
+  const kvTag = vm.kvCacheHitRate !== null && vm.kvCacheAgeLabel ? `${kvBase} (${vm.kvCacheAgeLabel})` : kvBase;
   if (!vm.predictionPreview) {
     return truncateToDisplayWidth(`tab │ ${kvTag} │ ${vm.statusBadge}`, maxWidth);
   }
 
   const prefix = `tab │ ${kvTag} │ Next: "`;
   const suffix = `" │ ${vm.statusBadge}`;
-  const budget = Math.max(12, maxWidth - displayWidth(prefix) - displayWidth(suffix));
-  const preview = truncateToDisplayWidth(vm.predictionPreview, budget);
-  return `${prefix}${preview}${suffix}`;
+  const budget = maxWidth - displayWidth(prefix) - displayWidth(suffix);
+  if (budget >= 8) {
+    const preview = truncateToDisplayWidth(vm.predictionPreview, budget);
+    return `${prefix}${preview}${suffix}`;
+  }
+  const compactBadge = vm.clipboardReady ? `📋 ${vm.pasteShortcut}` : vm.statusBadge;
+  const compactPrefix = `tab │ ${kvBase} │ "`;
+  const compactSuffix = `" │ ${compactBadge}`;
+  const compactBudget = maxWidth - displayWidth(compactPrefix) - displayWidth(compactSuffix);
+  if (compactBudget >= 4) {
+    return `${compactPrefix}${truncateToDisplayWidth(vm.predictionPreview, compactBudget)}${compactSuffix}`;
+  }
+  return truncateToDisplayWidth(`${kvBase} │ ${compactBadge}`, maxWidth);
 }
