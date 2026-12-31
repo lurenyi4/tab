@@ -1111,6 +1111,7 @@ export class SoulCalibrator {
         const proposal: ProposeSoulRuleInput = {
           id: ruleId,
           section: "continuation_style",
+          slot: `continuation.${ruleId}`,
           appliesWhen: "Following up on recurring coding workflow turns",
           judgment,
           action,

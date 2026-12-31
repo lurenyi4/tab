@@ -1315,4 +1315,204 @@ test("SoulCalibrator promotes new bilingual Diamond Delivery templates (>= 2 evi
   }
 });
 
+test("Global rule_delta_* clusters retain distinct habits (including legacy slotless rule_delta_*), preserve slot on update, and support explicit supersedesRuleIds + undo", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const db = openTabDatabase(dbPath);
+  try {
+    const historyStore = new HistoryStore(db);
+    const predictionStore = new PredictionStore(db);
+    const soulStore = new SoulStore({ soulPath, db });
+    soulStore.ensureInitialized();
+
+    // 1. Seed a pre-existing legacy slotless `rule_delta_*` rule in `soul_state`
+    const legacySeed = soulStore.proposeOrApplyRule({
+      id: "rule_delta_legacy0001",
+      section: "continuation_style",
+      appliesWhen: "Following up on recurring coding workflow turns",
+      judgment: 'Consistently adds or prefers "show diff summary first" in follow-up prompts',
+      action: 'Incorporate "show diff summary first" when predicting similar follow-up steps',
+      evidence: [
+        { agent: "claude", sessionId: "legacy_s1", messageIndex: 1, projectKey: "proj_legacy_a", timestamp: "2026-12-15T10:00:00.000Z" },
+        { agent: "codex", sessionId: "legacy_s2", messageIndex: 2, projectKey: "proj_legacy_b", timestamp: "2026-12-15T11:00:00.000Z" },
+      ],
+      timestamp: "2026-12-15T12:00:00.000Z",
+    });
+    assert.equal(legacySeed.applied, true);
+    assert.equal(soulStore.getRule("rule_delta_legacy0001")?.slot, undefined);
+
+    const calibrator = new SoulCalibrator({
+      soulStore,
+      historyStore,
+      predictionStore,
+    });
+
+    // 2. Promote 2 distinct global edit-delta clusters via genuine human_edited_suggestion turns
+    // Cluster A: consistently adds "list edge cases first"
+    predictionStore.savePrediction(
+      makePred("pred_delta_a1", "sess_delta_a1", "Update the parser handler", "2026-12-20T10:00:00.000Z", "proj_a"),
+    );
+    const a1 = calibrator.observeNextUserTurn({
+      agent: "claude",
+      sessionId: "sess_delta_a1",
+      projectKey: "proj_a",
+      projectRoot: "/tmp/proj_a",
+      sourceMessageId: "m_delta_a1",
+      messageIndex: 1,
+      text: "Update the parser handler; list edge cases first",
+      timestamp: "2026-12-20T10:01:00.000Z",
+    });
+    assert.equal(a1.resolvedProvenance, "human_edited_suggestion");
+
+    predictionStore.savePrediction({
+      ...makePred("pred_delta_a2", "sess_delta_a2", "Update the router middleware", "2026-12-20T10:05:00.000Z", "proj_b"),
+      agent: "codex",
+    });
+    const a2 = calibrator.observeNextUserTurn({
+      agent: "codex",
+      sessionId: "sess_delta_a2",
+      projectKey: "proj_b",
+      projectRoot: "/tmp/proj_b",
+      sourceMessageId: "m_delta_a2",
+      messageIndex: 1,
+      text: "Update the router middleware; list edge cases first",
+      timestamp: "2026-12-20T10:06:00.000Z",
+    });
+    assert.equal(a2.resolvedProvenance, "human_edited_suggestion");
+
+    // Cluster B: consistently adds "keep changes scoped to one module"
+    predictionStore.savePrediction(
+      makePred("pred_delta_b1", "sess_delta_b1", "Clean up the logger helper", "2026-12-20T10:10:00.000Z", "proj_a"),
+    );
+    const b1 = calibrator.observeNextUserTurn({
+      agent: "claude",
+      sessionId: "sess_delta_b1",
+      projectKey: "proj_a",
+      projectRoot: "/tmp/proj_a",
+      sourceMessageId: "m_delta_b1",
+      messageIndex: 1,
+      text: "Clean up the logger helper; keep changes scoped to one module",
+      timestamp: "2026-12-20T10:11:00.000Z",
+    });
+    assert.equal(b1.resolvedProvenance, "human_edited_suggestion");
+
+    predictionStore.savePrediction({
+      ...makePred("pred_delta_b2", "sess_delta_b2", "Clean up the metrics formatter", "2026-12-20T10:15:00.000Z", "proj_b"),
+      agent: "codex",
+    });
+    const b2 = calibrator.observeNextUserTurn({
+      agent: "codex",
+      sessionId: "sess_delta_b2",
+      projectKey: "proj_b",
+      projectRoot: "/tmp/proj_b",
+      sourceMessageId: "m_delta_b2",
+      messageIndex: 1,
+      text: "Clean up the metrics formatter; keep changes scoped to one module",
+      timestamp: "2026-12-20T10:16:00.000Z",
+    });
+    assert.equal(b2.resolvedProvenance, "human_edited_suggestion");
+
+    // All 3 distinct `rule_delta_*` rules (legacy slotless + 2 newly promoted) MUST coexist
+    const deltaRules = soulStore.listRules().filter((r) => r.id.startsWith("rule_delta_"));
+    assert.equal(
+      deltaRules.length,
+      3,
+      `Expected 3 coexisting rule_delta_* rules, got ${deltaRules.length}: ${deltaRules.map((r) => r.id).join(", ")}`,
+    );
+    assert.ok(soulStore.getRule("rule_delta_legacy0001"), "Legacy slotless rule_delta_* must not be clobbered");
+
+    const newlyPromotedDeltas = deltaRules.filter((r) => r.id !== "rule_delta_legacy0001");
+    assert.equal(newlyPromotedDeltas.length, 2);
+    for (const r of newlyPromotedDeltas) {
+      assert.equal(r.slot, `continuation.${r.id}`);
+    }
+
+    const mdContent = readFileSync(soulPath, "utf8");
+    for (const r of deltaRules) {
+      assert.ok(mdContent.includes(`[${r.id}]`), `SOUL.md must render ${r.id}`);
+    }
+
+    // 3. Updating an existing slotted rule WITHOUT re-passing `slot` preserves its distinct-slot protection
+    const slottedA = soulStore.proposeOrApplyRule({
+      id: "rule_slotted_alpha",
+      section: "continuation_style",
+      slot: "continuation.alpha",
+      appliesWhen: "Following up on recurring coding workflow turns",
+      judgment: "Prefer summarizing open questions before proposing edits",
+      action: "Suggest summarizing open questions before editing code",
+      evidence: [
+        { agent: "claude", sessionId: "sa1", messageIndex: 1, projectKey: "proj_a", timestamp: "2026-12-20T11:00:00.000Z" },
+        { agent: "codex", sessionId: "sa2", messageIndex: 2, projectKey: "proj_b", timestamp: "2026-12-20T11:01:00.000Z" },
+      ],
+      timestamp: "2026-12-20T11:02:00.000Z",
+    });
+    assert.equal(slottedA.applied, true);
+
+    const slottedB = soulStore.proposeOrApplyRule({
+      id: "rule_slotted_beta",
+      section: "continuation_style",
+      slot: "continuation.beta",
+      appliesWhen: "Following up on recurring coding workflow turns",
+      judgment: "Prefer listing affected modules before applying multi-file edits",
+      action: "Suggest listing affected modules before multi-file edits",
+      evidence: [
+        { agent: "claude", sessionId: "sb1", messageIndex: 1, projectKey: "proj_a", timestamp: "2026-12-20T11:03:00.000Z" },
+        { agent: "codex", sessionId: "sb2", messageIndex: 2, projectKey: "proj_b", timestamp: "2026-12-20T11:04:00.000Z" },
+      ],
+      timestamp: "2026-12-20T11:05:00.000Z",
+    });
+    assert.equal(slottedB.applied, true);
+
+    // Update rule_slotted_alpha WITHOUT passing `slot` -> must keep its slot and NOT supersede rule_slotted_beta or any rule_delta_*
+    const updatedAlpha = soulStore.proposeOrApplyRule({
+      id: "rule_slotted_alpha",
+      section: "continuation_style",
+      appliesWhen: "Following up on recurring coding workflow turns",
+      judgment: "Prefer summarizing open questions and assumptions before proposing edits",
+      action: "Suggest summarizing open questions and assumptions before editing code",
+      evidence: [
+        { agent: "pi", sessionId: "sa3", messageIndex: 3, projectKey: "proj_c", timestamp: "2026-12-20T11:06:00.000Z" },
+      ],
+      timestamp: "2026-12-20T11:07:00.000Z",
+    });
+    assert.equal(updatedAlpha.applied, true);
+    assert.equal(updatedAlpha.supersededRuleIds, undefined);
+    assert.equal(soulStore.getRule("rule_slotted_alpha")?.slot, "continuation.alpha");
+    assert.ok(soulStore.getRule("rule_slotted_beta"), "Distinct slotted sibling must remain intact");
+    assert.equal(
+      soulStore.listRules().filter((r) => r.id.startsWith("rule_delta_")).length,
+      3,
+      "All 3 rule_delta_* rules must remain intact",
+    );
+
+    // 4. Explicit `supersedesRuleIds` supersedes a `rule_delta_*` rule cleanly, and `undoLastChange()` restores it
+    const explicitSupersede = soulStore.proposeOrApplyRule({
+      id: "rule_delta_replacement",
+      section: "continuation_style",
+      slot: "continuation.rule_delta_replacement",
+      appliesWhen: "Following up on recurring coding workflow turns",
+      judgment: "Prefer concise bulleted diff summaries before applying follow-up changes",
+      action: "Suggest a concise bulleted diff summary before applying changes",
+      supersedesRuleIds: ["rule_delta_legacy0001"],
+      evidence: [
+        { agent: "claude", sessionId: "sr1", messageIndex: 1, projectKey: "proj_a", timestamp: "2026-12-20T12:00:00.000Z" },
+        { agent: "codex", sessionId: "sr2", messageIndex: 2, projectKey: "proj_b", timestamp: "2026-12-20T12:01:00.000Z" },
+      ],
+      timestamp: "2026-12-20T12:02:00.000Z",
+    });
+    assert.equal(explicitSupersede.applied, true);
+    assert.equal(explicitSupersede.action, "update");
+    assert.deepEqual(explicitSupersede.supersededRuleIds, ["rule_delta_legacy0001"]);
+    assert.equal(soulStore.getRule("rule_delta_legacy0001"), null);
+    assert.ok(soulStore.getRule("rule_delta_replacement"));
+
+    const undoRes = soulStore.undoLastChange();
+    assert.equal(undoRes.undone, true);
+    assert.ok(soulStore.getRule("rule_delta_legacy0001"), "undoLastChange must restore explicitly superseded rule_delta_*");
+    assert.equal(soulStore.getRule("rule_delta_replacement"), null);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 

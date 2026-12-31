@@ -373,6 +373,16 @@ function isEquivalentTriggerScope(a: string, b: string): boolean {
   return union > 0 && shared / union >= 0.75;
 }
 
+function resolveEffectiveSlot(rule: { id: string; slot?: string }): string | null {
+  const explicit = rule.slot?.trim().toLowerCase();
+  if (explicit) return explicit;
+  const trimmedId = rule.id.trim().toLowerCase();
+  if (trimmedId.startsWith("rule_delta_")) {
+    return `continuation.${trimmedId}`;
+  }
+  return null;
+}
+
 function findSupersededRuleIndices(
   rules: readonly StoredSoulRule[],
   candidate: {
@@ -386,7 +396,7 @@ function findSupersededRuleIndices(
   const explicitIds = new Set(
     (candidate.supersedesRuleIds ?? []).map((id) => id.trim()).filter(Boolean),
   );
-  const normalizedSlot = candidate.slot?.trim().toLowerCase() || null;
+  const normalizedSlot = resolveEffectiveSlot(candidate);
   const indices: number[] = [];
 
   for (let i = 0; i < rules.length; i++) {
@@ -398,13 +408,13 @@ function findSupersededRuleIndices(
       continue;
     }
 
-    const existingSlot = existing.slot?.trim().toLowerCase() || null;
+    const existingSlot = resolveEffectiveSlot(existing);
     if (normalizedSlot && existingSlot && normalizedSlot === existingSlot) {
       indices.push(i);
       continue;
     }
 
-    // If both rules declare distinct explicit slots, keep them separate.
+    // If both rules declare distinct explicit (or implicit rule_delta_*) slots, keep them separate.
     if (normalizedSlot && existingSlot && normalizedSlot !== existingSlot) {
       continue;
     }
@@ -1096,10 +1106,11 @@ export class SoulStore {
     } => {
       const beforeRules = structuredClone(state.rules);
       const existingIdx = state.rules.findIndex((r) => r.id === ruleId);
+      const effectiveSlot = slot ?? (existingIdx >= 0 ? state.rules[existingIdx]!.slot : undefined);
       const supersededIndices = findSupersededRuleIndices(state.rules, {
         id: ruleId,
         section,
-        slot,
+        slot: effectiveSlot,
         appliesWhen: input.appliesWhen,
         supersedesRuleIds: input.supersedesRuleIds,
       });
