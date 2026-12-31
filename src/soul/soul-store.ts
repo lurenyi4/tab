@@ -95,6 +95,10 @@ export interface ProposeSoulRuleInput {
   id?: string;
   section?: SoulSectionId;
   category?: SoulCategory;
+  /** Optional canonical scope/slot key for in-place superseding of stale/conflicting rules. */
+  slot?: string;
+  /** Optional explicit list of stale managed rule IDs superseded in place by this rule. */
+  supersedesRuleIds?: readonly string[];
   appliesWhen: string;
   judgment: string;
   action: string;
@@ -106,6 +110,11 @@ export interface ProposeSoulRuleInput {
 }
 
 export interface SoulIsolationValidation {
+  ok: boolean;
+  reasons: string[];
+}
+
+export interface SoulActionabilityValidation {
   ok: boolean;
   reasons: string[];
 }
@@ -125,6 +134,8 @@ export interface SoulMutationResult {
   action: "add" | "update" | "revert" | "rejected" | "dry_run";
   rule?: StoredSoulRule;
   revision?: number;
+  /** Rule IDs replaced in place when superseding stale/conflicting rules in the same scope/slot. */
+  supersededRuleIds?: string[];
   rejectionReasons?: string[];
 }
 
@@ -246,6 +257,170 @@ export function validateSoulRuleIsolation(
 }
 
 // ---------------------------------------------------------------------------
+// Three Profile Questions ("画像三问") — Actionability & In-Place Superseding
+// ---------------------------------------------------------------------------
+// Every promoted global SOUL.md rule maps cleanly to:
+//   情境/范围 (appliesWhen) → 可核查的信号 (evidence) → 待验证的偏好 (judgment) → 下次具体动作 (action)
+// and must pass:
+//   1. Portable across tasks/repos? (`validateSoulRuleIsolation`)
+//   2. Changes a concrete next action? (`validateSoulRuleActionability`)
+//   3. Replaces/supersedes stale conflicting judgment in place? (`findSupersededRuleIndices`)
+
+const VAGUE_TRIGGER_SCOPE_RE =
+  /^(?:always|whenever|in\s+general|at\s+all\s+times|after\s+any\s+turn|anytime|every\s+time|generally)\.?$|^(?:总是|任何时候|平时|平时交流时|所有情况|一直)[。.]?$/i;
+
+const PERSONALITY_OR_META_LABEL_RE =
+  /\b(?:is\s+a\s+(?:perfectionist|pragmatist|minimalist|senior|experienced|detail-oriented|picky|strict|impatient|fast)|user\s+is\s+(?:smart|careful|thorough|direct|strict|fast|picky|experienced|senior|pragmatic)|personality(?:\s+trait)?|character\s+trait|mindset\s+label)\b|是个(?:完美主义者|老手|资深|严厉|急性子)|性格(?:直接|急躁|严谨|挑剔)|注重细节的(?:人|开发者|工程师)|经验丰富的(?:人|开发者|工程师)/i;
+
+const NON_ACTIONABLE_PLATITUDE_RE =
+  /\b(?:write\s+clean(?:,?\s+maintainable)?\s+code|follow\s+(?:engineering\s+)?best\s+practices|be\s+(?:helpful|polite|thoughtful|thorough|careful|smart|nice|proactive)|do\s+a\s+good\s+job|high\s+quality\s+work|keep\s+improving|strive\s+for\s+excellence|respect\s+(?:their|user'?s)\s+(?:high\s+)?standards|adapt\s+to\s+(?:their|user'?s)\s+style)\b|^(?:continue|keep\s+going|be\s+better|do\s+better|handle\s+appropriately)\.?$|保持代码整洁|遵循最佳实践|尽量做好|认真负责|继续加油|好好回复|好好配合|尊重用户习惯/i;
+
+const CONCRETE_NEXT_ACTION_RE =
+  /\b(?:suggest|return|emit|run|check|verify|keep|format|restrict|block|abstain|confirm|inspect|scope|prefer|avoid|require|prioritize|include|incorporate|follow|ask|pause|prompt|propose|replace|delete|remove|simplify|challenge|trace|validate|use|match|preserve|skip|stop|limit|narrow|cite|flag|surface|recommend|favor|default)\b|建议|返回|运行|检查|验证|保持|避免|确认|优先|直接|询问|暂停|删除|简化|追问|排查|核查|区分|匹配|限制|不要|先查|先跑|先看|仅|只/i;
+
+/**
+ * Validate Question 2 of "画像三问" ("Changes a concrete next action?"):
+ * rejects vague personality/meta labels, generic platitudes, catch-all triggers,
+ * and actions that do not specify a concrete prediction behavior.
+ */
+export function validateSoulRuleActionability(
+  input: Pick<ProposeSoulRuleInput, "appliesWhen" | "judgment" | "action">,
+): SoulActionabilityValidation {
+  const reasons: string[] = [];
+  const appliesWhen = input.appliesWhen.trim();
+  const judgment = input.judgment.trim();
+  const action = input.action.trim();
+
+  if (!appliesWhen || !judgment || !action) {
+    reasons.push("missing_required_fields");
+    return { ok: false, reasons };
+  }
+
+  if (VAGUE_TRIGGER_SCOPE_RE.test(appliesWhen)) {
+    reasons.push("vague_trigger_scope");
+  }
+
+  if (PERSONALITY_OR_META_LABEL_RE.test(judgment) || PERSONALITY_OR_META_LABEL_RE.test(action)) {
+    reasons.push("personality_or_meta_label");
+  }
+
+  if (NON_ACTIONABLE_PLATITUDE_RE.test(action) || NON_ACTIONABLE_PLATITUDE_RE.test(judgment)) {
+    reasons.push("non_actionable_platitude");
+  }
+
+  const latinWords = action.match(/[a-z0-9_./:-]{2,}/gi)?.length ?? 0;
+  const cjkChars = (action.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) ?? []).length;
+  const hasSufficientActionSubstance = latinWords >= 2 || cjkChars >= 4;
+
+  if (!hasSufficientActionSubstance || !CONCRETE_NEXT_ACTION_RE.test(action)) {
+    reasons.push("missing_concrete_next_action");
+  }
+
+  return { ok: reasons.length === 0, reasons };
+}
+
+function normalizeScopeTokens(text: string): Set<string> {
+  const norm = text
+    .toLowerCase()
+    .replace(/[`"'“”‘’.,!?;:()[\]{}]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const stop = new Set([
+    "the",
+    "a",
+    "an",
+    "to",
+    "of",
+    "for",
+    "in",
+    "on",
+    "at",
+    "or",
+    "and",
+    "is",
+    "are",
+    "be",
+    "when",
+    "where",
+  ]);
+  const tokens = new Set<string>();
+  for (const tok of norm.split(" ")) {
+    if (tok.length >= 2 && !stop.has(tok)) {
+      tokens.add(tok);
+    }
+  }
+  const cjkChars = norm.match(/[\u4e00-\u9fff]/g);
+  if (cjkChars) {
+    for (const ch of cjkChars) tokens.add(ch);
+  }
+  return tokens;
+}
+
+function isEquivalentTriggerScope(a: string, b: string): boolean {
+  const normA = a.trim().toLowerCase().replace(/\s+/g, " ");
+  const normB = b.trim().toLowerCase().replace(/\s+/g, " ");
+  if (normA === normB) return true;
+
+  const setA = normalizeScopeTokens(normA);
+  const setB = normalizeScopeTokens(normB);
+  if (setA.size < 4 || setB.size < 4) return false;
+
+  let shared = 0;
+  for (const tok of setA) {
+    if (setB.has(tok)) shared++;
+  }
+  const union = setA.size + setB.size - shared;
+  return union > 0 && shared / union >= 0.75;
+}
+
+function findSupersededRuleIndices(
+  rules: readonly StoredSoulRule[],
+  candidate: {
+    id: string;
+    section: SoulSectionId;
+    slot?: string;
+    appliesWhen: string;
+    supersedesRuleIds?: readonly string[];
+  },
+): number[] {
+  const explicitIds = new Set(
+    (candidate.supersedesRuleIds ?? []).map((id) => id.trim()).filter(Boolean),
+  );
+  const normalizedSlot = candidate.slot?.trim().toLowerCase() || null;
+  const indices: number[] = [];
+
+  for (let i = 0; i < rules.length; i++) {
+    const existing = rules[i]!;
+    if (existing.id === candidate.id || existing.status === "deprecated") continue;
+
+    if (explicitIds.has(existing.id)) {
+      indices.push(i);
+      continue;
+    }
+
+    const existingSlot = existing.slot?.trim().toLowerCase() || null;
+    if (normalizedSlot && existingSlot && normalizedSlot === existingSlot) {
+      indices.push(i);
+      continue;
+    }
+
+    // If both rules declare distinct explicit slots, keep them separate.
+    if (normalizedSlot && existingSlot && normalizedSlot !== existingSlot) {
+      continue;
+    }
+
+    if (
+      existing.section === candidate.section &&
+      isEquivalentTriggerScope(existing.appliesWhen, candidate.appliesWhen)
+    ) {
+      indices.push(i);
+    }
+  }
+
+  return indices;
+}
+
+// ---------------------------------------------------------------------------
 // Markdown Rendering & Manual-Edit Preservation
 // ---------------------------------------------------------------------------
 
@@ -256,17 +431,29 @@ const LEGACY_DEFAULT_SOUL_HEADER = `# SOUL.md — Cross-Project Developer Prefer
 > Global rules must remain project-agnostic (no paths, repo names, secrets, or task status).
 `;
 
-const DEFAULT_SOUL_HEADER = `# SOUL.md — Cross-Project Developer Preferences
+const PREVIOUS_DEFAULT_SOUL_HEADER = `# SOUL.md — Cross-Project Developer Preferences
 
 > Managed by \`tab-intent\`. Manual edits outside the managed \`tab:soul\` start/end markers
 > (and manual bullets without a \`[rule_...]\` prefix) are preserved automatically.
 > Global rules must remain project-agnostic (no paths, repo names, secrets, or task status).
 `;
 
+const DEFAULT_SOUL_HEADER = `# SOUL.md — Cross-Project Developer Preferences
+
+> Managed by \`tab-intent\`. Manual edits outside the managed \`tab:soul\` start/end markers
+> (and manual bullets without a \`[rule_...]\` prefix) are preserved automatically.
+> Global rules follow the Three Profile Questions (画像三问):
+> \`情境/范围 (When) -> 可核查的信号 (Evidence) -> 待验证的偏好 (Judgment) -> 下次具体动作 (Action)\`
+> 1. Portable across tasks/repos (no paths, repo names, secrets, or task status).
+> 2. Changes a concrete next action (no vague personality/meta labels).
+> 3. Replaces/supersedes stale conflicting judgment in place.
+`;
+
 function stripDefaultSoulHeader(prefix: string): string {
   const normalized = prefix.replace(/\r\n?/g, "\n");
   return normalized
     .replace(DEFAULT_SOUL_HEADER.trimEnd(), "")
+    .replace(PREVIOUS_DEFAULT_SOUL_HEADER.trimEnd(), "")
     .replace(LEGACY_DEFAULT_SOUL_HEADER.trimEnd(), "")
     .trim();
 }
@@ -860,21 +1047,34 @@ export class SoulStore {
   }
 
   /**
-   * Propose (dryRun) or apply (insert/merge) a global preference rule to `SOUL.md`.
-   * Enforces strict project isolation before writing and logs a revision for undo.
+   * Propose (dryRun) or apply (insert/merge/supersede) a global preference rule to `SOUL.md`.
+   * Enforces the Three Profile Questions ("画像三问"):
+   * 1. Strict project isolation (`validateSoulRuleIsolation`)
+   * 2. Concrete actionable next-step guidance (`validateSoulRuleActionability`)
+   * 3. In-place superseding of stale conflicting rules in the same scope/slot
+   * and logs a full before/after revision for undo.
    */
   proposeOrApplyRule(
     input: ProposeSoulRuleInput,
-    options: { dryRun?: boolean; forbiddenTerms?: readonly string[] } = {},
+    options: {
+      dryRun?: boolean;
+      forbiddenTerms?: readonly string[];
+      /** Internal/test-only escape hatch for seeding degraded drift-audit fixtures. */
+      skipActionabilityCheck?: boolean;
+    } = {},
   ): SoulMutationResult {
-    const validation = validateSoulRuleIsolation(input, {
+    const isolation = validateSoulRuleIsolation(input, {
       forbiddenTerms: options.forbiddenTerms,
     });
-    if (!validation.ok) {
+    const actionability = options.skipActionabilityCheck
+      ? { ok: true, reasons: [] as string[] }
+      : validateSoulRuleActionability(input);
+
+    if (!isolation.ok || !actionability.ok) {
       return {
         applied: false,
         action: "rejected",
-        rejectionReasons: validation.reasons,
+        rejectionReasons: Array.from(new Set([...isolation.reasons, ...actionability.reasons])),
       };
     }
 
@@ -882,6 +1082,7 @@ export class SoulStore {
       input.section ?? (input.category ? sectionForCategory(input.category) : "continuation_style");
     const category: SoulCategory = input.category ?? categoryForSection(section);
     const ruleId = input.id?.trim() || computeRuleId(section, input.appliesWhen, input.action);
+    const slot = input.slot?.trim() || undefined;
     const now = input.timestamp ?? new Date().toISOString();
 
     const computeMutation = (
@@ -891,9 +1092,19 @@ export class SoulStore {
       nextRules: StoredSoulRule[];
       nextRule: StoredSoulRule;
       action: "add" | "update";
+      supersededRuleIds: string[];
     } => {
       const beforeRules = structuredClone(state.rules);
       const existingIdx = state.rules.findIndex((r) => r.id === ruleId);
+      const supersededIndices = findSupersededRuleIndices(state.rules, {
+        id: ruleId,
+        section,
+        slot,
+        appliesWhen: input.appliesWhen,
+        supersedesRuleIds: input.supersedesRuleIds,
+      });
+      const supersededRuleIds = supersededIndices.map((idx) => state.rules[idx]!.id);
+      const supersededIdxSet = new Set(supersededIndices);
 
       let nextRule: StoredSoulRule;
       let action: "add" | "update";
@@ -917,6 +1128,7 @@ export class SoulStore {
           ...existing,
           section,
           category,
+          slot: slot ?? existing.slot,
           appliesWhen: input.appliesWhen.trim(),
           judgment: input.judgment.trim(),
           action: input.action.trim(),
@@ -942,6 +1154,7 @@ export class SoulStore {
           id: ruleId,
           section,
           category,
+          ...(slot ? { slot } : {}),
           appliesWhen: input.appliesWhen.trim(),
           judgment: input.judgment.trim(),
           action: input.action.trim(),
@@ -954,32 +1167,60 @@ export class SoulStore {
           createdAt: now,
           updatedAt: now,
         };
-        action = "add";
+        action = supersededIndices.length > 0 ? "update" : "add";
       }
 
-      const nextRules = structuredClone(state.rules);
-      if (existingIdx >= 0) {
-        nextRules[existingIdx] = nextRule;
-      } else {
+      const nextRules: StoredSoulRule[] = [];
+      let inserted = false;
+      const firstSupersededIdx = supersededIndices[0] ?? -1;
+
+      for (let i = 0; i < state.rules.length; i++) {
+        if (i === existingIdx) {
+          nextRules.push(nextRule);
+          inserted = true;
+          continue;
+        }
+        if (supersededIdxSet.has(i)) {
+          if (existingIdx === -1 && i === firstSupersededIdx && !inserted) {
+            nextRules.push(nextRule);
+            inserted = true;
+          }
+          continue;
+        }
+        nextRules.push(structuredClone(state.rules[i]!));
+      }
+
+      if (!inserted) {
         nextRules.push(nextRule);
       }
-      return { beforeRules, nextRules, nextRule, action };
+
+      return { beforeRules, nextRules, nextRule, action, supersededRuleIds };
     };
 
     if (options.dryRun) {
-      const { nextRule } = computeMutation(this.readState());
-      return { applied: false, action: "dry_run", rule: nextRule };
+      const { nextRule, supersededRuleIds } = computeMutation(this.readState());
+      return {
+        applied: false,
+        action: "dry_run",
+        rule: nextRule,
+        ...(supersededRuleIds.length > 0 ? { supersededRuleIds } : {}),
+      };
     }
 
     let committedState: PersistedSoulState | null = null;
     const result = this.runSerialized(() => {
       const state = this.readState();
-      const { beforeRules, nextRules, nextRule, action } = computeMutation(state);
+      const { beforeRules, nextRules, nextRule, action, supersededRuleIds } = computeMutation(state);
+
+      const summary =
+        supersededRuleIds.length > 0
+          ? `supersede rule(s) [${supersededRuleIds.join(", ")}] with ${nextRule.id} (${section}): ${nextRule.judgment}`
+          : `${action} rule ${nextRule.id} (${section}): ${nextRule.judgment}`;
 
       const revision = this.appendRevision({
         action,
         ruleId: nextRule.id,
-        summary: `${action} rule ${nextRule.id} (${section}): ${nextRule.judgment}`,
+        summary,
         before: beforeRules,
         after: nextRules,
         createdAt: now,
@@ -1002,6 +1243,7 @@ export class SoulStore {
         action,
         rule: nextRule,
         revision,
+        ...(supersededRuleIds.length > 0 ? { supersededRuleIds } : {}),
       } satisfies SoulMutationResult;
     });
 

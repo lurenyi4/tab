@@ -6,11 +6,14 @@ import test from "node:test";
 import { sha256, type PredictionRecord } from "../src/core/index.ts";
 import {
   compareFeedback,
+  detectSoulPlatitudes,
   extractEditDiff,
+  SIGNAL_TEMPLATES,
   SOUL_MARKER_END,
   SOUL_MARKER_START,
   SoulCalibrator,
   SoulStore,
+  validateSoulRuleActionability,
   validateSoulRuleIsolation,
 } from "../src/soul/index.ts";
 import { HistoryStore, openTabDatabase, PredictionStore } from "../src/storage/index.ts";
@@ -919,6 +922,393 @@ test("fresh SOUL.md and legacy backticked-marker header never leak boilerplate i
     assert.ok(packWithUserHeading.text.includes("# User Custom Heading Outside Managed Block"));
     assert.equal(packWithUserHeading.text.includes("Managed by `tab-intent`"), false);
     assert.equal(packWithUserHeading.text.includes("testing_verification"), false);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Three Profile Questions (画像三问): actionability guard rejects vague personality/meta labels and accepts concrete actionable rules", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const db = openTabDatabase(dbPath);
+  try {
+    const soul = new SoulStore({ soulPath, db });
+    soul.ensureInitialized();
+
+    const ev = [
+      { agent: "claude" as const, sessionId: "s1", messageIndex: 1, projectKey: "p1" },
+      { agent: "codex" as const, sessionId: "s2", messageIndex: 2, projectKey: "p2" },
+    ];
+
+    // Reject English personality label & vague platitude
+    const personalityEn = validateSoulRuleActionability({
+      appliesWhen: "During coding sessions",
+      judgment: "User is a perfectionist senior engineer",
+      action: "Respect their high standards",
+    });
+    assert.equal(personalityEn.ok, false);
+    assert.ok(personalityEn.reasons.includes("personality_or_meta_label"));
+    assert.ok(personalityEn.reasons.includes("missing_concrete_next_action"));
+
+    // Reject Chinese personality label & catch-all trigger
+    const personalityZh = validateSoulRuleActionability({
+      appliesWhen: "平时交流时",
+      judgment: "用户是个完美主义者，性格直接",
+      action: "好好配合用户",
+    });
+    assert.equal(personalityZh.ok, false);
+    assert.ok(personalityZh.reasons.includes("vague_trigger_scope"));
+    assert.ok(personalityZh.reasons.includes("personality_or_meta_label"));
+
+    // SoulStore.proposeOrApplyRule enforces actionability by default
+    const rejected = soul.proposeOrApplyRule({
+      id: "rule_vague_meta",
+      section: "correction_style",
+      appliesWhen: "Always",
+      judgment: "User is smart and thorough",
+      action: "Be helpful and write clean code",
+      evidence: ev,
+    });
+    assert.equal(rejected.applied, false);
+    assert.equal(rejected.action, "rejected");
+    assert.ok(rejected.rejectionReasons && rejected.rejectionReasons.length > 0);
+    assert.equal(soul.listRules().length, 0);
+
+    // Concrete rule mapping When -> Evidence -> Judgment -> Action succeeds
+    const accepted = soul.proposeOrApplyRule({
+      id: "rule_concrete_root_cause",
+      section: "code_quality",
+      slot: "code_quality.root_cause",
+      appliesWhen: "Diagnosing recurring failures where only a symptom patch was applied",
+      judgment: "Prefer fixing the underlying shared mechanism over ad-hoc patches",
+      action: "Suggest tracing the underlying root cause before accepting a patch",
+      evidence: ev,
+    });
+    assert.equal(accepted.applied, true);
+    assert.equal(accepted.action, "add");
+    assert.equal(soul.listRules().length, 1);
+
+    // Every built-in SIGNAL_TEMPLATES entry must pass isolation, actionability, and platitude audit
+    const slots = new Set<string>();
+    for (const tpl of SIGNAL_TEMPLATES) {
+      assert.ok(tpl.slot.length > 0, `Template ${tpl.id} must declare a non-empty slot`);
+      assert.equal(slots.has(tpl.slot), false, `Duplicate slot ${tpl.slot} on ${tpl.id}`);
+      slots.add(tpl.slot);
+
+      const iso = validateSoulRuleIsolation(tpl);
+      assert.equal(iso.ok, true, `Template ${tpl.id} failed isolation: ${iso.reasons.join(", ")}`);
+
+      const act = validateSoulRuleActionability(tpl);
+      assert.equal(act.ok, true, `Template ${tpl.id} failed actionability: ${act.reasons.join(", ")}`);
+
+      const platAudit = detectSoulPlatitudes([
+        {
+          id: tpl.id,
+          section: tpl.section,
+          category: "architecture",
+          appliesWhen: tpl.appliesWhen,
+          judgment: tpl.judgment,
+          action: tpl.action,
+          confidence: 0.85,
+          status: "confirmed",
+          evidenceCount: 2,
+          evidence: [],
+          projectKeys: ["p1", "p2"],
+          createdAt: "2026-12-20T10:00:00.000Z",
+          updatedAt: "2026-12-20T10:00:00.000Z",
+        },
+      ]);
+      assert.equal(
+        platAudit.platitudeRuleCount,
+        0,
+        `Template ${tpl.id} flagged as platitude (specificity=${platAudit.averageSpecificity})`,
+      );
+    }
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Three Profile Questions (画像三问): in-place superseding replaces stale conflicting rules by slot, explicit supersedesRuleIds, or equivalent scope and supports undo", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const db = openTabDatabase(dbPath);
+  try {
+    const soul = new SoulStore({ soulPath, db });
+    soul.ensureInitialized();
+
+    const ev1 = [
+      { agent: "claude" as const, sessionId: "s1", messageIndex: 1, projectKey: "p1", timestamp: "2026-12-20T10:00:00.000Z" },
+      { agent: "codex" as const, sessionId: "s2", messageIndex: 2, projectKey: "p2", timestamp: "2026-12-20T11:00:00.000Z" },
+    ];
+    const ev2 = [
+      { agent: "claude" as const, sessionId: "s3", messageIndex: 1, projectKey: "p1", timestamp: "2026-12-21T10:00:00.000Z" },
+      { agent: "pi" as const, sessionId: "s4", messageIndex: 2, projectKey: "p3", timestamp: "2026-12-21T11:00:00.000Z" },
+    ];
+
+    // 1. Seed initial rule in slot "verification.depth"
+    const initial = soul.proposeOrApplyRule({
+      id: "rule_unit_only_old",
+      section: "testing_verification",
+      slot: "verification.depth",
+      appliesWhen: "After finishing a feature implementation",
+      judgment: "Prefer quick unit tests only without integration runs",
+      action: "Suggest running only unit tests after feature work",
+      evidence: ev1,
+      timestamp: "2026-12-20T12:00:00.000Z",
+    });
+    assert.equal(initial.applied, true);
+    assert.equal(initial.action, "add");
+
+    // 2. Add an unrelated rule in a different slot in the SAME section -> must NOT be superseded
+    const sibling = soul.proposeOrApplyRule({
+      id: "rule_check_callers_sibling",
+      section: "testing_verification",
+      slot: "verification.callers",
+      appliesWhen: "After editing a shared helper signature",
+      judgment: "Verify all downstream callers before concluding",
+      action: "Suggest checking all downstream callers and references",
+      evidence: ev1,
+      timestamp: "2026-12-20T12:05:00.000Z",
+    });
+    assert.equal(sibling.applied, true);
+    assert.equal(soul.listRules().length, 2);
+
+    // 3. Propose a newer contradictory rule in the SAME slot ("verification.depth") -> supersedes in place!
+    const superseded = soul.proposeOrApplyRule({
+      id: "rule_real_e2e_new",
+      section: "testing_verification",
+      slot: "verification.depth",
+      appliesWhen: "After finishing a user-facing workflow change",
+      judgment: "Require real end-to-end runtime verification instead of unit mocks alone",
+      action: "Suggest running a real end-to-end verification check before wrapping up",
+      evidence: ev2,
+      timestamp: "2026-12-21T12:00:00.000Z",
+    });
+    assert.equal(superseded.applied, true);
+    assert.equal(superseded.action, "update");
+    assert.deepEqual(superseded.supersededRuleIds, ["rule_unit_only_old"]);
+    assert.equal(soul.listRules().length, 2);
+    assert.equal(soul.getRule("rule_unit_only_old"), null);
+    assert.ok(soul.getRule("rule_real_e2e_new"));
+    assert.ok(soul.getRule("rule_check_callers_sibling"));
+
+    const mdAfterSupersede = readFileSync(soulPath, "utf8");
+    assert.equal(mdAfterSupersede.includes("rule_unit_only_old"), false);
+    assert.ok(mdAfterSupersede.includes("rule_real_e2e_new"));
+
+    // 4. Undo cleanly restores the superseded rule
+    const undone = soul.undoLastChange();
+    assert.equal(undone.undone, true);
+    assert.ok(soul.getRule("rule_unit_only_old"));
+    assert.equal(soul.getRule("rule_real_e2e_new"), null);
+
+    // 5. Equivalent (section, appliesWhen) without explicit slot also supersedes in place
+    const eqOld = soul.proposeOrApplyRule({
+      id: "rule_scope_v1",
+      section: "code_quality",
+      appliesWhen: "When refactoring legacy helper modules across the repository",
+      judgment: "Keep backward-compatibility wrappers in place",
+      action: "Suggest preserving legacy wrapper functions during refactors",
+      evidence: ev1,
+      timestamp: "2026-12-22T10:00:00.000Z",
+    });
+    assert.equal(eqOld.applied, true);
+
+    const eqNew = soul.proposeOrApplyRule({
+      id: "rule_scope_v2",
+      section: "code_quality",
+      appliesWhen: "When refactoring legacy helper modules across the repository",
+      judgment: "Delete dead paths cleanly instead of keeping compatibility shims",
+      action: "Suggest deleting dead compatibility wrappers cleanly",
+      evidence: ev2,
+      timestamp: "2026-12-22T11:00:00.000Z",
+    });
+    assert.equal(eqNew.applied, true);
+    assert.equal(eqNew.action, "update");
+    assert.deepEqual(eqNew.supersededRuleIds, ["rule_scope_v1"]);
+    assert.equal(soul.getRule("rule_scope_v1"), null);
+    assert.ok(soul.getRule("rule_scope_v2"));
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SoulCalibrator promotes new bilingual Diamond Delivery templates (>= 2 evidence), blocks self-pollution, and supersedes stale slot rules in place", () => {
+  const { dir, soulPath, dbPath } = makeTempEnv();
+  const db = openTabDatabase(dbPath);
+  try {
+    const historyStore = new HistoryStore(db);
+    const predictionStore = new PredictionStore(db);
+    const soulStore = new SoulStore({ soulPath, db });
+    soulStore.ensureInitialized();
+
+    // Seed a stale rule occupying the `verification.real_e2e` slot so calibrator promotion supersedes it in place
+    const staleSeed = soulStore.proposeOrApplyRule({
+      id: "rule_stale_mock_only",
+      section: "testing_verification",
+      slot: "verification.real_e2e",
+      appliesWhen: "Verifying runtime behavior with unit tests",
+      judgment: "Stop after mocked unit checks pass",
+      action: "Suggest finishing once mocked unit checks pass",
+      evidence: [
+        { agent: "claude", sessionId: "old_s1", messageIndex: 1, projectKey: "p_old", timestamp: "2026-12-10T10:00:00.000Z" },
+        { agent: "codex", sessionId: "old_s2", messageIndex: 2, projectKey: "p_old2", timestamp: "2026-12-10T11:00:00.000Z" },
+      ],
+      timestamp: "2026-12-10T12:00:00.000Z",
+    });
+    assert.equal(staleSeed.applied, true);
+
+    const calibrator = new SoulCalibrator({
+      soulStore,
+      historyStore,
+      predictionStore,
+      forbiddenTerms: ["SecretRepo"],
+    });
+
+    // 1. Anti-self-pollution: repeated `human_adopted_suggestion` and `ai_auto_injected` MUST NOT promote any template
+    predictionStore.savePrediction(
+      makePred("pred_adopt_1", "sess_adopt_1", "别打补丁，找根因修复共用机制", "2026-12-20T09:00:00.000Z", "proj_a"),
+    );
+    const adopt1 = calibrator.observeNextUserTurn({
+      agent: "claude",
+      sessionId: "sess_adopt_1",
+      projectKey: "proj_a",
+      projectRoot: "/tmp/proj_a",
+      sourceMessageId: "m_adopt_1",
+      messageIndex: 1,
+      text: "别打补丁，找根因修复共用机制",
+      timestamp: "2026-12-20T09:01:00.000Z",
+    });
+    assert.equal(adopt1.resolvedProvenance, "human_adopted_suggestion");
+    assert.equal(adopt1.promotedRules.length, 0);
+
+    predictionStore.savePrediction(
+      makePred("pred_adopt_2", "sess_adopt_2", "Fix the root cause and shared mechanism instead of patching symptoms", "2026-12-20T09:02:00.000Z", "proj_b"),
+    );
+    const adopt2 = calibrator.observeNextUserTurn({
+      agent: "claude",
+      sessionId: "sess_adopt_2",
+      projectKey: "proj_b",
+      projectRoot: "/tmp/proj_b",
+      sourceMessageId: "m_adopt_2",
+      messageIndex: 1,
+      text: "Fix the root cause and shared mechanism instead of patching symptoms",
+      timestamp: "2026-12-20T09:03:00.000Z",
+    });
+    assert.equal(adopt2.resolvedProvenance, "human_adopted_suggestion");
+    assert.equal(adopt2.promotedRules.length, 0);
+
+    const autoInj = calibrator.observeNextUserTurn({
+      agent: "claude",
+      sessionId: "sess_auto_1",
+      projectKey: "proj_a",
+      projectRoot: "/tmp/proj_a",
+      sourceMessageId: "m_auto_1",
+      messageIndex: 1,
+      text: "不要兼容层，直接删掉重写 dead code",
+      explicitProvenance: "ai_auto_injected",
+      timestamp: "2026-12-20T09:04:00.000Z",
+    });
+    assert.equal(autoInj.resolvedProvenance, "ai_auto_injected");
+    assert.equal(autoInj.promotedRules.length, 0);
+    assert.equal(soulStore.getRule("rule_root_cause_over_surface_patch"), null);
+    assert.equal(soulStore.getRule("rule_clean_rewrite_no_compat_shim"), null);
+
+    // 2. Single genuine evidence point (< 2 threshold) must NOT promote yet
+    const cases: Array<{
+      ruleId: string;
+      zhPrompt: string;
+      enPrompt: string;
+    }> = [
+      {
+        ruleId: "rule_root_cause_over_surface_patch",
+        zhPrompt: "别打补丁，先找根因修复共用机制",
+        enPrompt: "Fix the underlying root cause instead of patching symptoms",
+      },
+      {
+        ruleId: "rule_real_e2e_verification",
+        zhPrompt: "别只用 mock，做一次真实运行验证和端到端验证",
+        enPrompt: "Run a real E2E check to verify end-to-end, don't fake it",
+      },
+      {
+        ruleId: "rule_verify_state_and_premise_first",
+        zhPrompt: "别急着写代码，先查现状和先看现有能力",
+        enPrompt: "Check existing code first and challenge the premise before coding",
+      },
+      {
+        ruleId: "rule_clean_rewrite_no_compat_shim",
+        zhPrompt: "不要兼容层，直接删掉重写清理死代码",
+        enPrompt: "Delete dead code cleanly with no backward-compat shim",
+      },
+    ];
+
+    let msgCounter = 10;
+    for (const item of cases) {
+      const first = calibrator.observeNextUserTurn({
+        agent: "claude",
+        sessionId: `sess_${item.ruleId}_1`,
+        projectKey: "proj_alpha",
+        projectRoot: "/tmp/proj_alpha",
+        sourceMessageId: `msg_${msgCounter++}`,
+        messageIndex: 1,
+        text: item.zhPrompt,
+        timestamp: `2026-12-20T10:${String(msgCounter).padStart(2, "0")}:00.000Z`,
+      });
+      assert.equal(first.resolvedProvenance, "human_direct");
+      assert.equal(
+        soulStore.getRule(item.ruleId),
+        null,
+        `${item.ruleId} must NOT promote on only 1 evidence point`,
+      );
+    }
+
+    // 3. Second distinct evidence point (EN across another repo/agent) promotes all 4 templates!
+    for (const item of cases) {
+      const second = calibrator.observeNextUserTurn({
+        agent: "codex",
+        sessionId: `sess_${item.ruleId}_2`,
+        projectKey: "proj_beta",
+        projectRoot: "/tmp/proj_beta",
+        sourceMessageId: `msg_${msgCounter++}`,
+        messageIndex: 2,
+        text: item.enPrompt,
+        timestamp: `2026-12-20T11:${String(msgCounter).padStart(2, "0")}:00.000Z`,
+      });
+      assert.equal(second.resolvedProvenance, "human_direct");
+      const promoted = soulStore.getRule(item.ruleId);
+      assert.ok(promoted, `${item.ruleId} must promote after 2 distinct evidence points`);
+      assert.equal(promoted.evidenceCount, 2);
+      assert.deepEqual(promoted.projectKeys.sort(), ["proj_alpha", "proj_beta"]);
+      assert.equal(validateSoulRuleIsolation(promoted).ok, true);
+      assert.equal(validateSoulRuleActionability(promoted).ok, true);
+    }
+
+    // 4. Promoting `rule_real_e2e_verification` superseded `rule_stale_mock_only` in place!
+    assert.equal(soulStore.getRule("rule_stale_mock_only"), null);
+    assert.ok(soulStore.getRule("rule_real_e2e_verification"));
+
+    // 5. Project-specific edit-delta containing forbidden repo term is isolated from global SOUL.md
+    const blockedIso = soulStore.proposeOrApplyRule(
+      {
+        id: "rule_leaks_secret_repo",
+        section: "code_quality",
+        appliesWhen: "When fixing bugs in SecretRepo",
+        judgment: "Prefer fixing root cause in SecretRepo",
+        action: "Suggest checking SecretRepo root cause",
+        evidence: [
+          { agent: "claude", sessionId: "s_iso_1", messageIndex: 1, projectKey: "proj_alpha" },
+          { agent: "codex", sessionId: "s_iso_2", messageIndex: 2, projectKey: "proj_beta" },
+        ],
+      },
+      { forbiddenTerms: ["SecretRepo"] },
+    );
+    assert.equal(blockedIso.applied, false);
+    assert.equal(blockedIso.action, "rejected");
+    assert.ok(
+      blockedIso.rejectionReasons?.some((r) => r.includes("contains_project_specific_term")),
+    );
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });

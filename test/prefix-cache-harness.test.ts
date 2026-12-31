@@ -7,6 +7,7 @@ import { after, describe, it } from "node:test";
 import {
   buildPredictionSuffix,
   computeSharedBytePrefix,
+  computeStaticInstructionHash,
   detectVolatilePrefixLeaks,
   formatCacheAcceptanceMarkdown,
   normalizeProviderCacheUsage,
@@ -15,6 +16,7 @@ import {
   resolveTabPaths,
   runCacheAcceptanceHarness,
   runCli,
+  STATIC_PREDICTION_INSTRUCTIONS,
   verifyPrefixStability,
   type BuiltPredictionSuffix,
   type ObjectiveProjectState,
@@ -510,5 +512,70 @@ describe("prefix-cache discipline & accept:cache verification harness", () => {
     assert.equal(customReport.summary.unverifiedSamples, 4);
     // Realistic turns have significantly more prompt bytes than stripped minimal turns
     assert.ok(customReport.turns[0]!.totalPromptBytes > 2000);
+  });
+
+  it("incorporates Diamond Delivery principles into STATIC_PREDICTION_INSTRUCTIONS with zero volatile leaks and 100% prefix stability", () => {
+    // Verify core Diamond Delivery principles are present in static instructions
+    assert.ok(STATIC_PREDICTION_INSTRUCTIONS.includes("Situation first:"));
+    assert.ok(STATIC_PREDICTION_INSTRUCTIONS.includes("discussion is NOT authorization to code or mutate state"));
+    assert.ok(STATIC_PREDICTION_INSTRUCTIONS.includes("Diamond Refraction:"));
+    assert.ok(
+      STATIC_PREDICTION_INSTRUCTIONS.includes(
+        "situation/scope -> verifiable signal -> preference hypothesis -> concrete next action",
+      ),
+    );
+    assert.ok(STATIC_PREDICTION_INSTRUCTIONS.includes("Root cause & facts:"));
+    assert.ok(STATIC_PREDICTION_INSTRUCTIONS.includes("real end-to-end verification"));
+
+    // Strictly zero volatile tokens in static instructions
+    assert.deepEqual(detectVolatilePrefixLeaks(STATIC_PREDICTION_INSTRUCTIONS), []);
+
+    // Byte-for-byte deterministic across repeated suffix builds with evolving turns
+    const h1 = computeStaticInstructionHash();
+    const h2 = computeStaticInstructionHash();
+    assert.equal(h1, h2);
+
+    const t1 = buildPredictionSuffix({
+      soulPack: "### Code Quality\n- Prefer fixing root causes over surface patches.",
+      visibleTurns: [
+        {
+          turnIndex: 0,
+          role: "user",
+          text: "Why does the cache invalidate on every run?",
+          provenance: "human_direct",
+          timestamp: "2026-12-20T10:00:00.000Z",
+        },
+      ],
+    });
+    const t2 = buildPredictionSuffix({
+      soulPack: "### Code Quality\n- Prefer fixing root causes over surface patches.",
+      visibleTurns: [
+        {
+          turnIndex: 0,
+          role: "user",
+          text: "Why does the cache invalidate on every run?",
+          provenance: "human_direct",
+          timestamp: "2026-12-20T10:00:00.000Z",
+        },
+        {
+          turnIndex: 1,
+          role: "assistant",
+          text: "I added a quick workaround patch.",
+          provenance: "unknown",
+          timestamp: "2026-12-20T10:01:00.000Z",
+        },
+      ],
+    });
+
+    assert.equal(t1.staticInstructionHash, h1);
+    assert.equal(t2.staticInstructionHash, h1);
+    assert.deepEqual(t1.volatilePrefixViolations, []);
+    assert.deepEqual(t2.volatilePrefixViolations, []);
+
+    const stability = verifyPrefixStability([t1, t2]);
+    assert.equal(stability.stable, true);
+    assert.equal(stability.prefixByteMatchRatio, 1.0);
+    assert.equal(stability.uniquePrefixHashCount, 1);
+    assert.deepEqual(stability.volatileViolations, []);
   });
 });

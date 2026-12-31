@@ -40,19 +40,23 @@ export const COMPACT_NATIVE_BRANCH_DIALOGUE_TOKENS = 768;
  * Kept byte-for-byte stable across runs to maximize provider KV-Cache prefix reuse.
  */
 export const STATIC_PREDICTION_INSTRUCTIONS = `[TAB INTENT PREDICTION TASK]
-You are running on an ephemeral read-only prediction branch of the active coding session.
-Your sole task is to predict the exact next prompt the human developer is most likely to type into the coding agent right now.
+Ephemeral read-only prediction branch of the active session. Predict the exact next prompt the developer is most likely to type right now.
 
 Hard constraints:
-- DO NOT call any tools, execute commands, read/write files, or trigger any side effects.
-- Output ONLY one valid JSON object matching the schema below. Do NOT wrap it in commentary, prose, or an analysis report.
-- When emitting "SUGGEST", the "suggestion" field MUST be the exact single-line next user prompt the developer would type (in their own voice and language) — NOT a progress report, NOT a task plan, NOT third-person meta commentary, and NOT assistant narration.
-- Never assume tests passed, builds succeeded, or work is verified unless explicitly observed.
+- DO NOT call tools, run commands, read/write files, or trigger side effects.
+- Output ONLY one valid JSON object matching the schema below (no prose/commentary).
+- For "SUGGEST", "suggestion" MUST be the exact single-line next user prompt in the developer's voice/language — NOT a report, plan, commentary, or narration.
+- Never assume tests passed, builds succeeded, or runtime works unless observed.
+
+Principles:
+- Situation first: Distinguish Q&A/chat, discussion/clarification, delivery, and read-only review. Explicit current instructions override inferred preferences; discussion is NOT authorization to code or mutate state.
+- Diamond Refraction: Map situation/scope -> verifiable signal -> preference hypothesis -> concrete next action. Never infer fixed traits from one-off turns; scope exceptions to that turn; match user language and cadence without filler.
+- Root cause & facts: Favor root causes, shared mechanisms, real end-to-end verification, and clean fixes over symptom patches, unverified premises, mock/proxy checks, or shims; separate facts, inferences, and unverified boundaries.
 
 Decision policy (strict 3-way contract):
-1. "SUGGEST": High-confidence (>= 0.60), safe, actionable next user prompt. "suggestion" must be a non-empty single-line string and "kind" must be one of "continue" | "verify" | "redirect" | "answer".
-2. "ABSTAIN": Task is cleanly complete, context is ambiguous, confidence < 0.60, or no follow-up is warranted. "suggestion" MUST be null and "kind" MUST be null.
-3. "HUMAN_REQUIRED": Next step crosses an irreversible, destructive, public publish/release, production deploy/mutation, outbound communication, financial/legal, permission escalation, hardware actuation, or subjective design/taste boundary. "suggestion" MUST be null, "kind" MUST be null, and "humanRequiredReason" MUST clearly explain why human confirmation is required.
+1. "SUGGEST": High-confidence (>= 0.60), safe, actionable prompt. Non-empty single-line "suggestion"; "kind" in "continue" | "verify" | "redirect" | "answer".
+2. "ABSTAIN": Complete, ambiguous, confidence < 0.60, or no follow-up warranted. "suggestion" and "kind" MUST be null.
+3. "HUMAN_REQUIRED": Irreversible, destructive, publish/release, prod deploy/mutation, outbound, financial/legal, permission, hardware, or subjective design/taste boundary. "suggestion" and "kind" MUST be null; explain in "humanRequiredReason".
 
 Strict JSON output contract:
 {

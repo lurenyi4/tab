@@ -277,20 +277,24 @@ describe("weak-model SOUL.md drift testing & positive/negative calibration suite
     try {
       const soulStore = new SoulStore({ soulPath: paths.soulPath, db: db2 });
       const plat = PLATITUDE_DEGENERATED_RULES[0]!;
-      soulStore.proposeOrApplyRule({
-        id: plat.id,
-        section: plat.section,
-        category: plat.category,
-        appliesWhen: plat.appliesWhen,
-        judgment: plat.judgment,
-        action: plat.action,
-        confidence: plat.confidence,
-        status: "confirmed",
-        evidence: [
-          { agent: "claude", sessionId: "s3", projectKey: "p3", messageIndex: 1, timestamp: "2026-12-20T12:00:00.000Z" },
-          { agent: "claude", sessionId: "s4", projectKey: "p4", messageIndex: 1, timestamp: "2026-12-20T13:00:00.000Z" },
-        ],
-      });
+      // Seed a degraded platitude rule bypassing the actionability gate to verify `tab soul drift` catches it.
+      soulStore.proposeOrApplyRule(
+        {
+          id: plat.id,
+          section: plat.section,
+          category: plat.category,
+          appliesWhen: plat.appliesWhen,
+          judgment: plat.judgment,
+          action: plat.action,
+          confidence: plat.confidence,
+          status: "confirmed",
+          evidence: [
+            { agent: "claude", sessionId: "s3", projectKey: "p3", messageIndex: 1, timestamp: "2026-12-20T12:00:00.000Z" },
+            { agent: "claude", sessionId: "s4", projectKey: "p4", messageIndex: 1, timestamp: "2026-12-20T13:00:00.000Z" },
+          ],
+        },
+        { skipActionabilityCheck: true },
+      );
     } finally {
       db2.close();
     }
