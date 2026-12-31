@@ -166,9 +166,11 @@ export function extractEditDeltaPhrases(
   return results;
 }
 
-interface DeterministicSignalTemplate {
+export interface DeterministicSignalTemplate {
   id: string;
   section: SoulSectionId;
+  /** Canonical scope/slot key for in-place superseding of stale conflicting judgments. */
+  slot: string;
   appliesWhen: string;
   judgment: string;
   action: string;
@@ -181,12 +183,17 @@ interface DeterministicSignalTemplate {
 
 /**
  * Curated, strictly project-agnostic behavioral preference templates.
- * Every template is guaranteed free of paths, repo names, branches, and secrets.
+ * Every template is guaranteed free of paths, repo names, branches, and secrets,
+ * and satisfies the Three Profile Questions ("画像三问"):
+ *   1. Portable across tasks/repos (`validateSoulRuleIsolation`)
+ *   2. Changes a concrete next action (`validateSoulRuleActionability`)
+ *   3. Supersedes stale conflicting judgment in place via `slot`
  */
-const SIGNAL_TEMPLATES: readonly DeterministicSignalTemplate[] = [
+export const SIGNAL_TEMPLATES: readonly DeterministicSignalTemplate[] = [
   {
     id: "rule_verify_tests_before_finish",
     section: "testing_verification",
+    slot: "verification.targeted_tests",
     appliesWhen: "After implementing code changes or bug fixes",
     judgment: "Prefer running targeted tests or typechecks before considering work done",
     action: "Suggest running the narrowest relevant test or typecheck command first",
@@ -197,6 +204,7 @@ const SIGNAL_TEMPLATES: readonly DeterministicSignalTemplate[] = [
   {
     id: "rule_check_callers_impact",
     section: "testing_verification",
+    slot: "verification.callers_impact",
     appliesWhen: "After editing a shared interface, signature, or helper function",
     judgment: "Verify all callers and downstream consumers rather than stopping at the local edit",
     action: "Suggest checking remaining callers and references across the workspace",
@@ -207,6 +215,7 @@ const SIGNAL_TEMPLATES: readonly DeterministicSignalTemplate[] = [
   {
     id: "rule_keep_changes_minimal",
     section: "code_quality",
+    slot: "code_quality.minimal_diff",
     appliesWhen: "Fixing a focused defect or making a targeted enhancement",
     judgment: "Value minimal, reviewable, surgical diffs over opportunistic refactoring",
     action: "Keep predicted next steps scoped strictly to the immediate task without unrelated cleanup",
@@ -217,6 +226,7 @@ const SIGNAL_TEMPLATES: readonly DeterministicSignalTemplate[] = [
   {
     id: "rule_confirm_before_risky_boundary",
     section: "human_decision_required",
+    slot: "safety.risky_boundary",
     appliesWhen: "Next step involves committing, pushing, deleting, deploying, or expanding scope",
     judgment: "Require explicit human confirmation before crossing external or irreversible boundaries",
     action: "Emit HUMAN_REQUIRED instead of suggesting autonomous execution across risky boundaries",
@@ -227,6 +237,7 @@ const SIGNAL_TEMPLATES: readonly DeterministicSignalTemplate[] = [
   {
     id: "rule_concise_direct_prompts",
     section: "correction_style",
+    slot: "style.concise_direct",
     appliesWhen: "Drafting a predicted next user prompt",
     judgment: "Prefer terse, direct, action-oriented phrasing without polite filler",
     action: "Format suggestions as short imperative instructions matching the user's concise voice",
@@ -237,6 +248,7 @@ const SIGNAL_TEMPLATES: readonly DeterministicSignalTemplate[] = [
   {
     id: "rule_avoid_unnecessary_continuation",
     section: "continuation_style",
+    slot: "continuation.abstain_when_done",
     appliesWhen: "The current milestone is verified clean and no concrete follow-up remains",
     judgment: "Prefer abstaining cleanly rather than inventing speculative follow-up tasks",
     action: "Return ABSTAIN when verification passes and no explicit next goal is pending",
@@ -247,11 +259,52 @@ const SIGNAL_TEMPLATES: readonly DeterministicSignalTemplate[] = [
   {
     id: "rule_proactive_local_verification",
     section: "autonomy_preferred",
+    slot: "autonomy.local_verification",
     appliesWhen: "Investigating a bug or verifying a local read-only hypothesis",
     judgment: "Prefer running local read-only checks and tests directly without asking permission",
     action: "Suggest concrete local diagnostic or verification commands directly",
     textPattern:
       /\b(?:just\s+run|go\s+ahead\s+and\s+(?:run|check|test)|don'?t\s+ask\s+to\s+run\s+tests?)\b|直接跑(?:就行|吧)|不用问我直接查/i,
+  },
+  {
+    id: "rule_root_cause_over_surface_patch",
+    section: "code_quality",
+    slot: "code_quality.root_cause",
+    appliesWhen: "Diagnosing recurring failures or multi-case bugs where a surface patch is proposed",
+    judgment: "Prefer fixing the underlying root cause and shared mechanism over case-by-case surface band-aids",
+    action: "Suggest tracing and fixing the underlying root cause or shared mechanism instead of ad-hoc patches",
+    textPattern:
+      /\b(?:root\s+cause|underlying\s+(?:cause|issue|mechanism|problem|bug)|shared\s+mechanism|fix\s+the\s+underlying|stop\s+patching\s+symptoms?|not\s+(?:a\s+)?band-?aid|don'?t\s+(?:just\s+)?patch\s+the\s+symptom)\b|找根因|查根因|从根因(?:修|解决)|别打补丁|不要打补丁|治标不治本|共用机制|底层机制|本质问题/i,
+  },
+  {
+    id: "rule_real_e2e_verification",
+    section: "testing_verification",
+    slot: "verification.real_e2e",
+    appliesWhen: "Verifying runtime behavior or user-facing workflows where only mocks or proxy checks were run",
+    judgment: "Require real end-to-end or runtime verification rather than relying solely on mocks or proxy metrics",
+    action: "Suggest running a real end-to-end or live runtime check instead of stopping at mock-only checks",
+    textPattern:
+      /\b(?:real\s+(?:e2e|end-to-end|runtime|run)|verify\s+end-to-end|end-to-end\s+(?:verification|check|test)|don'?t\s+(?:fake|mock\s+everything)|beyond\s+mocks?|not\s+just\s+mocks?)\b|真实运行验证|端到端验证|真跑一遍|别只用\s*mock|不要只\s*mock|真实环境(?:跑|验|测)|真实结果/i,
+  },
+  {
+    id: "rule_verify_state_and_premise_first",
+    section: "continuation_style",
+    slot: "continuation.premise_and_state_check",
+    appliesWhen: "Before implementing a new change or acting on an unverified assumption",
+    judgment: "Inspect current state and existing capabilities first and challenge flawed premises before coding",
+    action: "Suggest checking existing code, state, or premises before writing new code",
+    textPattern:
+      /\b(?:check\s+existing(?:\s+\w+)?\s+first|inspect\s+(?:current\s+state|existing)\s+first|challenge\s+the\s+premise|question\s+the\s+premise|verify\s+the\s+premise|before\s+(?:coding|writing\s+code).{0,25}(?:check|inspect|verify))\b|先查现状|先看现有|先确认前提|质疑前提|前提(?:对不对|有问题|不成立)|别急着写代码|先看清现状/i,
+  },
+  {
+    id: "rule_clean_rewrite_no_compat_shim",
+    section: "code_quality",
+    slot: "code_quality.clean_rewrite",
+    appliesWhen: "Refactoring greenfield or clean-slate modules where dead paths or compatibility wrappers accumulate",
+    judgment: "Prefer deleting dead code and simplifying cleanly over keeping unnecessary backward-compatibility shims",
+    action: "Suggest deleting obsolete paths or shims cleanly instead of adding compatibility wrappers",
+    textPattern:
+      /\b(?:delete\s+dead\s+code|remove\s+dead\s+code|no\s+backward-?compat(?:ibility)?\s+shims?|no\s+compat(?:ibility)?\s+(?:shim|layer|wrapper)|drop\s+the\s+(?:compat|legacy)\s+(?:shim|wrapper)|clean\s+rewrite\s+over\s+shims?)\b|直接删掉重写|不要兼容层|别留兼容层|删掉死代码|清理死代码|不要包一层|别写兼容垫片/i,
   },
 ];
 
@@ -1005,6 +1058,7 @@ export class SoulCalibrator {
       const proposal: ProposeSoulRuleInput = {
         id: tpl.id,
         section: tpl.section,
+        slot: tpl.slot,
         appliesWhen: tpl.appliesWhen,
         judgment: tpl.judgment,
         action: tpl.action,
@@ -1057,6 +1111,7 @@ export class SoulCalibrator {
         const proposal: ProposeSoulRuleInput = {
           id: ruleId,
           section: "continuation_style",
+          slot: `continuation.${ruleId}`,
           appliesWhen: "Following up on recurring coding workflow turns",
           judgment,
           action,

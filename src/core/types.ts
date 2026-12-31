@@ -218,6 +218,8 @@ export type SoulRuleStatus = "hypothesis" | "emerging" | "confirmed" | "deprecat
 export interface SoulRule {
   id: string;
   category: SoulCategory;
+  /** Optional canonical scope/slot key for in-place superseding of conflicting judgments. */
+  slot?: string;
   /** Situational trigger describing when this judgment applies. */
   appliesWhen: string;
   /** Concise statement of the user's judgment or preference. */
