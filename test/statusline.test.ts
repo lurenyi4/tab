@@ -148,6 +148,85 @@ describe("statusline: Claude Code stdin parsing & honest KV cache metrics", () =
     assert.equal(nonObject.parsed, null);
     assert.match(nonObject.parseError ?? "", /object/);
   });
+
+  it("returns hitRate: null when host omits cache-read counters (falling back to tab or KV n/a), while explicit 0 still reports 0%", () => {
+    const nowMs = Date.parse("2026-12-31T12:01:00.000Z");
+
+    // 1. Claude-style current_usage with input_tokens > 0 and omitted cache-read field
+    const claudeOmitted = parseHostStatuslineStdin(
+      JSON.stringify({
+        model: { display_name: "Sonnet" },
+        context_window: {
+          context_window_size: 200000,
+          current_usage: { input_tokens: 12000, output_tokens: 500 },
+        },
+      }),
+    );
+    assert.equal(claudeOmitted.parseError, undefined);
+    assert.equal(claudeOmitted.parsed?.cache?.totalPromptTokens, 12000);
+    assert.equal(claudeOmitted.parsed?.cache?.hitRate, null);
+
+    // 2. Antigravity-style context_window with input_tokens > 0 and omitted cache-read field
+    const agyOmitted = parseHostStatuslineStdin(
+      JSON.stringify({
+        terminal_width: 120,
+        model: { display_name: "Gemini" },
+        context_window: { input_tokens: 12000, context_window_size: 200000 },
+      }),
+    );
+    assert.equal(agyOmitted.parseError, undefined);
+    assert.equal(agyOmitted.parsed?.cache?.totalPromptTokens, 12000);
+    assert.equal(agyOmitted.parsed?.cache?.hitRate, null);
+
+    // Falls back to verified tabKvCacheHitRate when snapshot is present
+    const vmWithTab = resolveStatuslineViewModel({
+      host: claudeOmitted.parsed,
+      snapshot: makeSnapshot(),
+      platform: "darwin",
+      nowMs,
+    });
+    assert.equal(vmWithTab.hostKvCacheHitRate, null);
+    assert.equal(vmWithTab.tabKvCacheHitRate, 0.85);
+    assert.equal(vmWithTab.kvCacheHitRate, 0.85);
+    assert.equal(vmWithTab.kvCacheSource, "tab");
+    assert.ok(renderStatuslineText(vmWithTab, { width: 120 }).includes("KV 85%"));
+
+    // Renders KV n/a when no tab snapshot is present (never fabricates KV 0%)
+    const vmNoTab = resolveStatuslineViewModel({
+      host: agyOmitted.parsed,
+      snapshot: null,
+      platform: "darwin",
+      nowMs,
+    });
+    assert.equal(vmNoTab.kvCacheHitRate, null);
+    assert.equal(vmNoTab.kvCacheSource, "none");
+    const renderedNoTab = renderStatuslineText(vmNoTab, { width: 120 });
+    assert.ok(renderedNoTab.includes("KV n/a"));
+    assert.equal(renderedNoTab.includes("KV 0%"), false);
+
+    // 3. Explicit cache_read_input_tokens: 0 still truthfully reports 0%
+    const explicitZero = parseHostStatuslineStdin(
+      JSON.stringify({
+        model: { display_name: "Sonnet" },
+        context_window: {
+          context_window_size: 200000,
+          current_usage: { input_tokens: 12000, cache_read_input_tokens: 0, output_tokens: 500 },
+        },
+      }),
+    );
+    assert.equal(explicitZero.parseError, undefined);
+    assert.equal(explicitZero.parsed?.cache?.hitRate, 0);
+    const vmExplicitZero = resolveStatuslineViewModel({
+      host: explicitZero.parsed,
+      snapshot: makeSnapshot(),
+      platform: "darwin",
+      nowMs,
+    });
+    assert.equal(vmExplicitZero.hostKvCacheHitRate, 0);
+    assert.equal(vmExplicitZero.kvCacheHitRate, 0);
+    assert.equal(vmExplicitZero.kvCacheSource, "host");
+    assert.ok(renderStatuslineText(vmExplicitZero, { width: 120 }).includes("KV 0%"));
+  });
 });
 
 describe("statusline: truthful states, paste hints, sanitization & truncation", () => {
