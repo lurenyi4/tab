@@ -57,7 +57,8 @@ function mockUdsSocketPath(prefix: string): string {
   if (process.platform === "win32") {
     return join("\\\\?\\pipe", `${prefix}-${process.pid}-${Date.now()}`);
   }
-  return join(tmpdir(), `${prefix}-${Date.now()}.sock`);
+  const baseDir = process.platform === "darwin" ? "/tmp" : tmpdir();
+  return join(baseDir, `${prefix}-${process.pid}-${Date.now()}.sock`);
 }
 
 after(() => {
@@ -264,7 +265,7 @@ describe("CodexAdapter — RFC-6455 WS-over-UDS thread/sample & safety invariant
     const controlDir = join(codexHome, "app-server-control");
     mkdirSync(controlDir, { recursive: true });
     const socketPath =
-      process.platform === "win32"
+      process.platform === "win32" || process.platform === "darwin"
         ? mockUdsSocketPath("tab-codex-home")
         : join(controlDir, "app-server-control.sock");
 
@@ -389,13 +390,21 @@ describe("CodexAdapter — RFC-6455 WS-over-UDS thread/sample & safety invariant
     const controlDir = join(codexHome, "app-server-control");
     mkdirSync(controlDir, { recursive: true });
     const socketPath =
-      process.platform === "win32"
+      process.platform === "win32" || process.platform === "darwin"
         ? mockUdsSocketPath("tab-codex-edge")
         : join(controlDir, "app-server-control.sock");
 
     let scenario: "tool_null" | "mutated" | "hang_cancel" = "tool_null";
     let cancelReceivedForId: number | string | null = null;
     let pendingSampleReply: ((result: unknown) => void) | null = null;
+    let resolveSampleReceived: (() => void) | null = null;
+    const sampleReceived = new Promise<void>((resolve) => {
+      resolveSampleReceived = resolve;
+    });
+    let resolveCancelReceived: (() => void) | null = null;
+    const cancelReceived = new Promise<void>((resolve) => {
+      resolveCancelReceived = resolve;
+    });
 
     const daemon = await startMockCodexDaemon(socketPath, (call, reply, replyError) => {
       if (call.method === "thread/sample") {
@@ -412,9 +421,11 @@ describe("CodexAdapter — RFC-6455 WS-over-UDS thread/sample & safety invariant
           replyError(-32600, "sample source changed");
         } else if (scenario === "hang_cancel") {
           pendingSampleReply = reply;
+          resolveSampleReceived?.();
         }
       } else if (call.method === "thread/sample/cancel") {
         cancelReceivedForId = (call.params?.requestId as number | string) ?? null;
+        resolveCancelReceived?.();
         reply({});
         if (pendingSampleReply) {
           pendingSampleReply = null;
@@ -468,10 +479,10 @@ describe("CodexAdapter — RFC-6455 WS-over-UDS thread/sample & safety invariant
         timeoutMs: 10_000,
         signal: controller.signal,
       });
-      await new Promise((r) => setTimeout(r, 60));
+      await Promise.race([sampleReceived, new Promise((r) => setTimeout(r, 2_000))]);
       controller.abort();
       const cancelledRes = await promise;
-      await new Promise((r) => setTimeout(r, 40));
+      await Promise.race([cancelReceived, new Promise((r) => setTimeout(r, 2_000))]);
 
       assert.equal(cancelledRes.rawText, null);
       assert.equal(cancelledRes.stale, true);

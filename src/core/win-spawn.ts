@@ -127,11 +127,16 @@ export function isWindowsBatchFile(filePath: string): boolean {
 export function selectWindowsExecutableFromWhereOutput(
   whereStdout: string,
   env?: NodeJS.ProcessEnv,
+  requestedBinary?: string,
 ): string | null {
   const pathext = parseWindowsPathext(env);
   const extRank = new Map<string, number>();
   for (let i = 0; i < pathext.length; i++) {
     extRank.set(pathext[i]!, i);
+  }
+  const requestedExt = requestedBinary ? getExecutableExt(requestedBinary) : null;
+  if (requestedExt && !extRank.has(requestedExt)) {
+    extRank.set(requestedExt, pathext.length);
   }
 
   const lines = whereStdout
@@ -246,7 +251,7 @@ export function resolveCommandPath(
 
   try {
     const out = runLocate("where", [binary], env);
-    return selectWindowsExecutableFromWhereOutput(out, env);
+    return selectWindowsExecutableFromWhereOutput(out, env, binary);
   } catch {
     return null;
   }
@@ -262,7 +267,8 @@ export function buildWindowsCmdInvocation(
   env?: NodeJS.ProcessEnv,
 ): { command: string; args: string[] } {
   const safeTarget = target.replace(/[\0\r\n]/g, "");
-  const shim = `"${safeTarget.replace(/"/g, '""')}"`;
+  const isBareSafe = !/[\\/]/.test(safeTarget) && /^[A-Za-z0-9_.-]+$/.test(safeTarget);
+  const shim = isBareSafe ? safeTarget : `"${safeTarget.replace(/"/g, '""')}"`;
   const commandLine = [shim, ...args.map((arg) => quoteWindowsCmdArg(String(arg)))].join(" ");
   return {
     command: resolveWindowsComSpec(env),
