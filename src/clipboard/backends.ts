@@ -551,7 +551,7 @@ export async function readClipboardChangeToken(
         ["-l", "JavaScript", "-e", MACOS_CHANGE_COUNT_JXA],
         {
           stdio: "capture_stdout",
-          timeoutMs: 1500,
+          timeoutMs: 3000,
           env: deps.env,
         },
       );

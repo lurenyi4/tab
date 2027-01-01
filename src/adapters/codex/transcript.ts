@@ -14,11 +14,11 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import * as zlib from "node:zlib";
 import type { VisibleTurn } from "../../core/index.ts";
-import { deriveProjectIdentity } from "../../core/index.ts";
+import { deriveProjectIdentity, scanJsonlHeadLines } from "../../core/index.ts";
 import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
 import { resolveCodexHome } from "./protocol.ts";
 
@@ -541,24 +541,19 @@ export async function parseCodexTranscript(
   };
 }
 
-function readFirstLineFast(filePath: string, maxBytes = 64 * 1024): string {
-  const fd = openSync(filePath, "r");
-  try {
-    const buf = Buffer.allocUnsafe(maxBytes);
-    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
-    if (bytesRead <= 0) return "";
-    const chunk = buf.subarray(0, bytesRead).toString("utf8");
-    const nl = chunk.indexOf("\n");
-    return (nl === -1 ? chunk : chunk.slice(0, nl)).trim();
-  } finally {
-    closeSync(fd);
-  }
+async function readFirstLineBounded(filePath: string): Promise<string> {
+  let firstLine = "";
+  await scanJsonlHeadLines(filePath, (trimmed) => {
+    firstLine = trimmed;
+    return true;
+  });
+  return firstLine;
 }
 
-function peekRolloutSessionCwd(
+async function peekRolloutSessionCwd(
   filePath: string,
   zstdDecompress?: ZstdDecompressFn,
-): string | null {
+): Promise<string | null> {
   try {
     let firstLine: string;
     if (filePath.endsWith(".zst")) {
@@ -568,7 +563,7 @@ function peekRolloutSessionCwd(
       const firstNewline = content.indexOf("\n");
       firstLine = (firstNewline === -1 ? content : content.slice(0, firstNewline)).trim();
     } else {
-      firstLine = readFirstLineFast(filePath);
+      firstLine = await readFirstLineBounded(filePath);
     }
     if (!firstLine) return null;
     const parsed: unknown = JSON.parse(firstLine);
@@ -629,10 +624,11 @@ export async function discoverCodexTranscripts(
 
   const results: string[] = [];
   const limit = options.limit ?? 100;
+  if (limit <= 0) return [];
 
   for (const item of found) {
     if (targetProjectKey) {
-      const fileCwd = peekRolloutSessionCwd(item.path, options.zstdDecompress);
+      const fileCwd = await peekRolloutSessionCwd(item.path, options.zstdDecompress);
       if (!fileCwd) continue;
       const key = deriveProjectIdentity(fileCwd).projectKey;
       if (key !== targetProjectKey) continue;

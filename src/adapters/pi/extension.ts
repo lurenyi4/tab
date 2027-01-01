@@ -1269,6 +1269,7 @@ export default function tabPiExtension(
       convertToLlm: runtimeDeps.convertToLlm,
       recordUsageInPi: runtimeDeps.recordUsageInPi,
       mutationController,
+      setLatestSuggestion,
     };
 
     try {

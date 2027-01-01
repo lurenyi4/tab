@@ -35,6 +35,12 @@ import {
   detectClipboardBackend,
 } from "../clipboard/index.ts";
 import {
+  formatClipHelp,
+  formatHelp,
+  hasHelpFlag,
+  resolveSubcommandHelp,
+} from "./help.ts";
+import {
   handleHookWorkerCommand,
   handlePreToolGuardCommand,
   handleStopHookCommand,
@@ -114,41 +120,6 @@ async function loadVerifyModule() {
 async function loadStatuslineModule() {
   suppressSqliteExperimentalWarning();
   return import("../statusline/index.ts");
-}
-
-function formatHelp(): string {
-  return `tab-intent v${TAB_CLI_VERSION} — Local-first, KV-Cache-friendly cross-Coding-Agent intent predictor
-
-Usage:
-  tab <command> [subcommand] [options]
-
-Commands:
-  init [--json]                                         Initialize ~/.tab/ config, SQLite+FTS5 DB, and SOUL.md
-  doctor [--cwd <dir>] [--json]                         Inspect all 4 adapters, KV-Cache caveats, SQLite & clipboard
-  install <codex|pi|claude|antigravity|all> [opts]      Install host hooks/extension (--scope user|project, --cwd, --dry-run, --json)
-  uninstall <codex|pi|claude|antigravity|all> [opts]    Remove only tab-owned hooks/extension (--scope user|project, --cwd, --dry-run, --json)
-  ingest [--agent <id>] [--file <path>] [--cwd <dir>]   Parse & index transcripts and run deterministic calibration
-  soul [show|rules|calibrate|drift|revert <id>|undo|history]
-                                                        Inspect, calibrate, drift-test, or revert global SOUL.md preferences
-  clip [latest|list|copy [id] [--alt <n>]|osc52 [id] [--alt <n>]]
-                                                        Recover queued suggestions or copy primary/alternate on demand
-  statusline [--cwd <dir>] [--session <id>] [--width <n>] [--color|--no-color] [--json]
-                                                        Render terminal statusline (KV cache hit rate, next-input preview & clipboard paste hint)
-  history [search <query> --cwd <dir>|stats]            Project-isolated FTS5 history search & stats
-  metrics [--agent <id>] [--cwd <dir>] [--json]         Show all 7 calibration metrics & honest KV-Cache telemetry
-  eval [--agent <id>] [--cwd <dir>] [--live] [--sampling chronological|recent|stratified] [--timeout-ms <ms>] [--min-tasks <n>] [--check-root-cause <id>] [--strict-overfitting-gate] [--json]
-                                                        Run leak-free offline or live masked replay + anti-overfitting taxonomy gate
-  verify [--agent <id>] [--cwd <dir>] [--strict] [--require-installed] [--timeout-ms <ms>] [--json]
-                                                        Run isolated 4-probe live CLI verification (model, zero-tool, delivery, cache)
-  accept cache [--mode offline|db|file] [--telemetry <path>] [--min-hit-rate <n>] [--require-verified] [--json]
-                                                        Verify byte-stable prefix discipline & KV-Cache hit telemetry
-  v2 <status|enable|disable|disarm|arm|resume> [opts]   Manage opt-in V2 auto-continuation governance & HUMAN_REQUIRED pauses (--reset-breakers)
-  hook <stop|pre-tool-guard|worker> <agent> [opts]      Internal host lifecycle hook dispatcher
-
-Options:
-  -h, --help                                            Show help
-  -v, --version                                         Show version
-`;
 }
 
 function writeOut(io: CliIo, text: string): void {
@@ -698,23 +669,6 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   } finally {
     db.close();
   }
-}
-
-function formatClipHelp(): string {
-  return `Usage:
-  tab clip latest [--alt <n>] [--agent <id>] [--cwd <dir>] [--json]
-  tab clip list [--limit <n>] [--agent <id>] [--cwd <dir>] [--json]
-  tab clip copy [id-or-prefix] [--alt <n>] [--agent <id>] [--cwd <dir>] [--json]
-  tab clip osc52 [id-or-prefix] [--alt <n>] [--agent <id>] [--cwd <dir>] [--json]
-
-Options:
-  --alt <n>        Select 1-based alternate suggestion index (as shown by \`tab clip list\`)
-  --agent <id>     Filter queue by coding agent (codex, pi, claude, antigravity)
-  --cwd <dir>      Filter queue by project directory
-  --limit <n>      Maximum items to display in \`list\` (default: 20)
-  --json           Emit machine-readable JSON output
-  -h, --help       Show help for \`tab clip\`
-`;
 }
 
 function parsePositiveAltIndex(raw: string): number | null {
@@ -1509,6 +1463,87 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   }
 }
 
+function normalizeAndValidateDisarmScope(
+  rawScope: string | undefined,
+): { ok: true; scope: string } | { ok: false; message: string } {
+  if (rawScope === undefined) {
+    return { ok: true, scope: "*" };
+  }
+  const trimmed = rawScope.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      message:
+        'Invalid empty --scope. Expected "*", "project:<key|path>", "session:<id>", "session:<agent>:<id>", or an absolute project path.',
+    };
+  }
+  if (trimmed === "*" || trimmed.toLowerCase() === "global") {
+    return { ok: true, scope: "*" };
+  }
+  if (trimmed.startsWith("project:")) {
+    const value = trimmed.slice("project:".length).trim();
+    if (!value) {
+      return {
+        ok: false,
+        message: `Invalid --scope "${rawScope}". Expected a non-empty project key or path after "project:".`,
+      };
+    }
+    return { ok: true, scope: `project:${value}` };
+  }
+  if (trimmed.startsWith("session:")) {
+    const value = trimmed.slice("session:".length).trim();
+    if (!value || value.startsWith(":") || value.endsWith(":")) {
+      return {
+        ok: false,
+        message: `Invalid --scope "${rawScope}". Expected "session:<id>" or "session:<agent>:<id>".`,
+      };
+    }
+    return { ok: true, scope: `session:${value}` };
+  }
+  if (trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return { ok: true, scope: trimmed };
+  }
+  if (trimmed.toLowerCase().startsWith("agent:")) {
+    return {
+      ok: false,
+      message: `Invalid --scope "${rawScope}": agent-wide disarm is not supported. Use "*" for global, "project:<key|path>", "session:<id>", or "session:<agent>:<id>".`,
+    };
+  }
+  return {
+    ok: false,
+    message: `Invalid --scope "${rawScope}". Expected "*", "project:<key|path>", "session:<id>", "session:<agent>:<id>", or an absolute project path.`,
+  };
+}
+
+function rejectAgentOrSessionForDisarmArm(
+  action: "disarm" | "arm",
+  values: { agent?: string; session?: string; json?: boolean },
+  io: CliIo,
+): boolean {
+  if (values.agent === undefined && values.session === undefined) {
+    return false;
+  }
+  const agentVal = values.agent?.trim();
+  const sessionVal = values.session?.trim();
+  const suggestedScope =
+    agentVal && sessionVal
+      ? `session:${agentVal}:${sessionVal}`
+      : sessionVal
+        ? `session:${sessionVal}`
+        : "session:<agent>:<id>";
+  const message = `--agent and --session are only supported by \`tab v2 resume\`. For \`tab v2 ${action}\`, use \`--scope ${suggestedScope}\` (or \`--scope "*"\` for global).`;
+  if (values.json) {
+    printJson(io, {
+      ...(action === "disarm" ? { disarmed: false } : { armed: false }),
+      error: "unsupported_flag",
+      message,
+    });
+  } else {
+    writeErr(io, `${message}\n`);
+  }
+  return true;
+}
+
 async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
   const { values, positionals } = parseArgs({
     args,
@@ -1725,7 +1760,19 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
     }
 
     if (action === "disarm") {
-      const scope = (values.scope ?? "*").trim() || "*";
+      if (rejectAgentOrSessionForDisarmArm("disarm", values, io)) {
+        return 1;
+      }
+      const parsedScope = normalizeAndValidateDisarmScope(values.scope);
+      if (!parsedScope.ok) {
+        if (values.json) {
+          printJson(io, { disarmed: false, error: "invalid_scope", message: parsedScope.message });
+        } else {
+          writeErr(io, `${parsedScope.message}\n`);
+        }
+        return 1;
+      }
+      const scope = parsedScope.scope;
       const entry: DisarmedScope = {
         scope,
         forbidden: true,
@@ -1743,6 +1790,9 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
     }
 
     if (action === "arm") {
+      if (rejectAgentOrSessionForDisarmArm("arm", values, io)) {
+        return 1;
+      }
       if (values.all) {
         for (const persisted of persistedScopes) {
           predictionStore.removeDisarmedScope(persisted.scope);
@@ -1765,7 +1815,16 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         return 0;
       }
 
-      const scope = (values.scope ?? "*").trim() || "*";
+      const parsedScope = normalizeAndValidateDisarmScope(values.scope);
+      if (!parsedScope.ok) {
+        if (values.json) {
+          printJson(io, { armed: false, error: "invalid_scope", message: parsedScope.message });
+        } else {
+          writeErr(io, `${parsedScope.message}\n`);
+        }
+        return 1;
+      }
+      const scope = parsedScope.scope;
       predictionStore.removeDisarmedScope(scope);
 
       const remainingConfigScopes = configScopes.filter((entry) => entry.scope.trim() !== scope);
@@ -2025,33 +2084,7 @@ async function cmdHook(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   return 0;
 }
 
-function formatVerifyHelp(): string {
-  return `Usage:
-  tab verify [--agent <codex|pi|claude|antigravity>] [--cwd <dir>] [--strict] [--require-installed] [--timeout-ms <ms>] [--json]
-
-Probes (executed inside an isolated temporary project & TAB_HOME):
-  1. model_fidelity            Verify branch prediction returns valid 3-way JSON and honest model/provider
-  2. zero_tool_execution       Verify TAB_PREDICT_BRANCH=1 executes zero tools and leaves workspace untouched
-  3. clipboard_queue_delivery  Verify TabOrchestrator delivers SUGGEST into isolated SQLite queue & clipboard
-  4. kv_cache_telemetry        Verify honest KV-Cache telemetry reporting (never fabricated)
-
-Options:
-  --agent <id>          Verify a single agent (default: all 4 agents)
-  --cwd <dir>           Optional project directory hint
-  --require-installed   Fail if any targeted agent CLI is not installed (default: skip cleanly)
-  --strict              Fail on uninstalled binaries or unverified KV-Cache telemetry on native-fork adapters
-  --timeout-ms <ms>     Per-probe branch prediction timeout in ms (default: 30000)
-  --json                Emit machine-readable JSON report
-  -h, --help            Show help for \`tab verify\`
-`;
-}
-
 async function cmdVerify(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
-  if (args.includes("-h") || args.includes("--help")) {
-    writeOut(io, formatVerifyHelp());
-    return 0;
-  }
-
   const { values } = parseArgs({
     args,
     options: {
@@ -2106,43 +2139,11 @@ async function cmdVerify(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
   return report.passed ? 0 : 1;
 }
 
-function formatStatuslineHelp(): string {
-  return `Usage:
-  tab statusline [--cwd <dir>] [--session <id>] [--agent <id>] [--width <n>] [--ttl-ms <ms>] [--platform <darwin|linux|win32>] [--color|--no-color] [--json]
-
-Reads optional host \`statusLine\` JSON from stdin (Claude Code or Antigravity CLI \`agy\`),
-merges it with local \`tab-intent\` prediction state, KV-Cache hit telemetry, and truthful
-clipboard status, and prints a single-line terminal statusline.
-
-Options:
-  --cwd <dir>         Project directory for local prediction lookup
-  --session <id>      Session ID override for local prediction lookup
-  --agent <id>        Filter local prediction lookup by agent (claude, antigravity, pi)
-  --width <n>         Maximum terminal width in columns (default: stdin terminal_width, stdout columns, $COLUMNS, or 120)
-  --ttl-ms <ms>       Freshness TTL before marking predictions stale (default: 900000)
-  --platform <os>     Override paste-hint platform (darwin, linux, win32)
-  --color             Enable ANSI color styling
-  --no-color          Disable ANSI color styling (default)
-  --json              Emit structured JSON view-model and rendered text
-  -h, --help          Show help for \`tab statusline\`
-
-Host Integrations:
-  Claude Code:  Wired automatically via \`tab install claude\` (~/.claude/settings.json)
-  Antigravity:  Wired automatically via \`tab install antigravity\` (~/.gemini/antigravity-cli/settings.json)
-  Pi:           Wired automatically via the Pi extension (\`ctx.ui.setStatus("tab-intent", ...)\`)
-`;
-}
-
 async function cmdStatusline(
   args: string[],
   io: CliIo,
   env: NodeJS.ProcessEnv,
 ): Promise<number> {
-  if (args.includes("-h") || args.includes("--help")) {
-    writeOut(io, formatStatuslineHelp());
-    return 0;
-  }
-
   const { values } = parseArgs({
     args,
     options: {
@@ -2230,7 +2231,14 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
   const cmd = argv[0];
 
   if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
-    writeOut(io, formatHelp());
+    if (cmd === "help" && argv[1]) {
+      const subHelp = resolveSubcommandHelp(argv[1], argv.slice(2));
+      if (subHelp) {
+        writeOut(io, subHelp);
+        return 0;
+      }
+    }
+    writeOut(io, formatHelp(TAB_CLI_VERSION));
     return 0;
   }
   if (cmd === "-v" || cmd === "--version" || cmd === "version") {
@@ -2239,6 +2247,25 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
   }
 
   const rest = argv.slice(1);
+  if (hasHelpFlag(rest)) {
+    const bypassForFailClosedHook =
+      cmd === "hook" &&
+      isPreToolGuardInvocation(rest) &&
+      (() => {
+        try {
+          return isPredictionBranchProcess(env);
+        } catch {
+          return false;
+        }
+      })();
+    if (!bypassForFailClosedHook) {
+      const subHelp = resolveSubcommandHelp(cmd, rest);
+      if (subHelp) {
+        writeOut(io, subHelp);
+        return 0;
+      }
+    }
+  }
   try {
     switch (cmd) {
       case "init":

@@ -1876,9 +1876,32 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
       writeFileSync(fakeClaudePath, fakeClaudeScript, { mode: 0o755 });
     }
 
-    // Fake clipboard binary (`pbcopy` on macOS, `xclip` on Linux) that records stdin to clipLogPath and exits 0 cleanly
-    if (process.platform !== "win32") {
-      const fakeClipBin = join(fakeBinDir, process.platform === "darwin" ? "pbcopy" : "xclip");
+    // Fake clipboard binary (`pbcopy` + `osascript` on macOS, `xclip` on Linux) that records stdin to clipLogPath and exits 0 cleanly
+    if (process.platform === "darwin") {
+      const macChangeCountPath = join(tabHome, "mac-change-count.txt");
+      writeFileSync(macChangeCountPath, "10\n", "utf8");
+      const fakePbcopy = join(fakeBinDir, "pbcopy");
+      writeFileSync(
+        fakePbcopy,
+        [
+          "#!/bin/sh",
+          `cat >> ${JSON.stringify(clipLogPath)}`,
+          `printf '\\n' >> ${JSON.stringify(clipLogPath)}`,
+          `count=$(cat ${JSON.stringify(macChangeCountPath)} 2>/dev/null || echo 10)`,
+          `printf '%s\\n' "$((count + 1))" > ${JSON.stringify(macChangeCountPath)}`,
+          "exit 0",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const fakeOsascript = join(fakeBinDir, "osascript");
+      writeFileSync(
+        fakeOsascript,
+        `#!/bin/sh\ncat ${JSON.stringify(macChangeCountPath)}\nexit 0\n`,
+        { mode: 0o755 },
+      );
+    } else if (process.platform !== "win32") {
+      const fakeClipBin = join(fakeBinDir, "xclip");
       writeFileSync(
         fakeClipBin,
         `#!/bin/sh\ncat >> ${JSON.stringify(clipLogPath)}\nprintf '\\n' >> ${JSON.stringify(clipLogPath)}\nexit 0\n`,

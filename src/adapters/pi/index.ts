@@ -13,11 +13,12 @@
  *   external fallback model!
  */
 
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import {
   execFileSyncCrossPlatform,
   resolveCommandPath,
+  scanJsonlTailRecords,
   type SessionRef,
 } from "../../core/index.ts";
 import {
@@ -359,17 +360,31 @@ export class PiAdapter implements AgentAdapter {
     if (session.turnId) {
       parts.push(`leaf:${session.turnId}`);
     }
-    if (session.transcriptPath && existsSync(session.transcriptPath)) {
-      try {
-        const st = statSync(session.transcriptPath);
-        parts.push(`size:${st.size}`);
-        parts.push(`mtime:${Math.trunc(st.mtimeMs)}`);
-        const parsed = await parsePiTranscript(session.transcriptPath, { maxTurns: 1 });
-        if (parsed.lastRecordId) {
-          parts.push(`lastId:${parsed.lastRecordId}`);
+    if (session.transcriptPath) {
+      let lastRecordId: string | undefined;
+      const tail = await scanJsonlTailRecords(session.transcriptPath, {
+        onWindowStart: () => {
+          lastRecordId = undefined;
+        },
+        onRecord: (parsed) => {
+          if (
+            typeof parsed.type === "string" &&
+            parsed.type !== "session" &&
+            typeof parsed.id === "string" &&
+            parsed.id.length > 0
+          ) {
+            lastRecordId = parsed.id;
+            return true;
+          }
+          return false;
+        },
+      });
+      if (tail) {
+        parts.push(`size:${tail.size}`);
+        parts.push(`mtime:${Math.trunc(tail.mtimeMs)}`);
+        if (lastRecordId) {
+          parts.push(`lastId:${lastRecordId}`);
         }
-      } catch {
-        // Ignore stat/read race
       }
     }
     return parts.length > 0 ? parts.join("|") : null;
