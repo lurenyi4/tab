@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { runCli, type CliIo } from "../src/cli/index.ts";
 import { TAB_CLI_COMMANDS } from "../src/cli/help.ts";
+import { evaluateDisarmScopes } from "../src/governance/v2-gate.ts";
+import type { DisarmedScope } from "../src/core/index.ts";
 
 const tempDirs: string[] = [];
 
@@ -141,5 +143,120 @@ describe("P1 regression (2a464a41): centralized --help and -h handling for all C
       parsed.hookSpecificOutput?.permissionDecision ?? parsed.decision,
       "deny",
     );
+  });
+
+  it("documents accurate V2 kill-switch scope syntax, resume-only --agent/--session, and arm/resume --all in `tab v2 --help`", async () => {
+    const v2Help = await invokeCli(["v2", "--help"]);
+    assert.equal(v2Help.code, 0);
+    assert.equal(v2Help.stderr, "");
+    assert.match(v2Help.stdout, /--scope <scope>.*\*.*project:<key\|path>.*session:<id>.*session:<agent>:<id>/);
+    assert.doesNotMatch(v2Help.stdout, /agent:<id>/);
+    assert.match(v2Help.stdout, /--agent <id>\s+Agent ID for `resume`/);
+    assert.match(v2Help.stdout, /--session <id>\s+Session ID for `resume`/);
+    assert.doesNotMatch(v2Help.stdout, /scoped disarm\/arm\/resume/);
+    assert.match(v2Help.stdout, /--all.*`arm`.*`resume`/);
+
+    const soulHelp = await invokeCli(["soul", "--help"]);
+    assert.equal(soulHelp.code, 0);
+    assert.match(soulHelp.stdout, /--reason <text>\s+Audit reason for `revert`\n/);
+  });
+
+  it("normalizes `--scope global` to `*` and rejects invalid scopes or --agent/--session on `tab v2 disarm`/`arm`", async () => {
+    const tabHome = makeTempDir("tab-v2-scope-safety-home-");
+    const repoDir = makeTempDir("tab-v2-scope-safety-repo-");
+    const env = { ...process.env, TAB_HOME: tabHome };
+
+    // 1. `--scope global` normalizes to `*` and actually disarms via evaluateDisarmScopes()
+    const disarmGlobal = await invokeCli(["v2", "disarm", "--scope", "global", "--json"], {
+      env,
+      cwd: repoDir,
+    });
+    assert.equal(disarmGlobal.code, 0, disarmGlobal.stderr);
+    const disarmGlobalPayload = JSON.parse(disarmGlobal.stdout) as {
+      disarmed: boolean;
+      entry: DisarmedScope;
+    };
+    assert.equal(disarmGlobalPayload.disarmed, true);
+    assert.equal(disarmGlobalPayload.entry.scope, "*");
+    const evalCheck = evaluateDisarmScopes([disarmGlobalPayload.entry], {
+      agent: "claude",
+      sessionId: "sess-1",
+      projectKey: "proj-1",
+      projectRoot: repoDir,
+    });
+    assert.equal(evalCheck.disarmed, true);
+    assert.equal(evalCheck.matchedScope, "*");
+
+    // 2. Passing `--agent` / `--session` to `v2 arm` MUST fail (exit 1) and MUST NOT remove `*`
+    const armWithAgentSession = await invokeCli(
+      ["v2", "arm", "--agent", "claude", "--session", "sess-1"],
+      { env, cwd: repoDir },
+    );
+    assert.equal(armWithAgentSession.code, 1);
+    assert.match(armWithAgentSession.stderr, /only supported by `tab v2 resume`/);
+    assert.match(armWithAgentSession.stderr, /--scope session:claude:sess-1/);
+
+    const statusStillDisarmed = await invokeCli(["v2", "status", "--json"], { env, cwd: repoDir });
+    assert.equal(statusStillDisarmed.code, 0);
+    const statusAfterRejectedArm = JSON.parse(statusStillDisarmed.stdout) as {
+      disarmedScopes: DisarmedScope[];
+    };
+    assert.equal(statusAfterRejectedArm.disarmedScopes.length, 1);
+    assert.equal(statusAfterRejectedArm.disarmedScopes[0]?.scope, "*");
+
+    // 3. Passing `--agent` / `--session` to `v2 disarm` MUST fail (exit 1)
+    const disarmWithAgent = await invokeCli(
+      ["v2", "disarm", "--agent", "claude", "--session", "sess-2", "--json"],
+      { env, cwd: repoDir },
+    );
+    assert.equal(disarmWithAgent.code, 1);
+    const disarmWithAgentJson = JSON.parse(disarmWithAgent.stdout) as {
+      disarmed: boolean;
+      error: string;
+    };
+    assert.equal(disarmWithAgentJson.disarmed, false);
+    assert.equal(disarmWithAgentJson.error, "unsupported_flag");
+
+    // 4. Invalid scopes (`agent:claude`, empty, bare unknown token, trailing colon) MUST fail (exit 1)
+    for (const badScope of ["agent:claude", "", "   ", "project:", "session:", "session:claude:", "foo"]) {
+      const badRes = await invokeCli(["v2", "disarm", "--scope", badScope, "--json"], {
+        env,
+        cwd: repoDir,
+      });
+      assert.equal(badRes.code, 1, `Expected exit 1 for --scope "${badScope}"`);
+      const parsed = JSON.parse(badRes.stdout) as { disarmed: boolean; error: string };
+      assert.equal(parsed.disarmed, false);
+      assert.equal(parsed.error, "invalid_scope");
+    }
+
+    // 5. `--scope global` on `v2 arm` normalizes to `*` and clears the global disarm
+    const armGlobal = await invokeCli(["v2", "arm", "--scope", "global", "--json"], {
+      env,
+      cwd: repoDir,
+    });
+    assert.equal(armGlobal.code, 0, armGlobal.stderr);
+    const armGlobalPayload = JSON.parse(armGlobal.stdout) as { armed: boolean; scope: string };
+    assert.equal(armGlobalPayload.armed, true);
+    assert.equal(armGlobalPayload.scope, "*");
+
+    const statusCleared = await invokeCli(["v2", "status", "--json"], { env, cwd: repoDir });
+    const statusClearedPayload = JSON.parse(statusCleared.stdout) as {
+      disarmedScopes: DisarmedScope[];
+    };
+    assert.equal(statusClearedPayload.disarmedScopes.length, 0);
+
+    // 6. Valid scopes (`project:<key>`, `session:<id>`, `session:<agent>:<id>`, absolute path) succeed
+    for (const validScope of ["project:myproj", "session:s1", "session:claude:s1", repoDir]) {
+      const dRes = await invokeCli(["v2", "disarm", "--scope", validScope, "--json"], {
+        env,
+        cwd: repoDir,
+      });
+      assert.equal(dRes.code, 0, `Expected exit 0 for disarm --scope "${validScope}": ${dRes.stderr}`);
+      const aRes = await invokeCli(["v2", "arm", "--scope", validScope, "--json"], {
+        env,
+        cwd: repoDir,
+      });
+      assert.equal(aRes.code, 0, `Expected exit 0 for arm --scope "${validScope}": ${aRes.stderr}`);
+    }
   });
 });

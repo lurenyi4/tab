@@ -192,7 +192,7 @@ Inspect, calibrate, drift-test, or revert global SOUL.md preferences.
 
 Options:
   --dry-run             Preview calibration changes without mutating SOUL.md
-  --reason <text>       Audit reason for \`revert\` or \`undo\`
+  --reason <text>       Audit reason for \`revert\`
   --limit <n>           Maximum history entries to display
   --fixtures <path>     Custom JSON fixtures path for \`drift\` evaluation
   --min-lift <n>        Minimum lift threshold for \`drift\` evaluation
@@ -269,13 +269,13 @@ Options:
 Manage opt-in V2 auto-continuation governance, kill switches, and HUMAN_REQUIRED pauses.
 
 Options:
-  --confirm          Confirm enabling V2 auto-continuation
-  --force            Bypass V1 readiness gate when enabling V2
-  --scope <scope>    Disarm/arm scope (global, agent:<id>, project:<key>, session:<key>)
-  --agent <id>       Agent ID for scoped disarm/arm/resume
-  --session <id>     Session ID for scoped disarm/arm/resume
-  --reason <text>    Audit reason recorded with governance change
-  --all              Apply \`resume\` across all paused sessions
+  --confirm          Confirm enabling V2 auto-continuation (\`enable\`)
+  --force            Bypass V1 readiness gate when enabling V2 (\`enable\`)
+  --scope <scope>    Disarm/arm scope: *, project:<key|path>, session:<id>, session:<agent>:<id>, or absolute path (default: *, alias: global)
+  --agent <id>       Agent ID for \`resume\` (codex, pi, claude, antigravity)
+  --session <id>     Session ID for \`resume\`
+  --reason <text>    Audit reason recorded with \`enable --force\` or \`disarm\`
+  --all              Clear all disarm scopes (\`arm\`) or resume all paused sessions (\`resume\`)
   --reset-breakers   Reset session circuit breakers during \`resume\`
   --json             Emit machine-readable JSON output
   -h, --help         Show help for \`tab v2\`

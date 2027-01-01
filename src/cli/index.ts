@@ -1463,6 +1463,87 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   }
 }
 
+function normalizeAndValidateDisarmScope(
+  rawScope: string | undefined,
+): { ok: true; scope: string } | { ok: false; message: string } {
+  if (rawScope === undefined) {
+    return { ok: true, scope: "*" };
+  }
+  const trimmed = rawScope.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      message:
+        'Invalid empty --scope. Expected "*", "project:<key|path>", "session:<id>", "session:<agent>:<id>", or an absolute project path.',
+    };
+  }
+  if (trimmed === "*" || trimmed.toLowerCase() === "global") {
+    return { ok: true, scope: "*" };
+  }
+  if (trimmed.startsWith("project:")) {
+    const value = trimmed.slice("project:".length).trim();
+    if (!value) {
+      return {
+        ok: false,
+        message: `Invalid --scope "${rawScope}". Expected a non-empty project key or path after "project:".`,
+      };
+    }
+    return { ok: true, scope: `project:${value}` };
+  }
+  if (trimmed.startsWith("session:")) {
+    const value = trimmed.slice("session:".length).trim();
+    if (!value || value.startsWith(":") || value.endsWith(":")) {
+      return {
+        ok: false,
+        message: `Invalid --scope "${rawScope}". Expected "session:<id>" or "session:<agent>:<id>".`,
+      };
+    }
+    return { ok: true, scope: `session:${value}` };
+  }
+  if (trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return { ok: true, scope: trimmed };
+  }
+  if (trimmed.toLowerCase().startsWith("agent:")) {
+    return {
+      ok: false,
+      message: `Invalid --scope "${rawScope}": agent-wide disarm is not supported. Use "*" for global, "project:<key|path>", "session:<id>", or "session:<agent>:<id>".`,
+    };
+  }
+  return {
+    ok: false,
+    message: `Invalid --scope "${rawScope}". Expected "*", "project:<key|path>", "session:<id>", "session:<agent>:<id>", or an absolute project path.`,
+  };
+}
+
+function rejectAgentOrSessionForDisarmArm(
+  action: "disarm" | "arm",
+  values: { agent?: string; session?: string; json?: boolean },
+  io: CliIo,
+): boolean {
+  if (values.agent === undefined && values.session === undefined) {
+    return false;
+  }
+  const agentVal = values.agent?.trim();
+  const sessionVal = values.session?.trim();
+  const suggestedScope =
+    agentVal && sessionVal
+      ? `session:${agentVal}:${sessionVal}`
+      : sessionVal
+        ? `session:${sessionVal}`
+        : "session:<agent>:<id>";
+  const message = `--agent and --session are only supported by \`tab v2 resume\`. For \`tab v2 ${action}\`, use \`--scope ${suggestedScope}\` (or \`--scope "*"\` for global).`;
+  if (values.json) {
+    printJson(io, {
+      ...(action === "disarm" ? { disarmed: false } : { armed: false }),
+      error: "unsupported_flag",
+      message,
+    });
+  } else {
+    writeErr(io, `${message}\n`);
+  }
+  return true;
+}
+
 async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
   const { values, positionals } = parseArgs({
     args,
@@ -1679,7 +1760,19 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
     }
 
     if (action === "disarm") {
-      const scope = (values.scope ?? "*").trim() || "*";
+      if (rejectAgentOrSessionForDisarmArm("disarm", values, io)) {
+        return 1;
+      }
+      const parsedScope = normalizeAndValidateDisarmScope(values.scope);
+      if (!parsedScope.ok) {
+        if (values.json) {
+          printJson(io, { disarmed: false, error: "invalid_scope", message: parsedScope.message });
+        } else {
+          writeErr(io, `${parsedScope.message}\n`);
+        }
+        return 1;
+      }
+      const scope = parsedScope.scope;
       const entry: DisarmedScope = {
         scope,
         forbidden: true,
@@ -1697,6 +1790,9 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
     }
 
     if (action === "arm") {
+      if (rejectAgentOrSessionForDisarmArm("arm", values, io)) {
+        return 1;
+      }
       if (values.all) {
         for (const persisted of persistedScopes) {
           predictionStore.removeDisarmedScope(persisted.scope);
@@ -1719,7 +1815,16 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         return 0;
       }
 
-      const scope = (values.scope ?? "*").trim() || "*";
+      const parsedScope = normalizeAndValidateDisarmScope(values.scope);
+      if (!parsedScope.ok) {
+        if (values.json) {
+          printJson(io, { armed: false, error: "invalid_scope", message: parsedScope.message });
+        } else {
+          writeErr(io, `${parsedScope.message}\n`);
+        }
+        return 1;
+      }
+      const scope = parsedScope.scope;
       predictionStore.removeDisarmedScope(scope);
 
       const remainingConfigScopes = configScopes.filter((entry) => entry.scope.trim() !== scope);
