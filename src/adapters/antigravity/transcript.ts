@@ -19,7 +19,12 @@ import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deriveProjectIdentity, type SessionRef, type VisibleTurn } from "../../core/index.ts";
+import {
+  deriveProjectIdentity,
+  scanJsonlTailRecords,
+  type SessionRef,
+  type VisibleTurn,
+} from "../../core/index.ts";
 import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
 
 export interface AntigravityStepUsage {
@@ -569,29 +574,21 @@ export async function snapshotAntigravitySessionFingerprint(
 
   const parts: string[] = [];
 
-  if (existsSync(candidateTranscript)) {
-    try {
-      const st = await stat(candidateTranscript);
-      const content = await readFile(candidateTranscript, "utf8");
-      const lines = content.split(/\r?\n/);
-      let lastStep = "";
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const line = lines[i]?.trim();
-        if (!line) continue;
-        try {
-          const parsed: unknown = JSON.parse(line);
-          if (isRecord(parsed) && typeof parsed.step_index === "number") {
-            lastStep = String(parsed.step_index);
-            break;
-          }
-        } catch {
-          continue;
-        }
+  let lastStep = "";
+  const tail = await scanJsonlTailRecords(candidateTranscript, {
+    onWindowStart: () => {
+      lastStep = "";
+    },
+    onRecord: (parsed) => {
+      if (typeof parsed.step_index === "number") {
+        lastStep = String(parsed.step_index);
+        return true;
       }
-      parts.push(`tr:${st.size}:${Math.trunc(st.mtimeMs)}:${lastStep}`);
-    } catch {
-      // Ignore stat/read errors
-    }
+      return false;
+    },
+  });
+  if (tail) {
+    parts.push(`tr:${tail.size}:${Math.trunc(tail.mtimeMs)}:${lastStep}`);
   }
 
   const dbPath = join(cliDataDir, "conversations", `${session.sessionId}.db`);

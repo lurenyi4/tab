@@ -8,3 +8,5 @@ export * from "./project.ts";
 export * from "./security.ts";
 export * from "./tokens.ts";
 export * from "./win-spawn.ts";
+export * from "./jsonl-head.ts";
+export * from "./jsonl-tail.ts";

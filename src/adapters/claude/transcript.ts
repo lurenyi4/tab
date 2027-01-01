@@ -18,10 +18,16 @@
  */
 
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { deriveProjectIdentity, sha256, type VisibleTurn } from "../../core/index.ts";
+import {
+  deriveProjectIdentity,
+  scanJsonlHeadLines,
+  scanJsonlTailRecords,
+  sha256,
+  type VisibleTurn,
+} from "../../core/index.ts";
 import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
 
 export interface ClaudeTranscriptUsageSummary {
@@ -577,27 +583,22 @@ export async function parseClaudeTranscript(
 }
 
 async function peekClaudeTranscriptCwd(filePath: string): Promise<string | null> {
-  try {
-    const raw = await readFile(filePath, "utf8");
-    const lines = raw.split(/\r?\n/);
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(trimmed);
-      } catch {
-        continue;
-      }
-      if (!isRecord(parsed)) continue;
-      if (typeof parsed.cwd === "string" && parsed.cwd.trim().length > 0) {
-        return parsed.cwd;
-      }
+  let foundCwd: string | null = null;
+  await scanJsonlHeadLines(filePath, (trimmed) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return false;
     }
-    return null;
-  } catch {
-    return null;
-  }
+    if (!isRecord(parsed)) return false;
+    if (typeof parsed.cwd === "string" && parsed.cwd.trim().length > 0) {
+      foundCwd = parsed.cwd;
+      return true;
+    }
+    return false;
+  });
+  return foundCwd;
 }
 
 /**
@@ -607,6 +608,10 @@ async function peekClaudeTranscriptCwd(filePath: string): Promise<string | null>
 export async function discoverClaudeTranscripts(
   options: ClaudeTranscriptDiscoveryOptions = {},
 ): Promise<string[]> {
+  if (options.limit !== undefined && options.limit <= 0) {
+    return [];
+  }
+
   const configDir = getClaudeConfigDir(options.env, options.claudeConfigDir);
   const projectsDir = join(configDir, "projects");
   if (!existsSync(projectsDir)) return [];
@@ -639,16 +644,6 @@ export async function discoverClaudeTranscripts(
       const fullPath = join(projectSubdir, fileEntry.name);
       try {
         const st = statSync(fullPath);
-        if (targetProjectKey) {
-          // Never short-circuit on directory-name prefix alone (sibling projects like
-          // `-work-app` and `-work-app-secret` collide). Always verify JSON-parsed `cwd`
-          // fail-closed against `targetProjectKey`.
-          const parsedCwd = await peekClaudeTranscriptCwd(fullPath);
-          if (!parsedCwd) continue;
-          if (deriveProjectIdentity(parsedCwd).projectKey !== targetProjectKey) {
-            continue;
-          }
-        }
         candidates.push({ filePath: fullPath, mtimeMs: st.mtimeMs });
       } catch {
         continue;
@@ -658,7 +653,25 @@ export async function discoverClaudeTranscripts(
 
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
   const limit = options.limit ?? candidates.length;
-  return candidates.slice(0, Math.max(0, limit)).map((c) => c.filePath);
+  if (limit <= 0) return [];
+
+  const results: string[] = [];
+  for (const candidate of candidates) {
+    if (targetProjectKey) {
+      // Never short-circuit on directory-name prefix alone (sibling projects like
+      // `-work-app` and `-work-app-secret` collide). Always verify JSON-parsed `cwd`
+      // fail-closed against `targetProjectKey`.
+      const parsedCwd = await peekClaudeTranscriptCwd(candidate.filePath);
+      if (!parsedCwd) continue;
+      if (deriveProjectIdentity(parsedCwd).projectKey !== targetProjectKey) {
+        continue;
+      }
+    }
+    results.push(candidate.filePath);
+    if (results.length >= limit) break;
+  }
+
+  return results;
 }
 
 /**
@@ -668,30 +681,23 @@ export async function discoverClaudeTranscripts(
 export async function snapshotClaudeSessionFingerprint(
   transcriptPath: string,
 ): Promise<string | null> {
-  try {
-    const absPath = resolve(transcriptPath);
-    const st = await stat(absPath);
-    const content = await readFile(absPath, "utf8");
-    const lines = content.split(/\r?\n/);
-    let tailUuid = "";
-    let tailPromptId = "";
+  const absPath = resolve(transcriptPath);
+  let tailUuid = "";
+  let tailPromptId = "";
 
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i]?.trim();
-      if (!line) continue;
-      try {
-        const parsed: unknown = JSON.parse(line);
-        if (!isRecord(parsed)) continue;
-        if (!tailUuid && typeof parsed.uuid === "string") tailUuid = parsed.uuid;
-        if (!tailPromptId && typeof parsed.promptId === "string") tailPromptId = parsed.promptId;
-        if (tailUuid && tailPromptId) break;
-      } catch {
-        continue;
-      }
-    }
+  const tail = await scanJsonlTailRecords(absPath, {
+    onWindowStart: () => {
+      tailUuid = "";
+      tailPromptId = "";
+    },
+    onRecord: (parsed) => {
+      if (!tailUuid && typeof parsed.uuid === "string") tailUuid = parsed.uuid;
+      if (!tailPromptId && typeof parsed.promptId === "string") tailPromptId = parsed.promptId;
+      return Boolean(tailUuid && tailPromptId);
+    },
+    isSatisfied: () => Boolean(tailUuid || tailPromptId),
+  });
 
-    return `claude:${st.size}:${Math.trunc(st.mtimeMs)}:${tailUuid}:${tailPromptId}`;
-  } catch {
-    return null;
-  }
+  if (!tail) return null;
+  return `claude:${tail.size}:${Math.trunc(tail.mtimeMs)}:${tailUuid}:${tailPromptId}`;
 }

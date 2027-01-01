@@ -21,7 +21,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { VisibleTurn } from "../../core/index.ts";
-import { deriveProjectIdentity } from "../../core/index.ts";
+import { deriveProjectIdentity, scanJsonlHeadLines } from "../../core/index.ts";
 import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
 
 export interface PiTranscriptParseOptions extends TranscriptParseOptions {
@@ -399,18 +399,21 @@ export async function parsePiTranscript(
   };
 }
 
-function peekPiSessionCwd(filePath: string): string | null {
-  try {
-    const content = readFileSync(filePath, "utf8");
-    const nl = content.indexOf("\n");
-    const firstLine = (nl === -1 ? content : content.slice(0, nl)).trim();
-    if (!firstLine) return null;
-    const parsed: unknown = JSON.parse(firstLine);
-    if (!isRecord(parsed) || parsed.type !== "session") return null;
-    return typeof parsed.cwd === "string" ? parsed.cwd : null;
-  } catch {
-    return null;
-  }
+async function peekPiSessionCwd(filePath: string): Promise<string | null> {
+  let foundCwd: string | null = null;
+  await scanJsonlHeadLines(filePath, (firstLine) => {
+    try {
+      const parsed: unknown = JSON.parse(firstLine);
+      if (isRecord(parsed) && parsed.type === "session" && typeof parsed.cwd === "string") {
+        foundCwd = parsed.cwd;
+      }
+    } catch {
+      // Malformed header line -> fail closed (return null)
+    }
+    // Always inspect only the first non-empty line for Pi session headers.
+    return true;
+  });
+  return foundCwd;
 }
 
 function collectJsonlFiles(dir: string, acc: Array<{ path: string; mtimeMs: number }>): void {
@@ -457,11 +460,13 @@ export async function discoverPiTranscripts(
     : null;
 
   const limit = options.limit ?? 100;
+  if (limit <= 0) return [];
+
   const results: string[] = [];
 
   for (const item of found) {
     if (targetProjectKey) {
-      const fileCwd = peekPiSessionCwd(item.path);
+      const fileCwd = await peekPiSessionCwd(item.path);
       if (!fileCwd) continue;
       const key = deriveProjectIdentity(fileCwd).projectKey;
       if (key !== targetProjectKey) continue;
