@@ -143,20 +143,25 @@ export class PiAdapter implements AgentAdapter {
     const bin = this.options.lookupBinary
       ? this.options.lookupBinary()
       : defaultLookupPiBinary(this.getEnv());
+    const installerEnv = {
+      piAgentDir: this.getPiAgentDir(),
+      env: this.getEnv(),
+      extensionEntry: this.options.extensionEntry,
+    };
     const userSettingsPath = resolvePiSettingsPath(
       { scope: "user" },
-      { piAgentDir: this.getPiAgentDir(), env: this.getEnv() },
+      installerEnv,
     );
     const hookFiles: string[] = [];
-    if (hasPiTabExtension(userSettingsPath)) {
+    if (hasPiTabExtension(userSettingsPath, installerEnv)) {
       hookFiles.push(userSettingsPath);
     }
     if (cwd) {
       const projectSettingsPath = resolvePiSettingsPath(
         { scope: "project", projectCwd: cwd },
-        { piAgentDir: this.getPiAgentDir(), env: this.getEnv() },
+        installerEnv,
       );
-      if (hasPiTabExtension(projectSettingsPath)) {
+      if (hasPiTabExtension(projectSettingsPath, installerEnv)) {
         hookFiles.push(projectSettingsPath);
       }
     }
@@ -261,6 +266,7 @@ export class PiAdapter implements AgentAdapter {
     const { plan } = await planPiUninstall(options, {
       piAgentDir: this.getPiAgentDir(),
       env: this.getEnv(),
+      extensionEntry: this.options.extensionEntry,
     });
     return plan;
   }
@@ -269,6 +275,7 @@ export class PiAdapter implements AgentAdapter {
     return uninstallPiExtension(options, {
       piAgentDir: this.getPiAgentDir(),
       env: this.getEnv(),
+      extensionEntry: this.options.extensionEntry,
     });
   }
 

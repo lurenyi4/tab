@@ -296,6 +296,7 @@ describe("P1.1: live-runner / tab verify standalone mode for synthetic sessionId
 
     const agyAdapter = new AntigravityAdapter({
       env: {},
+      verifyToolConstraint: () => ({ enforced: true }),
       onCleanupFork: (sid) => {
         cleanedSessions.push(sid);
       },

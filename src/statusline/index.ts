@@ -19,6 +19,7 @@ import {
 } from "./render.ts";
 import {
   readStatuslineSnapshot,
+  type ActiveClipboardOwnership,
   type StatuslinePredictionSnapshot,
 } from "./state.ts";
 
@@ -39,6 +40,22 @@ export interface BuildStatuslineOptions {
   nowMs?: number;
   paths?: Pick<TabPaths, "statuslineStatePath" | "dbPath">;
   env?: NodeJS.ProcessEnv;
+  /** Optional non-blocking live clipboard ownership verifier (primarily for tests/platforms). */
+  isClipboardOwnerLive?: (ownership: ActiveClipboardOwnership) => boolean | null;
+}
+
+function defaultCheckClipboardOwnerLive(ownership: ActiveClipboardOwnership): boolean | null {
+  if (typeof ownership.ownerPid === "number" && Number.isFinite(ownership.ownerPid) && ownership.ownerPid > 0) {
+    try {
+      process.kill(ownership.ownerPid, 0);
+      return true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EPERM") return true;
+      return false;
+    }
+  }
+  return null;
 }
 
 export interface StatuslineReport {
@@ -80,9 +97,16 @@ export function buildStatuslineReport(options: BuildStatuslineOptions = {}): Sta
     });
   }
 
+  const clipboardOwnershipLive =
+    lookup.activeClipboard && lookup.snapshot && lookup.activeClipboard.predictionId === lookup.snapshot.predictionId
+      ? (options.isClipboardOwnerLive ?? defaultCheckClipboardOwnerLive)(lookup.activeClipboard)
+      : null;
+
   const viewModel = resolveStatuslineViewModel({
     host,
     snapshot: lookup.snapshot,
+    ...(lookup.activeClipboard !== undefined ? { activeClipboard: lookup.activeClipboard } : {}),
+    clipboardOwnershipLive,
     platform: options.platform ?? process.platform,
     nowMs: options.nowMs ?? Date.now(),
     staleTtlMs: options.staleTtlMs ?? DEFAULT_STATUSLINE_TTL_MS,

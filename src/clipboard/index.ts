@@ -86,6 +86,7 @@ export interface ClipboardDeliveryResult {
   clipboardStatus: ClipboardWriteStatus;
   backend: ClipboardBackend;
   ownershipToken?: string;
+  ownerPid?: number;
   changeTokenBefore?: string | null;
   changeTokenAfter?: string | null;
   reason?: string;
@@ -660,10 +661,20 @@ export class ClipboardManager {
               };
             }
           }
+        } else if (
+          detected.ownershipCapability === "write_only_no_ownership" &&
+          this.config.mode === "guard"
+        ) {
+          // 5e. Fail closed in guard mode when backend (e.g. Windows clip.exe) exposes
+          // neither a content-free change token nor a persistent selection-owner PID.
+          return {
+            status: "skipped_user_owns_clipboard",
+            clipboardStatus: "skipped_user_owns_clipboard",
+            backend: detected.backend,
+            reason: `Clipboard backend "${detected.backend}" is write-only without ownership verification; failing closed in guard mode to preserve user clipboard (set clipboard.mode="always" or use \`tab clip\`).`,
+            queuedOnly: true,
+          };
         }
-        // `write_only_no_ownership` (e.g. Windows clip.exe) has neither a content-free
-        // change token nor a persistent Linux selection-owner PID; rely on staleness
-        // and session-mutation guards above without emitting Linux ownerPid errors.
       }
 
       // 6. Execute write-only backend command
@@ -713,6 +724,9 @@ export class ClipboardManager {
       };
       if (tokenAfter !== null) {
         result.ownershipToken = tokenAfter;
+      }
+      if (writeOutcome.ownerPid !== undefined) {
+        result.ownerPid = writeOutcome.ownerPid;
       }
       return result;
     } catch (err) {

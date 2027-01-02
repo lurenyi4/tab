@@ -155,12 +155,19 @@ function stripTabHandlersFromEventList(
   return cleaned;
 }
 
-function hasTabHandlerInEventList(eventGroups: unknown, kind: "stop" | "pretool"): boolean {
+function hasTabHandlerInEventList(
+  eventGroups: unknown,
+  kind: "stop" | "pretool",
+  options: { requireOnFailureBlock?: boolean } = {},
+): boolean {
   if (!Array.isArray(eventGroups)) return false;
   for (const item of eventGroups) {
     if (!isRecord(item) || !Array.isArray(item.hooks)) continue;
     for (const handler of item.hooks) {
       if (isRecord(handler) && isTabClaudeHookCommand(handler.command, kind)) {
+        if (options.requireOnFailureBlock && handler.onFailure !== "block") {
+          continue;
+        }
         return true;
       }
     }
@@ -173,6 +180,7 @@ export function inspectClaudeSettingsHooks(filePath: string): {
   exists: boolean;
   hasStopHook: boolean;
   hasPreToolGuard: boolean;
+  hasPreToolGuardOnFailureBlock: boolean;
   hasStatusLine: boolean;
   hasCustomStatusLine: boolean;
   parseError?: string;
@@ -183,6 +191,7 @@ export function inspectClaudeSettingsHooks(filePath: string): {
       exists: false,
       hasStopHook: false,
       hasPreToolGuard: false,
+      hasPreToolGuardOnFailureBlock: false,
       hasStatusLine: false,
       hasCustomStatusLine: false,
     };
@@ -192,6 +201,7 @@ export function inspectClaudeSettingsHooks(filePath: string): {
       exists: true,
       hasStopHook: false,
       hasPreToolGuard: false,
+      hasPreToolGuardOnFailureBlock: false,
       hasStatusLine: false,
       hasCustomStatusLine: false,
       parseError: loaded.parseError,
@@ -205,6 +215,9 @@ export function inspectClaudeSettingsHooks(filePath: string): {
     exists: true,
     hasStopHook: hasTabHandlerInEventList(hooks.Stop, "stop"),
     hasPreToolGuard: hasTabHandlerInEventList(hooks.PreToolUse, "pretool"),
+    hasPreToolGuardOnFailureBlock: hasTabHandlerInEventList(hooks.PreToolUse, "pretool", {
+      requireOnFailureBlock: true,
+    }),
     hasStatusLine,
     hasCustomStatusLine,
   };

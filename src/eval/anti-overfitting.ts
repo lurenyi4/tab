@@ -63,8 +63,12 @@ export interface RootCauseCluster {
   sampleFailures: ClassifiedEvalFailure[];
 }
 
+export type FailureGroupingBasis = "task_id" | "session_id_fallback" | "mixed";
+
 export interface AntiOverfittingTaxonomyReport {
   minTasksForSystemicFix: number;
+  /** Distinguishes whether clusters were grouped by explicit `taskId`, `sessionId` fallback, or a mix. */
+  groupingBasis: FailureGroupingBasis;
   totalEvaluatedSamples: number;
   totalFailedSamples: number;
   systemicClusters: RootCauseCluster[];
@@ -204,10 +208,21 @@ export function analyzeFailureTaxonomy(
   const minTasks = Math.max(2, Math.floor(options.minTasksForSystemicFix ?? DEFAULT_MIN_TASKS_FOR_SYSTEMIC_FIX));
   const clusterMap = new Map<EvalFailureRootCause, ClassifiedEvalFailure[]>();
   let totalFailedSamples = 0;
+  let explicitTaskIdCount = 0;
+  let sessionFallbackCount = 0;
+  let failedExplicitTaskIdCount = 0;
+  let failedSessionFallbackCount = 0;
 
   for (const sample of samples) {
+    const hasExplicitTaskId = Boolean(sample.taskId?.trim());
+    if (hasExplicitTaskId) explicitTaskIdCount++;
+    else sessionFallbackCount++;
+
     if (!isFailedSample(sample)) continue;
     totalFailedSamples++;
+    if (hasExplicitTaskId) failedExplicitTaskIdCount++;
+    else failedSessionFallbackCount++;
+
     const { rootCause, reason } = classifyFailureRootCause(sample);
     const taskKey = sample.taskId?.trim() || sample.sessionId;
     const list = clusterMap.get(rootCause) ?? [];
@@ -224,6 +239,15 @@ export function analyzeFailureTaxonomy(
     });
     clusterMap.set(rootCause, list);
   }
+
+  const basisExplicit = totalFailedSamples > 0 ? failedExplicitTaskIdCount : explicitTaskIdCount;
+  const basisFallback = totalFailedSamples > 0 ? failedSessionFallbackCount : sessionFallbackCount;
+  const groupingBasis: FailureGroupingBasis =
+    basisExplicit > 0 && basisFallback > 0
+      ? "mixed"
+      : basisExplicit > 0
+        ? "task_id"
+        : "session_id_fallback";
 
   const allClusters: RootCauseCluster[] = [...clusterMap.entries()]
     .map(([rootCause, failures]) => {
@@ -262,6 +286,7 @@ export function analyzeFailureTaxonomy(
 
   return {
     minTasksForSystemicFix: minTasks,
+    groupingBasis,
     totalEvaluatedSamples: samples.length,
     totalFailedSamples,
     systemicClusters,
@@ -338,6 +363,7 @@ export function formatAntiOverfittingMarkdown(report: AntiOverfittingTaxonomyRep
     `## Eval Anti-Overfitting Taxonomy (Rule: fix only if root cause explains >=${report.minTasksForSystemicFix} tasks)`,
     "",
     `- **Status:** \`${report.status}\` — ${report.summary}`,
+    `- **Grouping Basis:** \`${report.groupingBasis}\``,
     `- **Evaluated / Failed Tasks:** ${report.totalEvaluatedSamples} / ${report.totalFailedSamples}`,
   ];
 

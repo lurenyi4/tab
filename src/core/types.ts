@@ -381,6 +381,8 @@ export interface SuggestionQueueItem {
   cacheStatus: CacheVerificationStatus;
   clipboardStatus: ClipboardWriteStatus;
   consumed: boolean;
+  /** Monotonic orchestrator prediction sequence for stale/out-of-order write fencing. */
+  predictionSequence?: number;
   createdAt: string;
 }
 

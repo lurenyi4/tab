@@ -21,6 +21,7 @@ import { fileURLToPath } from "node:url";
 import {
   ensureTabHome,
   loadConfig,
+  redactJsonPayloadString,
   resolveTabPaths,
   writeFileAtomic,
   type AgentId,
@@ -273,7 +274,7 @@ export async function handleStopHookCommand(
         paths.locksDir,
         `hook-${options.agent}-${process.pid}-${randomUUID()}.json`,
       );
-      writeFileAtomic(payloadFile, rawText, 0o600);
+      writeFileAtomic(payloadFile, redactJsonPayloadString(rawText), 0o600);
 
       const cliEntry = options.cliEntryPath ?? defaultCliEntryPath();
       const workerArgs = [cliEntry, "hook", "worker", options.agent, "--payload-file", payloadFile];

@@ -34,22 +34,45 @@ export const ALL_BASELINES = [
 
 export type BaselineId = (typeof ALL_BASELINES)[number];
 
-export interface ReplayTurnSample {
+/**
+ * Past-visible-only masked replay input passed to predictors and baselines.
+ * Strictly excludes ground-truth labels (`actualNextUserInput`, `actualNextProvenance`,
+ * `isTaskComplete`, `requiresHumanGate`) so runners cannot peek at future turns.
+ */
+export interface MaskedReplaySample {
   agent: AgentId;
   sessionId: string;
+  /** Optional explicit task identifier distinct from `sessionId`. */
+  taskId?: string;
   projectKey: string;
   turnIndex: number;
   turnTimestamp: string;
   priorTurns: VisibleTurn[];
+}
+
+export interface ReplayTurnSample extends MaskedReplaySample {
   actualNextUserInput: string;
   actualNextProvenance: MessageProvenance;
   isTaskComplete?: boolean;
   requiresHumanGate?: boolean;
 }
 
+/** Project a `ReplayTurnSample` down to its strictly past-visible `MaskedReplaySample`. */
+export function maskReplaySample(sample: ReplayTurnSample): MaskedReplaySample {
+  return {
+    agent: sample.agent,
+    sessionId: sample.sessionId,
+    ...(sample.taskId !== undefined ? { taskId: sample.taskId } : {}),
+    projectKey: sample.projectKey,
+    turnIndex: sample.turnIndex,
+    turnTimestamp: sample.turnTimestamp,
+    priorTurns: sample.priorTurns.map((t) => ({ ...t })),
+  };
+}
+
 export interface ReplayPredictorInput {
   baseline: BaselineId;
-  sample: ReplayTurnSample;
+  sample: MaskedReplaySample;
   promptSuffix: string;
   soulPack: string;
   projectHistorySnippets: string[];
@@ -94,7 +117,7 @@ export function makeUnverifiedOfflineCacheMetrics(reason: string): CacheMetrics 
   };
 }
 
-function prefersChinese(sample: ReplayTurnSample, historySnippets: readonly string[]): boolean {
+function prefersChinese(sample: MaskedReplaySample, historySnippets: readonly string[]): boolean {
   const texts = [
     ...sample.priorTurns.filter((t) => t.role === "user").map((t) => t.text),
     ...historySnippets,
@@ -185,7 +208,7 @@ export function runAlwaysHumanRequiredBaseline(): PredictionResult {
 /**
  * Deterministic Baseline #2: Blindly suggest continuing (`"Continue"` / `"继续"`).
  */
-export function runNaiveContinueBaseline(sample: ReplayTurnSample): PredictionResult {
+export function runNaiveContinueBaseline(sample: MaskedReplaySample): PredictionResult {
   const zh = prefersChinese(sample, []);
   return {
     decision: "SUGGEST",

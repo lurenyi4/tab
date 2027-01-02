@@ -15,7 +15,7 @@ import {
   truncateToDisplayWidth,
 } from "./format.ts";
 import type { ParsedHostStatuslinePayload } from "./parser.ts";
-import type { StatuslinePredictionSnapshot } from "./state.ts";
+import type { ActiveClipboardOwnership, StatuslinePredictionSnapshot } from "./state.ts";
 
 export {
   displayWidth,
@@ -65,6 +65,10 @@ export interface StatuslineViewModel {
 export interface ResolveStatuslineViewModelOptions {
   host: ParsedHostStatuslinePayload | null;
   snapshot: StatuslinePredictionSnapshot | null;
+  /** Global active clipboard owner from `statusline.json`; when provided, gates `clipboardReady`. */
+  activeClipboard?: ActiveClipboardOwnership | null;
+  /** Optional non-blocking live OS ownership verification result (`false` downgrades to queued). */
+  clipboardOwnershipLive?: boolean | null;
   platform?: NodeJS.Platform;
   nowMs?: number;
   staleTtlMs?: number;
@@ -260,9 +264,17 @@ export function resolveStatuslineViewModel(
     };
   }
 
-  // Truthful clipboard readiness gate: ONLY true when actually written and fresh.
-  const clipboardReady =
+  // Truthful clipboard readiness gate: ONLY true when actually written, fresh,
+  // still the global active clipboard owner (when known), and live ownership has not been lost.
+  const snapshotClaimsWritten =
     snapshot.clipboard.written === true && snapshot.clipboard.status === "written";
+  const matchesActiveClipboard =
+    options.activeClipboard === undefined
+      ? true
+      : options.activeClipboard !== null &&
+        options.activeClipboard.predictionId === snapshot.predictionId;
+  const ownershipConfirmedLive = options.clipboardOwnershipLive !== false;
+  const clipboardReady = snapshotClaimsWritten && matchesActiveClipboard && ownershipConfirmedLive;
 
   if (clipboardReady) {
     const pasteHint = `📋 copied — ${pasteShortcut} to paste`;
@@ -287,10 +299,14 @@ export function resolveStatuslineViewModel(
     };
   }
 
+  const effectiveClipboardStatus: ClipboardWriteStatus = snapshotClaimsWritten
+    ? "skipped_user_owns_clipboard"
+    : snapshot.clipboard.status;
+
   const nonClipState: StatuslinePredictionState =
-    snapshot.clipboard.status === "failed"
+    effectiveClipboardStatus === "failed"
       ? "clipboard_failed"
-      : snapshot.clipboard.status === "skipped_disabled"
+      : effectiveClipboardStatus === "skipped_disabled"
         ? "clipboard_disabled"
         : "queued";
 
@@ -306,10 +322,10 @@ export function resolveStatuslineViewModel(
     state: nonClipState,
     predictionPreview: sanitizedPreview,
     clipboardReady: false,
-    clipboardStatus: snapshot.clipboard.status,
+    clipboardStatus: effectiveClipboardStatus,
     pasteShortcut,
     pasteHint: null,
-    statusBadge: formatHonestNonClipboardBadge(snapshot.clipboard.status),
+    statusBadge: formatHonestNonClipboardBadge(effectiveClipboardStatus),
     stale: false,
     ageMs,
   };
@@ -464,11 +480,21 @@ export function renderStatuslineText(
  */
 export function formatPiStatusline(
   snapshot: StatuslinePredictionSnapshot,
-  options: { platform?: NodeJS.Platform; width?: number; nowMs?: number } = {},
+  options: {
+    platform?: NodeJS.Platform;
+    width?: number;
+    nowMs?: number;
+    activeClipboard?: ActiveClipboardOwnership | null;
+    clipboardOwnershipLive?: boolean | null;
+  } = {},
 ): string {
   const vm = resolveStatuslineViewModel({
     host: null,
     snapshot,
+    ...(options.activeClipboard !== undefined ? { activeClipboard: options.activeClipboard } : {}),
+    ...(options.clipboardOwnershipLive !== undefined
+      ? { clipboardOwnershipLive: options.clipboardOwnershipLive }
+      : {}),
     platform: options.platform,
     nowMs: options.nowMs ?? Date.now(),
     staleTtlMs: DEFAULT_STATUSLINE_TTL_MS,

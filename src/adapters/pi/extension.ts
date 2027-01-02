@@ -660,6 +660,50 @@ export function isPiLivePredictionHandle(value: unknown): value is PiLivePredict
   );
 }
 
+function normalizePiModelId(modelId: string): string {
+  let value = modelId.trim().toLowerCase();
+  const slashIdx = value.lastIndexOf("/");
+  if (slashIdx >= 0 && slashIdx < value.length - 1) {
+    value = value.slice(slashIdx + 1);
+  }
+  value = value.replace(/(?::|-)latest$/, "");
+  return value;
+}
+
+function stripDateSnapshotSuffix(normalizedModelId: string): string {
+  return normalizedModelId.replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/, "");
+}
+
+/**
+ * Verify that the model ID reported by the Pi provider response is identical to
+ * (or a canonical undated/dated alias of) the main session's active model ID.
+ */
+export function isCompatiblePiModelIdentity(expectedModel: string, actualModel: string): boolean {
+  const exp = normalizePiModelId(expectedModel);
+  const act = normalizePiModelId(actualModel);
+  if (!exp || !act) return true;
+  if (exp === act) return true;
+  const expBase = stripDateSnapshotSuffix(exp);
+  const actBase = stripDateSnapshotSuffix(act);
+  if (expBase === actBase && (exp === expBase || act === actBase)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Verify that the provider reported by the Pi response matches the main session's provider.
+ */
+export function isCompatiblePiProviderIdentity(
+  expectedProvider: string,
+  actualProvider: string,
+): boolean {
+  const exp = expectedProvider.trim().toLowerCase();
+  const act = actualProvider.trim().toLowerCase();
+  if (!exp || !act) return true;
+  return exp === act;
+}
+
 function appendAssistantIfMissing(
   base: PiAgentMessage[],
   assistant: PiAssistantMessage | null,
@@ -804,6 +848,44 @@ export async function runPiInProcessBranchPrediction(
           usedLiveSnapshot,
           "pi_session_mutated_during_prediction",
         ),
+      };
+    }
+
+    // Same-model & same-provider identity verification (fail-closed if provider
+    // or extension silently routed the prediction to a different model/provider).
+    const reportedModel = assistantMsg.responseModel?.trim() || assistantMsg.model?.trim();
+    const reportedProvider = assistantMsg.provider?.trim();
+    const modelMismatch =
+      reportedModel !== undefined &&
+      reportedModel.length > 0 &&
+      !isCompatiblePiModelIdentity(baseModelId, reportedModel);
+    const providerMismatch =
+      reportedProvider !== undefined &&
+      reportedProvider.length > 0 &&
+      !isCompatiblePiProviderIdentity(baseProvider, reportedProvider);
+    if (modelMismatch || providerMismatch) {
+      const mismatchParts: string[] = [];
+      if (modelMismatch) {
+        mismatchParts.push(`model expected ${baseModelId} got ${reportedModel}`);
+      }
+      if (providerMismatch) {
+        mismatchParts.push(`provider expected ${baseProvider} got ${reportedProvider}`);
+      }
+      const mismatchDetail = `pi_response_model_mismatch: ${mismatchParts.join("; ")}`;
+      return {
+        rawText: null,
+        toolCallBlocked: false,
+        stale: false,
+        model: reportedModel ?? model.id,
+        provider: reportedProvider ?? model.provider,
+        responseId: assistantMsg.responseId,
+        cacheMetrics: buildPiCacheMetrics(
+          assistantMsg.usage,
+          latencyMs,
+          false,
+          mismatchDetail,
+        ),
+        error: `Pi prediction response violated same-model invariant (${mismatchParts.join("; ")})`,
       };
     }
 

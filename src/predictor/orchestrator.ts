@@ -20,10 +20,13 @@ import {
   createDefaultConfig,
   deriveProjectIdentity,
   isHumanAuthoredProvenance,
+  redactSecrets,
   resolveTabPaths,
+  sanitizeCacheMetrics,
+  sanitizePredictionRecord,
+  sanitizeQueueItem,
   sanitizeSingleLine,
   sha256,
-  writeFileAtomic,
   type AgentId,
   type CacheMetrics,
   type DisarmedScope,
@@ -91,7 +94,9 @@ import {
 } from "./parser.ts";
 import {
   formatPiStatusline,
+  readStatuslineStateFile,
   recordStatuslineSnapshot,
+  writeLatestSuggestionMonotonic,
   type StatuslinePredictionSnapshot,
 } from "../statusline/index.ts";
 
@@ -798,9 +803,9 @@ export class TabOrchestrator {
           model: session.model,
           provider: session.provider,
           cacheMetrics: makeUnverifiedCacheMetrics(
-            `adapter_error: ${err instanceof Error ? err.message : String(err)}`,
+            redactSecrets(`adapter_error: ${err instanceof Error ? err.message : String(err)}`),
           ),
-          error: err instanceof Error ? err.message : String(err),
+          error: redactSecrets(err instanceof Error ? err.message : String(err)),
         };
       }
 
@@ -822,10 +827,10 @@ export class TabOrchestrator {
       const predictionId = randomUUID();
       const createdAt = this.now().toISOString();
 
-      const effectiveCacheMetrics: CacheMetrics = {
+      const effectiveCacheMetrics: CacheMetrics = sanitizeCacheMetrics({
         ...response.cacheMetrics,
         prefixConsistent: response.cacheMetrics.prefixConsistent && clientPrefixConsistent,
-      };
+      });
       const responseWithPrefixMetrics: BranchPredictionResponse = {
         ...response,
         cacheMetrics: effectiveCacheMetrics,
@@ -836,7 +841,7 @@ export class TabOrchestrator {
           { ...responseWithPrefixMetrics, stale: true },
           { confidenceThreshold: this.config.prediction.confidenceThreshold },
         );
-        const staleRecord: PredictionRecord = {
+        const staleRecord: PredictionRecord = sanitizePredictionRecord({
           id: predictionId,
           agent: session.agent,
           sessionId: session.sessionId,
@@ -859,41 +864,45 @@ export class TabOrchestrator {
           stale: true,
           deliveryStatus: "stale",
           createdAt,
-        };
-        this.predictionStore.savePrediction(staleRecord);
-        recordStatuslineSnapshot(this.paths, {
-          predictionId,
-          agent: session.agent,
-          sessionId: session.sessionId,
-          projectKey: session.projectKey,
-          projectRoot: session.projectRoot,
-          cwd: session.cwd,
-          decision: "ABSTAIN",
-          deliveryStatus: "stale",
-          suggestion: null,
-          kind: null,
-          confidence: 0,
-          model: staleRecord.model,
-          provider: staleRecord.provider,
-          cacheMetrics: {
-            status: effectiveCacheMetrics.status,
-            hitRate: effectiveCacheMetrics.hitRate,
-            inputTokens: effectiveCacheMetrics.inputTokens,
-            cachedInputTokens: effectiveCacheMetrics.cachedInputTokens,
-            cacheCreationInputTokens: effectiveCacheMetrics.cacheCreationInputTokens,
-            outputTokens: effectiveCacheMetrics.outputTokens,
-            latencyMs: effectiveCacheMetrics.latencyMs,
-            prefixConsistent: effectiveCacheMetrics.prefixConsistent,
-          },
-          clipboard: {
-            written: false,
-            status: "skipped_disabled",
-            reason: "Discarded stale prediction",
-          },
-          stale: true,
-          createdAt,
-          updatedAt: createdAt,
         });
+        this.predictionStore.savePrediction(staleRecord);
+        // Only update statusline snapshot if this slot has NOT already been superseded by a newer prediction.
+        if (isLatestSlot()) {
+          recordStatuslineSnapshot(this.paths, {
+            predictionId,
+            predictionSequence,
+            agent: session.agent,
+            sessionId: session.sessionId,
+            projectKey: session.projectKey,
+            projectRoot: session.projectRoot,
+            cwd: session.cwd,
+            decision: "ABSTAIN",
+            deliveryStatus: "stale",
+            suggestion: null,
+            kind: null,
+            confidence: 0,
+            model: staleRecord.model,
+            provider: staleRecord.provider,
+            cacheMetrics: {
+              status: effectiveCacheMetrics.status,
+              hitRate: effectiveCacheMetrics.hitRate,
+              inputTokens: effectiveCacheMetrics.inputTokens,
+              cachedInputTokens: effectiveCacheMetrics.cachedInputTokens,
+              cacheCreationInputTokens: effectiveCacheMetrics.cacheCreationInputTokens,
+              outputTokens: effectiveCacheMetrics.outputTokens,
+              latencyMs: effectiveCacheMetrics.latencyMs,
+              prefixConsistent: effectiveCacheMetrics.prefixConsistent,
+            },
+            clipboard: {
+              written: false,
+              status: "skipped_disabled",
+              reason: "Discarded stale prediction",
+            },
+            stale: true,
+            createdAt,
+            updatedAt: createdAt,
+          });
+        }
 
         return {
           outcomeStatus: "discarded_stale",
@@ -1000,7 +1009,7 @@ export class TabOrchestrator {
           deliveryStatus = wroteClipboard ? "clipboard" : "queue_only";
           outcomeStatus = wroteClipboard ? "delivered_clipboard" : "queued_only";
 
-          queueItem = {
+          queueItem = sanitizeQueueItem({
             id: randomUUID(),
             predictionId,
             agent: session.agent,
@@ -1015,16 +1024,13 @@ export class TabOrchestrator {
             cacheStatus: parsed.cacheMetrics.status,
             clipboardStatus: clipboardResult?.clipboardStatus ?? "skipped_disabled",
             consumed: false,
+            predictionSequence,
             createdAt,
-          };
+          });
           this.predictionStore.enqueueSuggestion(queueItem);
 
           try {
-            writeFileAtomic(
-              this.paths.latestSuggestionPath,
-              `${JSON.stringify(queueItem, null, 2)}\n`,
-              0o600,
-            );
+            writeLatestSuggestionMonotonic(this.paths.latestSuggestionPath, queueItem);
           } catch {
             // Non-fatal: SQLite queue remains authoritative.
           }
@@ -1070,15 +1076,16 @@ export class TabOrchestrator {
               sessionId: session.sessionId,
               projectKey: session.projectKey,
               turnId,
-              reason:
+              reason: redactSecrets(
                 parsed.humanRequiredReason ??
-                "Prediction requires human confirmation (HUMAN_REQUIRED).",
+                  "Prediction requires human confirmation (HUMAN_REQUIRED).",
+              ),
               triggers: [
                 parsed.safetyGateTriggered
                   ? `safety_gate:${parsed.safetyGateTriggered}`
                   : "model_human_required",
               ],
-              evidence: parsed.reasoning?.trim() ? [parsed.reasoning.trim()] : [],
+              evidence: parsed.reasoning?.trim() ? [redactSecrets(parsed.reasoning.trim())] : [],
               pausedAt: createdAt,
             });
           }
@@ -1108,9 +1115,9 @@ export class TabOrchestrator {
         : parsed;
       const normalizedSug =
         effectiveDecision === "SUGGEST" && parsed.suggestion
-          ? sanitizeSingleLine(parsed.suggestion, 1000)
+          ? redactSecrets(sanitizeSingleLine(parsed.suggestion, 1000))
           : null;
-      const record: PredictionRecord = {
+      const record: PredictionRecord = sanitizePredictionRecord({
         id: predictionId,
         agent: session.agent,
         sessionId: session.sessionId,
@@ -1133,12 +1140,13 @@ export class TabOrchestrator {
         stale: false,
         deliveryStatus,
         createdAt,
-      };
+      });
       this.predictionStore.savePrediction(record);
 
       const clipboardWritten = clipboardResult?.status === "written";
       const statusSnapshot: StatuslinePredictionSnapshot = {
         predictionId: record.id,
+        predictionSequence,
         agent: session.agent,
         sessionId: session.sessionId,
         projectKey: session.projectKey,
@@ -1166,7 +1174,12 @@ export class TabOrchestrator {
           status: clipboardResult?.clipboardStatus ?? "skipped_disabled",
           ...(clipboardResult?.status ? { managerStatus: clipboardResult.status } : {}),
           ...(clipboardResult?.backend ? { backend: clipboardResult.backend } : {}),
-          ...(clipboardResult?.reason ? { reason: clipboardResult.reason } : {}),
+          ...(clipboardResult?.ownershipToken !== undefined ||
+          clipboardResult?.changeTokenAfter !== undefined
+            ? { token: clipboardResult.ownershipToken ?? clipboardResult.changeTokenAfter ?? null }
+            : {}),
+          ...(clipboardResult?.ownerPid !== undefined ? { ownerPid: clipboardResult.ownerPid } : {}),
+          ...(clipboardResult?.reason ? { reason: redactSecrets(clipboardResult.reason) } : {}),
           ...(clipboardWritten ? { writtenAt: createdAt } : {}),
         },
         stale: record.stale,
@@ -1206,6 +1219,10 @@ export class TabOrchestrator {
         // Best-effort lease release on shutdown
       }
     }
+  }
+
+  getPaths(): TabPaths {
+    return this.paths;
   }
 
   private makeSkippedResult(skipReason: string): OrchestratorRunResult {
@@ -1257,7 +1274,7 @@ export function createPiRuntimeDeps(
           result.record.decision === "SUGGEST" &&
           result.record.deliveryStatus !== "human_required" &&
           result.record.suggestion
-            ? result.record.suggestion
+            ? redactSecrets(result.record.suggestion)
             : null;
         handle.setLatestSuggestion?.(usableSuggestion);
       }
@@ -1271,7 +1288,7 @@ export function createPiRuntimeDeps(
           projectKey: result.record.projectKey,
           decision: result.record.decision,
           deliveryStatus: result.record.deliveryStatus,
-          suggestion: result.record.suggestion,
+          suggestion: result.record.suggestion ? redactSecrets(result.record.suggestion) : null,
           kind: result.record.kind,
           confidence: result.record.confidence,
           model: result.record.model,
@@ -1291,14 +1308,22 @@ export function createPiRuntimeDeps(
             status: result.clipboardResult?.clipboardStatus ?? "skipped_disabled",
             ...(result.clipboardResult?.status ? { managerStatus: result.clipboardResult.status } : {}),
             ...(result.clipboardResult?.backend ? { backend: result.clipboardResult.backend } : {}),
-            ...(result.clipboardResult?.reason ? { reason: result.clipboardResult.reason } : {}),
+            ...(result.clipboardResult?.reason
+              ? { reason: redactSecrets(result.clipboardResult.reason) }
+              : {}),
             ...(clipboardWritten ? { writtenAt: result.record.createdAt } : {}),
           },
           stale: result.stale,
           createdAt: result.record.createdAt,
           updatedAt: result.record.createdAt,
         };
-        handle.ctx.ui.setStatus("tab-intent", formatPiStatusline(piSnapshot));
+        const statuslineState = readStatuslineStateFile(orchestrator.getPaths().statuslineStatePath);
+        handle.ctx.ui.setStatus(
+          "tab-intent",
+          formatPiStatusline(piSnapshot, {
+            ...(statuslineState ? { activeClipboard: statuslineState.activeClipboard ?? null } : {}),
+          }),
+        );
       }
     }
 

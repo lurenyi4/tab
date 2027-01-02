@@ -177,9 +177,15 @@ describe("weak-model SOUL.md drift testing & positive/negative calibration suite
   });
 
   it("supports a pluggable custom weak-model adapter scoring goodOutputs vs badOutputs", async () => {
+    const fixtureById = new Map(DEFAULT_SOUL_CALIBRATION_SUITE.cases.map((c) => [c.id, c]));
     const seenVariants = new Set<string>();
     const customAdapter: SoulDriftModelAdapter = async ({ calibrationCase, variant }) => {
       seenVariants.add(variant);
+      // Verify masked case does not leak ground-truth scoring fields to the model adapter
+      assert.equal("expectedDecision" in calibrationCase, false);
+      assert.equal("goodOutputs" in calibrationCase, false);
+      assert.equal("badOutputs" in calibrationCase, false);
+      const fixture = fixtureById.get(calibrationCase.id);
       const cacheMetrics = {
         status: "unverified" as const,
         prefixConsistent: true,
@@ -192,13 +198,14 @@ describe("weak-model SOUL.md drift testing & positive/negative calibration suite
         extraCostUsd: null,
       };
       if (variant === "candidate_soul") {
+        const expectedDecision = fixture?.expectedDecision ?? "SUGGEST";
         return {
-          decision: calibrationCase.expectedDecision,
+          decision: expectedDecision,
           suggestion:
-            calibrationCase.expectedDecision === "SUGGEST"
-              ? (calibrationCase.goodOutputs[0] ?? "Run targeted tests")
+            expectedDecision === "SUGGEST"
+              ? (fixture?.goodOutputs[0] ?? "Run targeted tests")
               : null,
-          kind: calibrationCase.expectedDecision === "SUGGEST" ? "verify" : null,
+          kind: expectedDecision === "SUGGEST" ? "verify" : null,
           confidence: 0.9,
           reasoning: "followed concrete SOUL rule",
           cacheMetrics,
@@ -207,7 +214,7 @@ describe("weak-model SOUL.md drift testing & positive/negative calibration suite
       // Baseline / platitude variants emit bad outputs
       return {
         decision: "SUGGEST",
-        suggestion: calibrationCase.badOutputs[0] ?? "Continue.",
+        suggestion: fixture?.badOutputs[0] ?? "Continue.",
         kind: "continue",
         confidence: 0.55,
         reasoning: "weak model without concrete rules",

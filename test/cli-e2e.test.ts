@@ -564,6 +564,7 @@ describe("CLI E2E: PreToolUse guards & V1 non-blocking Stop hook fast-ack", () =
 
     const claudeAdapter = new ClaudeAdapter({
       env,
+      verifyToolConstraint: () => ({ enforced: true }),
       commandRunner: async () => ({
         exitCode: 0,
         stdout: JSON.stringify({
@@ -675,6 +676,7 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     const piAdapter = new PiAdapter({ env });
     const claudeAdapter = new ClaudeAdapter({
       env,
+      verifyToolConstraint: () => ({ enforced: true }),
       commandRunner: async () => {
         if (claudeToolBlockedMode) {
           return {
@@ -725,6 +727,7 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     });
     const antigravityAdapter = new AntigravityAdapter({
       env,
+      verifyToolConstraint: () => ({ enforced: true }),
       spawnProcess: (launch) =>
         spawn(process.execPath, [mockAcpScript], {
           cwd: launch.cwd,
@@ -956,6 +959,7 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
       const writesBeforeStale = clipboardWrites.length;
       const mutatingClaude = new ClaudeAdapter({
         env,
+        verifyToolConstraint: () => ({ enforced: true }),
         commandRunner: async () => {
           // Mutate transcript file WHILE prediction is in flight!
           writeFileSync(
@@ -1156,6 +1160,7 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     let stepNum = 0;
     const claudeAdapter = new ClaudeAdapter({
       env,
+      verifyToolConstraint: () => ({ enforced: true }),
       commandRunner: async () => {
         stepNum += 1;
         return {
@@ -1841,10 +1846,14 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     const turnCounterPath = join(tabHome, "turn-counter.txt");
     writeFileSync(turnCounterPath, "0", "utf8");
 
-    // Fake `claude` CLI emitting a fresh SUGGEST JSON per turn
+    // Fake `claude` CLI emitting a fresh SUGGEST JSON per turn (and reporting >= 2.1.295 for --version)
     const fakeClaudeScript = [
         "#!/usr/bin/env node",
         'import { readFileSync, writeFileSync } from "node:fs";',
+        'if (process.argv.includes("--version")) {',
+        '  process.stdout.write("2.1.295 (Claude Code)\\n");',
+        "  process.exit(0);",
+        "}",
         `const counterPath = ${JSON.stringify(turnCounterPath)};`,
         'const n = Number(readFileSync(counterPath, "utf8").trim()) + 1;',
         'writeFileSync(counterPath, String(n), "utf8");',
@@ -1919,7 +1928,33 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
       }
       env[k] = v;
     }
+    const fakeClaudeConfigDir = makeTempDir("tab-v1-multiturn-claude-cfg-");
+    writeFileSync(
+      join(fakeClaudeConfigDir, "settings.json"),
+      JSON.stringify(
+        {
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "",
+                hooks: [
+                  {
+                    type: "command",
+                    command: "tab hook claude pretool-guard",
+                    onFailure: "block",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
     env.TAB_HOME = tabHome;
+    env.CLAUDE_CONFIG_DIR = fakeClaudeConfigDir;
     env.DISPLAY = ":0";
     env.PATH = basePath ? `${fakeBinDir}${pathSep}${basePath}` : fakeBinDir;
     delete env[TAB_PREDICT_BRANCH_ENV];

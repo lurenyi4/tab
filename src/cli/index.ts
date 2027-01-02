@@ -899,6 +899,9 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
           const nowIso = new Date().toISOString();
           recordStatuslineSnapshot(paths, {
             predictionId: item.predictionId,
+            ...(item.predictionSequence !== undefined
+              ? { predictionSequence: item.predictionSequence }
+              : {}),
             agent: item.agent,
             sessionId: item.sessionId,
             projectKey: item.projectKey,
@@ -936,6 +939,10 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
               status: "written",
               managerStatus: result.status,
               backend: result.backend,
+              ...(result.ownershipToken !== undefined || result.changeTokenAfter !== undefined
+                ? { token: result.ownershipToken ?? result.changeTokenAfter ?? null }
+                : {}),
+              ...(result.ownerPid !== undefined ? { ownerPid: result.ownerPid } : {}),
               writtenAt: nowIso,
             },
             stale: false,
@@ -1126,6 +1133,7 @@ async function cmdAccept(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
       agent: { type: "string" },
       cwd: { type: "string" },
       limit: { type: "string" },
+      session: { type: "string" },
       "min-hit-rate": { type: "string" },
       "min-prefix-ratio": { type: "string" },
       "require-verified": { type: "boolean", default: false },
@@ -1262,13 +1270,14 @@ async function cmdAccept(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
     return 1;
   }
   const limit = values.limit ? Math.max(1, Number.parseInt(values.limit, 10) || 50) : 50;
+  const sessionId = values.session?.trim() || undefined;
 
   const { openTabDatabase, PredictionStore } = await loadStorageModule();
   const db = openTabDatabase(paths.dbPath);
   try {
     const predictionStore = new PredictionStore(db);
     const records = predictionStore
-      .getRecentCacheTelemetry({ agent, projectKey, limit })
+      .getRecentCacheTelemetry({ agent, projectKey, sessionId, limit })
       .reverse();
     const report = runCacheAcceptanceHarness({
       mode: "live_telemetry",

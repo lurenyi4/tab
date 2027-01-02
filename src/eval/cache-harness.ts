@@ -75,6 +75,8 @@ export interface CacheHarnessTurnReport {
 export interface LiveProviderUsageInput {
   /** Optional label or prediction/turn identifier. */
   id?: string;
+  /** Optional session identifier for per-session cold-creation grouping. */
+  sessionId?: string;
   agent?: string;
   model?: string;
   /** Direct `tab` CacheMetrics payload. */
@@ -381,7 +383,7 @@ export function normalizeProviderCacheUsage(payload: LiveProviderUsageInput): {
   cacheCreationInputTokens: number | null;
   outputTokens: number | null;
   hitRate: number | null;
-  prefixConsistent: boolean;
+  prefixConsistent: boolean | null;
 } {
   const cm = payload.cacheMetrics;
   const u = payload.usage;
@@ -419,15 +421,23 @@ export function normalizeProviderCacheUsage(payload: LiveProviderUsageInput): {
     u?.output ??
     null;
 
-  const explicitStatus = cm?.status ?? payload.status;
-  const prefixConsistent = cm?.prefixConsistent ?? payload.prefixConsistent ?? true;
+  const prefixConsistent: boolean | null =
+    typeof cm?.prefixConsistent === "boolean"
+      ? cm.prefixConsistent
+      : typeof payload.prefixConsistent === "boolean"
+        ? payload.prefixConsistent
+        : null;
 
-  if (
-    typeof cacheRead === "number" &&
-    Number.isFinite(cacheRead) &&
-    typeof rawInput === "number" &&
-    Number.isFinite(rawInput)
-  ) {
+  const validCacheRead =
+    typeof cacheRead === "number" && Number.isFinite(cacheRead) && cacheRead >= 0;
+  const validRawInput =
+    typeof rawInput === "number" && Number.isFinite(rawInput) && rawInput >= 0;
+  const validCacheCreate =
+    typeof cacheCreate === "number" && Number.isFinite(cacheCreate) && cacheCreate >= 0
+      ? cacheCreate
+      : 0;
+
+  if (validCacheRead && validRawInput) {
     // Distinguish additive semantics (tab CacheMetrics / SQLite CacheTelemetryRecord where
     // `inputTokens` is uncached input per src/core/types.ts:88, plus Anthropic/Pi usage objects)
     // from inclusive provider usage objects (OpenAI/Codex/Antigravity where `inputTokens`
@@ -440,46 +450,43 @@ export function normalizeProviderCacheUsage(payload: LiveProviderUsageInput): {
       isTabCacheMetrics ||
       u?.cache_read_input_tokens !== undefined ||
       u?.cacheRead !== undefined ||
-      (typeof cacheCreate === "number" && cacheCreate > 0 && rawInput < cacheRead);
+      (validCacheCreate > 0 && rawInput < cacheRead);
     const totalInput = isAdditiveStyle
-      ? rawInput + cacheRead + (typeof cacheCreate === "number" ? cacheCreate : 0)
+      ? rawInput + cacheRead + validCacheCreate
       : Math.max(rawInput, cacheRead);
 
-    const computedHitRate =
-      typeof cm?.hitRate === "number"
-        ? cm.hitRate
-        : typeof payload.hitRate === "number"
-          ? payload.hitRate
-          : totalInput > 0
-            ? Number((cacheRead / totalInput).toFixed(4))
-            : 0;
+    if (totalInput > 0) {
+      const computedHitRate = Number(Math.min(1, cacheRead / totalInput).toFixed(4));
+      const status: CacheMetrics["status"] = cacheRead > 0 ? "verified_hit" : "verified_miss";
 
-    const status: CacheMetrics["status"] =
-      explicitStatus ?? (cacheRead > 0 ? "verified_hit" : "verified_miss");
-
-    return {
-      status,
-      inputTokens: totalInput,
-      cachedInputTokens: cacheRead,
-      cacheCreationInputTokens: typeof cacheCreate === "number" ? cacheCreate : 0,
-      outputTokens: typeof outputTokens === "number" ? outputTokens : null,
-      hitRate: computedHitRate,
-      prefixConsistent,
-    };
+      return {
+        status,
+        inputTokens: totalInput,
+        cachedInputTokens: cacheRead,
+        cacheCreationInputTokens: validCacheCreate,
+        outputTokens:
+          typeof outputTokens === "number" && Number.isFinite(outputTokens) && outputTokens >= 0
+            ? outputTokens
+            : null,
+        hitRate: computedHitRate,
+        prefixConsistent,
+      };
+    }
   }
 
   return {
-    status: explicitStatus ?? "unverified",
-    inputTokens: typeof rawInput === "number" ? rawInput : null,
-    cachedInputTokens: typeof cacheRead === "number" ? cacheRead : null,
-    cacheCreationInputTokens: typeof cacheCreate === "number" ? cacheCreate : null,
-    outputTokens: typeof outputTokens === "number" ? outputTokens : null,
-    hitRate:
-      typeof cm?.hitRate === "number"
-        ? cm.hitRate
-        : typeof payload.hitRate === "number"
-          ? payload.hitRate
-          : null,
+    status: "unverified",
+    inputTokens: validRawInput ? rawInput : null,
+    cachedInputTokens: validCacheRead ? cacheRead : null,
+    cacheCreationInputTokens:
+      typeof cacheCreate === "number" && Number.isFinite(cacheCreate) && cacheCreate >= 0
+        ? cacheCreate
+        : null,
+    outputTokens:
+      typeof outputTokens === "number" && Number.isFinite(outputTokens) && outputTokens >= 0
+        ? outputTokens
+        : null,
+    hitRate: null,
     prefixConsistent,
   };
 }
@@ -511,10 +518,17 @@ export function runCacheAcceptanceHarness(
     let totalUncachedInputTokens = 0;
     let warmHitRateSum = 0;
     let warmHitRateCount = 0;
-    let prefixInconsistentCount = 0;
+    let prefixVerifiedCount = 0;
+    let prefixConsistentCount = 0;
+    const sessionTurnCounts = new Map<string, number>();
 
     for (let i = 0; i < payloads.length; i++) {
-      const norm = normalizeProviderCacheUsage(payloads[i]!);
+      const payload = payloads[i]!;
+      const sessionKey = payload.sessionId?.trim() || "__default__";
+      const turnIdxInSession = sessionTurnCounts.get(sessionKey) ?? 0;
+      sessionTurnCounts.set(sessionKey, turnIdxInSession + 1);
+
+      const norm = normalizeProviderCacheUsage(payload);
       const isVerified = norm.status === "verified_hit" || norm.status === "verified_miss";
       if (isVerified) {
         verifiedSamples++;
@@ -526,8 +540,8 @@ export function runCacheAcceptanceHarness(
         totalCacheCreationTokens += create;
         totalUncachedInputTokens += uncached;
         if (typeof norm.hitRate === "number" && Number.isFinite(norm.hitRate)) {
-          // Treat turn 0 as cold cache-creation turn if cacheCreation > 0 and cacheRead === 0
-          const isColdCreation = i === 0 && read === 0 && create > 0;
+          // Treat turn 0 of each session as cold cache-creation turn if cacheCreation > 0 and cacheRead === 0
+          const isColdCreation = turnIdxInSession === 0 && read === 0 && create > 0;
           if (!isColdCreation) {
             warmHitRateSum += norm.hitRate;
             warmHitRateCount++;
@@ -537,8 +551,11 @@ export function runCacheAcceptanceHarness(
         unverifiedSamples++;
       }
 
-      if (!norm.prefixConsistent) {
-        prefixInconsistentCount++;
+      if (norm.prefixConsistent !== null) {
+        prefixVerifiedCount++;
+        if (norm.prefixConsistent) {
+          prefixConsistentCount++;
+        }
       }
 
       turns.push({
@@ -547,7 +564,8 @@ export function runCacheAcceptanceHarness(
         cacheablePrefixBytes: 0,
         totalPromptBytes: 0,
         sharedBytesWithPrev: null,
-        prefixByteMatchRatio: norm.prefixConsistent ? 1 : 0,
+        prefixByteMatchRatio:
+          norm.prefixConsistent === null ? null : norm.prefixConsistent ? 1 : 0,
         estimatedPrefixTokens: norm.cachedInputTokens ?? 0,
         estimatedTotalTokens: norm.inputTokens ?? 0,
         volatileViolations: [],
@@ -566,8 +584,8 @@ export function runCacheAcceptanceHarness(
     const warmCacheHitRate =
       warmHitRateCount > 0 ? Number((warmHitRateSum / warmHitRateCount).toFixed(4)) : null;
     const prefixRatio =
-      payloads.length > 0
-        ? Number(((payloads.length - prefixInconsistentCount) / payloads.length).toFixed(4))
+      prefixVerifiedCount > 0
+        ? Number((prefixConsistentCount / prefixVerifiedCount).toFixed(4))
         : null;
 
     if (thresholds.requireVerifiedTelemetry && verifiedSamples === 0) {

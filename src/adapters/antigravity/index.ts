@@ -89,6 +89,12 @@ export interface AntigravityBinaryProbe {
   version?: string;
 }
 
+export type AntigravityToolConstraintProof =
+  | { enforced: true }
+  | { enforced: false; reason: string };
+
+export const MIN_AGY_PRETOOL_GUARD_VERSION = "1.5.30" as const;
+
 export interface AntigravityAdapterOptions {
   /** Override path to the `agy` CLI binary (defaults to `"agy"` on `PATH`). */
   agyBinary?: string;
@@ -116,6 +122,8 @@ export interface AntigravityAdapterOptions {
   spawnProcess?: AcpProcessSpawner;
   /** Injectable binary probe for deterministic tests. */
   probeBinary?: () => AntigravityBinaryProbe;
+  /** Injectable pre-launch tool-constraint proof verifier for deterministic tests. */
+  verifyToolConstraint?: (cwd: string) => AntigravityToolConstraintProof;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -295,6 +303,9 @@ export class AntigravityAdapter implements AgentAdapter {
   private readonly onCleanupFork: ((forkedSessionId: string) => Promise<void> | void) | undefined;
   private readonly spawnProcess: AcpProcessSpawner | undefined;
   private readonly probeBinaryFn: () => AntigravityBinaryProbe;
+  private readonly verifyToolConstraintFn:
+    | ((cwd: string) => AntigravityToolConstraintProof)
+    | undefined;
 
   constructor(options: AntigravityAdapterOptions = {}) {
     this.agyBinary = options.agyBinary ?? "agy";
@@ -310,6 +321,69 @@ export class AntigravityAdapter implements AgentAdapter {
     this.spawnProcess = options.spawnProcess;
     this.probeBinaryFn =
       options.probeBinary ?? (() => defaultProbeAgyBinary(this.agyBinary, this.env));
+    this.verifyToolConstraintFn = options.verifyToolConstraint;
+  }
+
+  /**
+   * Mandatory pre-launch proof that `tab-intent-predictor`'s `PreToolUse` guard
+   * is installed with `enabled: true` in `~/.gemini/config/hooks.json` or
+   * `<cwd>/.agents/hooks.json` and that `agy` version is `>= 1.5.30`.
+   */
+  assertToolConstraintEnforced(cwd: string): AntigravityToolConstraintProof {
+    if (this.verifyToolConstraintFn) {
+      return this.verifyToolConstraintFn(cwd);
+    }
+
+    const userHooksPath = resolveAntigravityHooksPath("user", undefined, this.installerOptions);
+    const userInspect = inspectAntigravityHooksFile(userHooksPath);
+    let hasEnabledGuard = userInspect.explicitlyEnabled && userInspect.hasPreToolGuard;
+    let hasDisabledGuard = !userInspect.explicitlyEnabled && userInspect.hasPreToolGuard;
+
+    if (!hasEnabledGuard && cwd) {
+      const projectHooksPath = resolveAntigravityHooksPath("project", cwd, this.installerOptions);
+      if (projectHooksPath !== userHooksPath) {
+        const projInspect = inspectAntigravityHooksFile(projectHooksPath);
+        if (projInspect.explicitlyEnabled && projInspect.hasPreToolGuard) {
+          hasEnabledGuard = true;
+        } else if (!projInspect.explicitlyEnabled && projInspect.hasPreToolGuard) {
+          hasDisabledGuard = true;
+        }
+      }
+    }
+
+    if (!hasEnabledGuard) {
+      return {
+        enforced: false,
+        reason: hasDisabledGuard
+          ? `Pre-launch tool-constraint proof failed: Antigravity \`tab-intent-predictor\` PreToolUse guard is not explicitly enabled (\`enabled: true\`). Re-run \`tab install antigravity\`.`
+          : `Pre-launch tool-constraint proof failed: mandatory Antigravity \`tab-intent-predictor\` PreToolUse guard is not installed with \`enabled: true\` in hooks.json. Run \`tab install antigravity\`.`,
+      };
+    }
+
+    const probe = this.probeBinaryFn();
+    if (!probe.found) {
+      return {
+        enforced: false,
+        reason: `Pre-launch tool-constraint proof failed: Antigravity CLI binary "${this.agyBinary}" was not found.`,
+      };
+    }
+
+    const semverMatch = probe.version ? /(\d+\.\d+\.\d+)/.exec(probe.version) : null;
+    if (!semverMatch) {
+      return {
+        enforced: false,
+        reason: `Pre-launch tool-constraint proof failed: unable to verify Antigravity CLI version (requires >= ${MIN_AGY_PRETOOL_GUARD_VERSION} for PreToolUse guard enforcement).`,
+      };
+    }
+
+    if (compareSemver(semverMatch[1]!, MIN_AGY_PRETOOL_GUARD_VERSION) < 0) {
+      return {
+        enforced: false,
+        reason: `Pre-launch tool-constraint proof failed: Antigravity CLI v${semverMatch[1]} predates v${MIN_AGY_PRETOOL_GUARD_VERSION} required for PreToolUse guard enforcement. Upgrade via \`agy update\`.`,
+      };
+    }
+
+    return { enforced: true };
   }
 
   private get installerOptions(): AntigravityInstallerOptions {
@@ -597,6 +671,24 @@ export class AntigravityAdapter implements AgentAdapter {
           error: reason,
         };
       }
+    }
+
+    // Mandatory pre-launch fail-closed tool-constraint proof before spawning `agy acp`
+    const constraintProof = this.assertToolConstraintEnforced(request.session.cwd);
+    if (!constraintProof.enforced) {
+      return {
+        rawText: null,
+        toolCallBlocked: false,
+        stale: false,
+        ...(request.session.model ? { model: request.session.model } : {}),
+        cacheMetrics: buildAntigravityCacheMetrics(
+          null,
+          Date.now() - startedAt,
+          true,
+          constraintProof.reason,
+        ),
+        error: constraintProof.reason,
+      };
     }
 
     const cleanupCb = this.resolveCleanupCallback();

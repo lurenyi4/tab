@@ -7,6 +7,9 @@
 import { randomUUID } from "node:crypto";
 import {
   redactSecrets,
+  sanitizeCalibrationRecord,
+  sanitizePredictionRecord,
+  sanitizeQueueItem,
   type AgentId,
   type CacheMetrics,
   type CacheVerificationStatus,
@@ -274,12 +277,9 @@ export class PredictionStore {
    * to prevent self-feedback poisoning.
    */
   savePrediction(record: PredictionRecord): void {
-    const safeSuggestion = record.suggestion ? redactSecrets(record.suggestion) : null;
-    const safeAlternates = record.alternates?.map((alt) => ({
-      ...alt,
-      text: redactSecrets(alt.text),
-      rationale: redactSecrets(alt.rationale),
-    }));
+    const safeRecord = sanitizePredictionRecord(record);
+    const safeSuggestion = safeRecord.suggestion;
+    const safeAlternates = safeRecord.alternates;
 
     this.db.transaction(() => {
       this.db.run(
@@ -291,32 +291,32 @@ export class PredictionStore {
           stale, delivery_status, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          record.id,
-          record.agent,
-          record.sessionId,
-          record.projectKey,
-          record.turnId ?? null,
-          record.baseFingerprint ?? null,
-          record.decision,
+          safeRecord.id,
+          safeRecord.agent,
+          safeRecord.sessionId,
+          safeRecord.projectKey,
+          safeRecord.turnId ?? null,
+          safeRecord.baseFingerprint ?? null,
+          safeRecord.decision,
           safeSuggestion,
-          record.suggestionSha256,
+          safeRecord.suggestionSha256,
           safeAlternates ? JSON.stringify(safeAlternates) : null,
-          record.kind,
-          record.confidence,
-          redactSecrets(record.reasoning),
-          record.category ?? null,
-          record.humanRequiredReason ?? null,
-          record.safetyGateTriggered ?? null,
-          record.model ?? null,
-          record.provider ?? null,
-          JSON.stringify(record.cacheMetrics),
-          record.stale ? 1 : 0,
-          record.deliveryStatus,
-          record.createdAt,
+          safeRecord.kind,
+          safeRecord.confidence,
+          safeRecord.reasoning,
+          safeRecord.category ?? null,
+          safeRecord.humanRequiredReason ?? null,
+          safeRecord.safetyGateTriggered ?? null,
+          safeRecord.model ?? null,
+          safeRecord.provider ?? null,
+          JSON.stringify(safeRecord.cacheMetrics),
+          safeRecord.stale ? 1 : 0,
+          safeRecord.deliveryStatus,
+          safeRecord.createdAt,
         ],
       );
 
-      const cm = record.cacheMetrics;
+      const cm = safeRecord.cacheMetrics;
       this.db.run(
         `INSERT INTO cache_telemetry (
           prediction_id, agent, session_id, project_key, model, provider,
@@ -342,12 +342,12 @@ export class PredictionStore {
           reason = excluded.reason,
           created_at = excluded.created_at`,
         [
-          record.id,
-          record.agent,
-          record.sessionId,
-          record.projectKey,
-          record.model ?? null,
-          record.provider ?? null,
+          safeRecord.id,
+          safeRecord.agent,
+          safeRecord.sessionId,
+          safeRecord.projectKey,
+          safeRecord.model ?? null,
+          safeRecord.provider ?? null,
           cm.status,
           cm.prefixConsistent ? 1 : 0,
           cm.inputTokens,
@@ -358,24 +358,24 @@ export class PredictionStore {
           cm.latencyMs,
           cm.extraCostUsd,
           cm.reason ?? null,
-          record.createdAt,
+          safeRecord.createdAt,
         ],
       );
 
       if (safeSuggestion) {
-        const digestKind = record.deliveryStatus === "v2_injected" ? "v2_injected" : "suggestion";
+        const digestKind = safeRecord.deliveryStatus === "v2_injected" ? "v2_injected" : "suggestion";
         this.history.recordGeneratedDigest(safeSuggestion, digestKind, {
-          predictionId: record.id,
-          agent: record.agent,
-          sessionId: record.sessionId,
+          predictionId: safeRecord.id,
+          agent: safeRecord.agent,
+          sessionId: safeRecord.sessionId,
         });
       }
       if (safeAlternates) {
         for (const alt of safeAlternates) {
           this.history.recordGeneratedDigest(alt.text, "alternate", {
-            predictionId: record.id,
-            agent: record.agent,
-            sessionId: record.sessionId,
+            predictionId: safeRecord.id,
+            agent: safeRecord.agent,
+            sessionId: safeRecord.sessionId,
           });
         }
       }
@@ -539,7 +539,7 @@ export class PredictionStore {
   }
 
   getRecentCacheTelemetry(
-    options: { agent?: AgentId; projectKey?: string; limit?: number } = {},
+    options: { agent?: AgentId; projectKey?: string; sessionId?: string; limit?: number } = {},
   ): CacheTelemetryRecord[] {
     const limit = Math.max(1, Math.min(500, options.limit ?? 50));
     const where: string[] = [];
@@ -552,6 +552,10 @@ export class PredictionStore {
     if (options.projectKey) {
       where.push("project_key = ?");
       params.push(options.projectKey);
+    }
+    if (options.sessionId) {
+      where.push("session_id = ?");
+      params.push(options.sessionId);
     }
 
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
@@ -588,6 +592,7 @@ export class PredictionStore {
   // -------------------------------------------------------------------------
 
   saveCalibration(record: CalibrationRecord): void {
+    const safeRecord = sanitizeCalibrationRecord(record);
     this.db.run(
       `INSERT OR REPLACE INTO calibration_records (
         id, prediction_id, agent, session_id, project_key,
@@ -597,23 +602,23 @@ export class PredictionStore {
         edit_insight, category, recorded_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        record.id,
-        record.predictionId,
-        record.agent,
-        record.sessionId,
-        record.projectKey,
-        record.predictedDecision,
-        record.predictedText ? redactSecrets(record.predictedText) : null,
-        record.actualUserText ? redactSecrets(record.actualUserText) : null,
-        record.classification,
-        record.editDistance,
-        record.rawEditDistance ?? null,
-        record.substantiveAgreement === null ? null : record.substantiveAgreement ? 1 : 0,
-        record.unnecessaryContinuation ? 1 : 0,
-        record.overreach ? 1 : 0,
-        record.editInsight ?? null,
-        record.category ?? null,
-        record.recordedAt,
+        safeRecord.id,
+        safeRecord.predictionId,
+        safeRecord.agent,
+        safeRecord.sessionId,
+        safeRecord.projectKey,
+        safeRecord.predictedDecision,
+        safeRecord.predictedText,
+        safeRecord.actualUserText,
+        safeRecord.classification,
+        safeRecord.editDistance,
+        safeRecord.rawEditDistance ?? null,
+        safeRecord.substantiveAgreement === null ? null : safeRecord.substantiveAgreement ? 1 : 0,
+        safeRecord.unnecessaryContinuation ? 1 : 0,
+        safeRecord.overreach ? 1 : 0,
+        safeRecord.editInsight ?? null,
+        safeRecord.category ?? null,
+        safeRecord.recordedAt,
       ],
     );
   }
@@ -835,12 +840,7 @@ export class PredictionStore {
   // -------------------------------------------------------------------------
 
   enqueueSuggestion(item: SuggestionQueueItem): void {
-    const safeText = redactSecrets(item.text);
-    const safeAlternates = item.alternates?.map((a) => ({
-      ...a,
-      text: redactSecrets(a.text),
-      rationale: redactSecrets(a.rationale),
-    }));
+    const safeItem = sanitizeQueueItem(item);
 
     this.db.run(
       `INSERT OR REPLACE INTO suggestion_queue (
@@ -849,21 +849,21 @@ export class PredictionStore {
         cache_status, clipboard_status, consumed, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        item.id,
-        item.predictionId,
-        item.agent,
-        item.sessionId,
-        item.projectKey,
-        item.projectRoot,
-        safeText,
-        safeAlternates ? JSON.stringify(safeAlternates) : null,
-        item.kind,
-        item.confidence,
-        redactSecrets(item.reasoning),
-        item.cacheStatus,
-        item.clipboardStatus,
-        item.consumed ? 1 : 0,
-        item.createdAt,
+        safeItem.id,
+        safeItem.predictionId,
+        safeItem.agent,
+        safeItem.sessionId,
+        safeItem.projectKey,
+        safeItem.projectRoot,
+        safeItem.text,
+        safeItem.alternates ? JSON.stringify(safeItem.alternates) : null,
+        safeItem.kind,
+        safeItem.confidence,
+        safeItem.reasoning,
+        safeItem.cacheStatus,
+        safeItem.clipboardStatus,
+        safeItem.consumed ? 1 : 0,
+        safeItem.createdAt,
       ],
     );
   }
