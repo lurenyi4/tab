@@ -1079,11 +1079,36 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
     const predictionStore = new PredictionStore(db);
     const metrics = predictionStore.computeEvaluationMetrics({ agent, projectKey });
     const cacheBreakdown = predictionStore.getCacheTelemetryBreakdown({ agent, projectKey });
+    const recentTelemetry = predictionStore
+      .getRecentCacheTelemetry({ agent, projectKey, limit: 100 })
+      .reverse();
+    const { classifyCacheSession, normalizeProviderCacheUsage } = await loadEvalModule();
+    const { report: cacheDiagnostics } = classifyCacheSession(
+      recentTelemetry.map((rec, idx) => {
+        const norm = normalizeProviderCacheUsage(rec);
+        return {
+          turnIndex: idx,
+          sessionId: rec.sessionId,
+          agent: rec.agent,
+          provider: rec.provider,
+          model: rec.model,
+          createdAt: rec.createdAt,
+          latencyMs: rec.latencyMs,
+          inputTokens: norm.inputTokens,
+          cachedInputTokens: norm.cachedInputTokens,
+          cacheCreationInputTokens: norm.cacheCreationInputTokens,
+          outputTokens: norm.outputTokens,
+          status: norm.status,
+          prefixConsistent: norm.prefixConsistent,
+        };
+      }),
+    );
 
     const payload = {
       filter: { agent: agent ?? "all", projectKey: projectKey ?? "all" },
       metrics,
       cacheBreakdown,
+      cacheDiagnostics,
     };
 
     if (values.json) {
@@ -1095,6 +1120,10 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
       metrics.verifiedCacheHitRate === null
         ? "unverified (no verified cache telemetry)"
         : `${(metrics.verifiedCacheHitRate * 100).toFixed(1)}% (n=${metrics.verifiedCacheSampleCount})`;
+    const causeSummary = Object.entries(cacheDiagnostics.primaryCauseCounts)
+      .sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))
+      .map(([k, v]) => `${k}=${v}`)
+      .join(", ");
 
     writeOut(
       io,
@@ -1108,6 +1137,7 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
         `  5. Overreach suggestion rate:    ${(metrics.overreachSuggestionRate * 100).toFixed(1)}%`,
         `  6. Verified KV-Cache hit rate:   ${hitRateStr}`,
         `     Telemetry breakdown: hit=${cacheBreakdown.verified_hit}, miss=${cacheBreakdown.verified_miss}, expired=${cacheBreakdown.expired_or_compacted}, unverified=${cacheBreakdown.unverified}`,
+        ...(causeSummary ? [`     Cache cause attribution: ${causeSummary}`] : []),
         `  7. Edit insights count:          ${metrics.editInsights.length}`,
         "",
       ].join("\n"),

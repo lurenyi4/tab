@@ -29,6 +29,22 @@ import {
   type BuiltPredictionSuffix,
   type PrefixStabilityReport,
 } from "../predictor/prompt-builder.ts";
+import {
+  classifyCacheTurn,
+  type CacheMissClassification,
+  type CacheTurnObservation,
+} from "./prefixwise-classifier.ts";
+import {
+  createEphemeralSalt,
+  fingerprintPromptSections,
+  type PromptPrefixFingerprint,
+} from "./prefixwise-fingerprint.ts";
+import {
+  classifyCacheSession,
+  formatCacheDiagnosticsMarkdown,
+  type CacheSessionDiagnosticsReport,
+} from "./prefixwise-session.ts";
+import type { ProviderApiStyle } from "./prefixwise-specs.ts";
 
 export type CacheHarnessMode = "offline_deterministic" | "live_telemetry";
 
@@ -70,6 +86,8 @@ export interface CacheHarnessTurnReport {
     outputTokens: number | null;
     hitRate: number | null;
   };
+  /** 19-cause deterministic cache-miss / accounting classification for this turn. */
+  classification?: CacheMissClassification;
 }
 
 export interface LiveProviderUsageInput {
@@ -78,7 +96,19 @@ export interface LiveProviderUsageInput {
   /** Optional session identifier for per-session cold-creation grouping. */
   sessionId?: string;
   agent?: string;
+  provider?: string;
   model?: string;
+  apiStyle?: ProviderApiStyle;
+  sentAt?: string;
+  completedAt?: string;
+  createdAt?: string;
+  latencyMs?: number | null;
+  generationDurationMs?: number | null;
+  ttlSeconds?: number | null;
+  extendedTtl?: boolean;
+  promptCacheKey?: string | null;
+  interrupted?: boolean;
+  fingerprint?: PromptPrefixFingerprint | null;
   /** Direct `tab` CacheMetrics payload. */
   cacheMetrics?: Partial<CacheMetrics>;
   /** Claude / Anthropic `usage` shape. */
@@ -144,6 +174,8 @@ export interface CacheAcceptanceReport {
     volatileViolationCount: number;
   };
   turns: CacheHarnessTurnReport[];
+  /** Aggregated 19-cause prefixwise cache-miss & accounting diagnostics. */
+  missDiagnostics?: CacheSessionDiagnosticsReport;
   failures: string[];
 }
 
@@ -521,6 +553,7 @@ export function runCacheAcceptanceHarness(
     let prefixVerifiedCount = 0;
     let prefixConsistentCount = 0;
     const sessionTurnCounts = new Map<string, number>();
+    const observations: CacheTurnObservation[] = [];
 
     for (let i = 0; i < payloads.length; i++) {
       const payload = payloads[i]!;
@@ -529,6 +562,30 @@ export function runCacheAcceptanceHarness(
       sessionTurnCounts.set(sessionKey, turnIdxInSession + 1);
 
       const norm = normalizeProviderCacheUsage(payload);
+      observations.push({
+        turnIndex: i,
+        sessionId: sessionKey,
+        agent: payload.agent,
+        provider: payload.provider,
+        model: payload.model,
+        apiStyle: payload.apiStyle,
+        sentAt: payload.sentAt,
+        completedAt: payload.completedAt,
+        createdAt: payload.createdAt,
+        latencyMs: payload.latencyMs ?? payload.cacheMetrics?.latencyMs ?? null,
+        generationDurationMs: payload.generationDurationMs ?? null,
+        ttlSeconds: payload.ttlSeconds ?? null,
+        extendedTtl: payload.extendedTtl,
+        promptCacheKey: payload.promptCacheKey ?? null,
+        inputTokens: norm.inputTokens,
+        cachedInputTokens: norm.cachedInputTokens,
+        cacheCreationInputTokens: norm.cacheCreationInputTokens,
+        outputTokens: norm.outputTokens,
+        status: norm.status,
+        interrupted: payload.interrupted,
+        prefixConsistent: norm.prefixConsistent,
+        fingerprint: payload.fingerprint ?? null,
+      });
       const isVerified = norm.status === "verified_hit" || norm.status === "verified_miss";
       if (isVerified) {
         verifiedSamples++;
@@ -579,6 +636,11 @@ export function runCacheAcceptanceHarness(
           hitRate: norm.hitRate,
         },
       });
+    }
+
+    const sessionDiag = classifyCacheSession(observations);
+    for (let i = 0; i < turns.length; i++) {
+      turns[i]!.classification = sessionDiag.perTurn[i];
     }
 
     const warmCacheHitRate =
@@ -634,6 +696,7 @@ export function runCacheAcceptanceHarness(
         volatileViolationCount: 0,
       },
       turns,
+      missDiagnostics: sessionDiag.report,
       failures,
     };
   }
@@ -651,6 +714,8 @@ export function runCacheAcceptanceHarness(
   // Turn 0 populates cache (cache_creation); Turns 1..N read the exact byte-identical shared prefix!
   const HOST_BASE_CONTEXT_TOKENS = 1800;
   const turns: CacheHarnessTurnReport[] = [];
+  const offlineSalt = createEphemeralSalt();
+  const offlineObservations: CacheTurnObservation[] = [];
   let totalCacheReadTokens = 0;
   let totalCacheCreationTokens = 0;
   let totalUncachedInputTokens = 0;
@@ -711,6 +776,31 @@ export function runCacheAcceptanceHarness(
       warmHitRateCount++;
     }
 
+    const fp = fingerprintPromptSections(
+      {
+        system: [cur.prompt.slice(0, cur.prefixBoundaryOffset)],
+        messages: builtTurns.slice(0, i + 1).map((t) => ({
+          role: "user",
+          content: t.prompt.slice(t.prefixBoundaryOffset),
+        })),
+      },
+      { salt: offlineSalt },
+    );
+    offlineObservations.push({
+      turnIndex: i,
+      sessionId: "offline_deterministic",
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      inputTokens: totalInputTokens,
+      cachedInputTokens,
+      cacheCreationInputTokens,
+      outputTokens: 64,
+      prefixTokens: HOST_BASE_CONTEXT_TOKENS + estimatedPrefixTokens,
+      status,
+      prefixConsistent: (prefixByteMatchRatio ?? 1) >= 1,
+      fingerprint: fp,
+    });
+
     turns.push({
       turnIndex: i,
       cacheablePrefixHash: cur.cacheablePrefixHash,
@@ -731,6 +821,11 @@ export function runCacheAcceptanceHarness(
         hitRate,
       },
     });
+  }
+
+  const offlineDiag = classifyCacheSession(offlineObservations);
+  for (let i = 0; i < turns.length; i++) {
+    turns[i]!.classification = offlineDiag.perTurn[i];
   }
 
   const warmCacheHitRate =
@@ -777,8 +872,44 @@ export function runCacheAcceptanceHarness(
       soulPack: `${DEFAULT_HARNESS_SOUL_PACK}\nGeneratedAt: 2026-12-20T10:00:02.000Z`,
     });
     const poisonedCheck = verifyPrefixStability([poisonedA, poisonedB]);
+    const advSalt = createEphemeralSalt();
+    const fpA = fingerprintPromptSections(
+      { system: [poisonedA.prompt.slice(0, poisonedA.prefixBoundaryOffset)] },
+      { salt: advSalt },
+    );
+    const fpB = fingerprintPromptSections(
+      { system: [poisonedB.prompt.slice(0, poisonedB.prefixBoundaryOffset)] },
+      { salt: advSalt },
+    );
+    const advClassification = classifyCacheTurn(
+      {
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        inputTokens: 2000,
+        prefixTokens: 2000,
+        cachedInputTokens: 0,
+        cacheCreationInputTokens: 2000,
+        status: "verified_miss",
+        fingerprint: fpB,
+      },
+      {
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        inputTokens: 2000,
+        prefixTokens: 2000,
+        cachedInputTokens: 0,
+        cacheCreationInputTokens: 2000,
+        status: "verified_miss",
+        fingerprint: fpA,
+      },
+    );
+    const classifierCaughtVolatile =
+      advClassification.primary === "VOLATILE_SYSTEM" &&
+      advClassification.firstChanged !== null;
     adversarialDriftCaught =
-      !poisonedCheck.stable && poisonedCheck.volatileViolations.length === 2;
+      !poisonedCheck.stable &&
+      poisonedCheck.volatileViolations.length === 2 &&
+      classifierCaughtVolatile;
     if (!adversarialDriftCaught) {
       failures.push("Adversarial volatile-timestamp drift self-check failed to trigger.");
     }
@@ -810,6 +941,7 @@ export function runCacheAcceptanceHarness(
       volatileViolationCount,
     },
     turns,
+    missDiagnostics: offlineDiag.report,
     failures,
   };
 }
@@ -832,6 +964,10 @@ export function formatCacheAcceptanceMarkdown(report: CacheAcceptanceReport): st
     lines.push(
       `- **Adversarial Drift Detection:** ${report.adversarialDriftCaught ? "VERIFIED" : "FAILED"}`,
     );
+  }
+
+  if (report.missDiagnostics && report.missDiagnostics.turnsClassified > 0) {
+    lines.push("", formatCacheDiagnosticsMarkdown(report.missDiagnostics));
   }
 
   if (report.failures.length > 0) {
