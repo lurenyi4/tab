@@ -92,6 +92,42 @@ export function redactSecrets(text: string): string {
   return result;
 }
 
+/**
+ * Deterministically detect whether `text` contains any secret pattern matched
+ * by `redactSecrets()`.
+ */
+export function containsSecret(text: string): boolean {
+  if (!text) return false;
+  return redactSecrets(text) !== text;
+}
+
+/** Inline user opt-out markers excluding content from AI ingestion, prompts, and SOUL learning. */
+export const NO_AI_INLINE_RE = /(?:\[noai\]|<!--\s*noai\s*-->|#noai\b)/i;
+const NO_AI_INLINE_GLOBAL_RE = /(?:\[noai\]|<!--\s*noai\s*-->|#noai\b)/gi;
+
+/** Return true if `text` contains an explicit `[noAI]`, `<!-- noAI -->`, or `#noAI` opt-out marker. */
+export function containsNoAiMarker(text: string): boolean {
+  if (!text) return false;
+  return NO_AI_INLINE_RE.test(text);
+}
+
+/** Strip inline `[noAI]` / `<!-- noAI -->` / `#noAI` marker tokens and normalize whitespace. */
+export function stripNoAiMarkers(text: string): string {
+  if (!text) return text;
+  return text.replace(NO_AI_INLINE_GLOBAL_RE, "").replace(/[ \t]{2,}/g, " ").trim();
+}
+
+/** Remove any lines containing `[noAI]` opt-out markers from multi-line text (e.g. `SOUL.md` packs). */
+export function stripNoAiLines(text: string): string {
+  if (!text || !NO_AI_INLINE_RE.test(text)) return text;
+  return text
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .filter((line) => !NO_AI_INLINE_RE.test(line))
+    .join("\n")
+    .trim();
+}
+
 // ---------------------------------------------------------------------------
 // 2. Paste / Artifact Contamination Firewall (Distill-Yourself + BezHarness)
 // ---------------------------------------------------------------------------
@@ -268,6 +304,10 @@ export function classifyUserInputForLearning(
   const minChars = options.minChars ?? 3;
   const maxChars = options.maxChars ?? 2000;
   const trimmed = text.trim();
+
+  if (containsNoAiMarker(trimmed)) {
+    return { eligible: false, reason: "no_ai_opt_out", isQuoteDiscussion: false };
+  }
 
   if (trimmed.length < minChars) {
     return { eligible: false, reason: "too_short", isQuoteDiscussion: false };

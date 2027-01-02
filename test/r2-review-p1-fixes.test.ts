@@ -1,7 +1,7 @@
 import { describe, it, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync, symlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 
@@ -365,7 +365,11 @@ describe("R2 P1-1: Incremental byte-offset reads & Antigravity history.jsonl pre
         const history = new HistoryStore(db);
         const cursorAfterTurn1 = history.getTranscriptCursor(tc.agent, sessionId);
         assert.ok(cursorAfterTurn1, `${tc.agent}: cursor must exist after turn 1`);
-        assert.equal(cursorAfterTurn1.cwd, repoDir, `${tc.agent}: cursor must persist header cwd`);
+        assert.equal(
+          cursorAfterTurn1.cwd,
+          expectedProject.cwd,
+          `${tc.agent}: cursor must persist canonical header cwd`,
+        );
         assert.ok(cursorAfterTurn1.byteOffset > 0);
 
         // Append turn 2+ lines (without header / without per-line cwd)
@@ -390,8 +394,8 @@ describe("R2 P1-1: Incremental byte-offset reads & Antigravity history.jsonl pre
         );
         assert.equal(
           seenOpts[1]?.inheritedCwd,
-          repoDir,
-          `${tc.agent}: second parse must receive inheritedCwd from cursor`,
+          expectedProject.cwd,
+          `${tc.agent}: second parse must receive canonical inheritedCwd from cursor`,
         );
 
         // Verify delta turns were NOT misattributed to __unattributed__
@@ -481,6 +485,140 @@ describe("R2 P1-1: Incremental byte-offset reads & Antigravity history.jsonl pre
     }
     assert.equal(parsed.initialGoal?.projectUnattributed, undefined);
     assert.equal(parsed.initialGoal?.projectKey, expectedProject.projectKey);
+  });
+
+  it("canonicalizes top-level result.cwd across Antigravity (history & inline), Claude, Codex, and Pi when transcript records a symlink/junction path", async () => {
+    const repoDir = initGitRepo("tab-r2-symlink-repo-");
+    const expectedProject = deriveProjectIdentity(repoDir);
+    const aliasParent = makeTempDir("tab-r2-symlink-alias-");
+    const aliasDir = join(aliasParent, "repo-link");
+    symlinkSync(repoDir, aliasDir, process.platform === "win32" ? "junction" : "dir");
+
+    // Falsifiability guard: raw aliasDir differs from canonical expectedProject.cwd on every OS (including Linux).
+    assert.notEqual(resolve(aliasDir), expectedProject.cwd);
+
+    const fixtureRoot = makeTempDir("tab-r2-symlink-fixtures-");
+
+    // 1. Antigravity (history.jsonl fallback)
+    const agyDataDir = join(fixtureRoot, "agy-data");
+    const convHistory = "conv-r2-symlink-history";
+    const agyHistoryLogs = join(agyDataDir, "brain", convHistory, ".system_generated", "logs");
+    mkdirSync(agyHistoryLogs, { recursive: true });
+    const agyHistoryTranscript = join(agyHistoryLogs, "transcript.jsonl");
+    writeFileSync(
+      agyHistoryTranscript,
+      JSON.stringify({
+        type: "USER_INPUT",
+        step_index: 1,
+        created_at: "2026-12-31T10:00:00.000Z",
+        content: "Check symlink canonicalization via history.jsonl",
+      }) + "\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(agyDataDir, "history.jsonl"),
+      JSON.stringify({
+        conversationId: convHistory,
+        workspace: aliasDir,
+        display: "Check symlink canonicalization via history.jsonl",
+        timestamp: Date.parse("2026-12-31T10:00:00.000Z"),
+      }) + "\n",
+      "utf8",
+    );
+    const parsedAgyHistory = await parseAntigravityTranscript(agyHistoryTranscript, {
+      dataDir: agyDataDir,
+    });
+    assert.equal(parsedAgyHistory.cwd, expectedProject.cwd);
+    assert.equal(parsedAgyHistory.turns[0]?.cwd, expectedProject.cwd);
+    assert.equal(parsedAgyHistory.turns[0]?.projectKey, expectedProject.projectKey);
+
+    // 2. Antigravity (inline record cwd)
+    const convInline = "conv-r2-symlink-inline";
+    const agyInlineLogs = join(agyDataDir, "brain", convInline, ".system_generated", "logs");
+    mkdirSync(agyInlineLogs, { recursive: true });
+    const agyInlineTranscript = join(agyInlineLogs, "transcript.jsonl");
+    writeFileSync(
+      agyInlineTranscript,
+      JSON.stringify({
+        type: "USER_INPUT",
+        step_index: 1,
+        cwd: aliasDir,
+        created_at: "2026-12-31T10:00:00.000Z",
+        content: "Check symlink canonicalization via inline record",
+      }) + "\n",
+      "utf8",
+    );
+    const parsedAgyInline = await parseAntigravityTranscript(agyInlineTranscript, {
+      dataDir: agyDataDir,
+    });
+    assert.equal(parsedAgyInline.cwd, expectedProject.cwd);
+    assert.equal(parsedAgyInline.turns[0]?.cwd, expectedProject.cwd);
+
+    // 3. Claude
+    const claudeTranscript = join(fixtureRoot, "claude-symlink.jsonl");
+    writeFileSync(
+      claudeTranscript,
+      JSON.stringify({
+        type: "user",
+        uuid: "u-symlink-1",
+        sessionId: "claude-symlink",
+        cwd: aliasDir,
+        timestamp: "2026-12-31T10:00:00.000Z",
+        message: { role: "user", content: "Check Claude symlink canonicalization" },
+      }) + "\n",
+      "utf8",
+    );
+    const parsedClaude = await parseClaudeTranscript(claudeTranscript);
+    assert.equal(parsedClaude.cwd, expectedProject.cwd);
+    assert.equal(parsedClaude.turns[0]?.cwd, expectedProject.cwd);
+
+    // 4. Codex
+    const codexTranscript = join(fixtureRoot, "rollout-2026-12-31T10-00-00-codex-symlink.jsonl");
+    writeFileSync(
+      codexTranscript,
+      [
+        JSON.stringify({
+          type: "session_meta",
+          payload: { id: "codex-symlink", cwd: aliasDir },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "2026-12-31T10:00:01.000Z",
+          payload: { type: "user_message", message: "Check Codex symlink canonicalization" },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const parsedCodex = await parseCodexTranscript(codexTranscript);
+    assert.equal(parsedCodex.cwd, expectedProject.cwd);
+    assert.equal(parsedCodex.turns[0]?.cwd, expectedProject.cwd);
+
+    // 5. Pi
+    const piTranscript = join(fixtureRoot, "2026-12-31_pi-symlink.jsonl");
+    writeFileSync(
+      piTranscript,
+      [
+        JSON.stringify({
+          type: "session",
+          id: "pi-symlink",
+          cwd: aliasDir,
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "u1",
+          parentId: null,
+          timestamp: "2026-12-31T10:00:01.000Z",
+          message: {
+            role: "user",
+            content: [{ type: "text", text: "Check Pi symlink canonicalization" }],
+          },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const parsedPi = await parsePiTranscript(piTranscript);
+    assert.equal(parsedPi.cwd, expectedProject.cwd);
+    assert.equal(parsedPi.turns[0]?.cwd, expectedProject.cwd);
   });
 
   it("keeps turns fail-closed as projectUnattributed: true when no header cwd, no per-record cwd, and no history.jsonl match exist", async () => {

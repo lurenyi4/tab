@@ -1544,10 +1544,11 @@ export class TabOrchestrator {
           outcomeStatus = "human_required";
           stopHookDecision = { mode: "v1_observe" };
         } else {
-          // 8b. V1 delivery: write ONLY raw suggestion text to clipboard + enqueue locally
+          // 8b. V1 delivery: write ONLY sanitized/redacted suggestion text to clipboard + enqueue locally
+          const safeClipboardSuggestion = redactSecrets(parsed.suggestion);
           if (!options.skipClipboard) {
             clipboardResult = await this.clipboard.writeSuggestion({
-              text: parsed.suggestion,
+              text: safeClipboardSuggestion,
               predictionId,
               predictionTimestampMs: startedMs,
               predictionSequence,

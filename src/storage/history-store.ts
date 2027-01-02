@@ -16,6 +16,7 @@
 import {
   UNATTRIBUTED_PROJECT_KEY,
   classifyUserInputForLearning,
+  containsNoAiMarker,
   isEligibleForPreferenceLearning,
   redactSecrets,
   sanitizeSingleLine,
@@ -351,6 +352,10 @@ export class HistoryStore {
       return { inserted: false, skippedReason: "empty_text" };
     }
 
+    if (containsNoAiMarker(rawTrimmed)) {
+      return { inserted: false, skippedReason: "no_ai_opt_out" };
+    }
+
     if (HIDDEN_OR_TOOL_PREFIX_RE.test(rawTrimmed)) {
       return { inserted: false, skippedReason: "hidden_or_tool_wrapper" };
     }
@@ -574,11 +579,13 @@ export class HistoryStore {
       params,
     );
 
-    return rows.map((row) => ({
-      ...mapMessageRow(row),
-      score: Number(row.score),
-      snippet: String(row.snippet ?? ""),
-    }));
+    return rows
+      .filter((row) => !containsNoAiMarker(row.text))
+      .map((row) => ({
+        ...mapMessageRow(row),
+        score: Number(row.score),
+        snippet: String(row.snippet ?? ""),
+      }));
   }
 
   /**
@@ -606,7 +613,7 @@ export class HistoryStore {
       `SELECT * FROM messages WHERE ${where.join(" AND ")} ORDER BY timestamp DESC, id DESC LIMIT ?`,
       params,
     );
-    return rows.map(mapMessageRow);
+    return rows.filter((row) => !containsNoAiMarker(row.text)).map(mapMessageRow);
   }
 
   /**
@@ -682,7 +689,7 @@ export class HistoryStore {
       `SELECT * FROM messages ${whereSql} ORDER BY timestamp ${orderDir}, message_index ${orderDir}, id ${orderDir} LIMIT ?`,
       params,
     );
-    return rows.map(mapMessageRow);
+    return rows.filter((row) => !containsNoAiMarker(row.text)).map(mapMessageRow);
   }
 
   /**
@@ -723,7 +730,7 @@ export class HistoryStore {
       `SELECT * FROM messages WHERE ${where.join(" AND ")} ${orderSql} LIMIT ?`,
       params,
     );
-    return rows.map(mapMessageRow);
+    return rows.filter((row) => !containsNoAiMarker(row.text)).map(mapMessageRow);
   }
 
   /** Return the most recently ingested user message for a specific `(agent, sessionId[, projectKey])`. */
@@ -732,20 +739,34 @@ export class HistoryStore {
     sessionId: string,
     projectKey?: string,
   ): StoredMessage | null {
-    const where = ["agent = ?", "session_id = ?", "role = 'user'"];
-    const params: Array<string | number> = [agent, sessionId];
+    const baseWhere = ["agent = ?", "session_id = ?", "role = 'user'"];
+    const baseParams: Array<string | number> = [agent, sessionId];
     if (projectKey) {
-      where.push("project_key = ?");
-      params.push(projectKey);
+      baseWhere.push("project_key = ?");
+      baseParams.push(projectKey);
     }
-    const row = this.db.get<RawMessageRow>(
-      `SELECT * FROM messages
-       WHERE ${where.join(" AND ")}
-       ORDER BY id DESC
-       LIMIT 1`,
-      params,
-    );
-    return row ? mapMessageRow(row) : null;
+    const batchSize = 16;
+    let beforeId: number | null = null;
+    for (;;) {
+      const where: string[] = beforeId === null ? baseWhere : [...baseWhere, "id < ?"];
+      const params: Array<string | number> =
+        beforeId === null ? [...baseParams, batchSize] : [...baseParams, beforeId, batchSize];
+      const rows: RawMessageRow[] = this.db.all<RawMessageRow>(
+        `SELECT * FROM messages
+         WHERE ${where.join(" AND ")}
+         ORDER BY id DESC
+         LIMIT ?`,
+        params,
+      );
+      if (rows.length === 0) return null;
+      for (const row of rows) {
+        if (!containsNoAiMarker(row.text)) {
+          return mapMessageRow(row);
+        }
+      }
+      if (rows.length < batchSize) return null;
+      beforeId = rows[rows.length - 1]!.id;
+    }
   }
 
   /** Pre-query already-ingested `source_message_id` values for `(agent, sessionId)`. */
@@ -801,23 +822,24 @@ export class HistoryStore {
     options: { limit?: number; projectKey?: string } = {},
   ): StoredMessage[] {
     const limit = Math.max(1, Math.min(200, options.limit ?? 24));
+    const fetchLimit = Math.min(500, limit * 2);
     const where = ["agent = ?", "session_id = ?"];
     const params: Array<string | number> = [agent, sessionId];
     if (options.projectKey) {
       where.push("project_key = ?");
       params.push(options.projectKey);
     }
-    params.push(limit);
-    const rows = this.db.all<RawMessageRow>(
-      `SELECT * FROM (
-         SELECT * FROM messages
-         WHERE ${where.join(" AND ")}
-         ORDER BY message_index DESC, id DESC
-         LIMIT ?
-       ) ORDER BY message_index ASC, id ASC`,
+    params.push(fetchLimit);
+    const descRows = this.db.all<RawMessageRow>(
+      `SELECT * FROM messages
+       WHERE ${where.join(" AND ")}
+       ORDER BY message_index DESC, id DESC
+       LIMIT ?`,
       params,
     );
-    return rows.map(mapMessageRow);
+    const cleanDesc = descRows.filter((row) => !containsNoAiMarker(row.text)).slice(0, limit);
+    cleanDesc.reverse();
+    return cleanDesc.map(mapMessageRow);
   }
 
   /** Read the incremental transcript ingestion cursor for `(agent, sessionId)`. */

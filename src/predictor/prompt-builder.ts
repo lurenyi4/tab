@@ -15,9 +15,11 @@
 
 import {
   DEFAULT_PREDICTION_CONFIG,
+  containsNoAiMarker,
   estimateTokens,
   redactSecrets,
   sha256,
+  stripNoAiLines,
   truncateHead,
   truncateTail,
   type ObjectiveProjectState,
@@ -412,7 +414,12 @@ export function formatObjectiveProjectState(
   if (state.isGitRepo) {
     lines.push(`branch: ${state.branch ?? "(unknown)"}`);
     if (state.headCommitHash) {
-      const subject = state.headCommitSubject ? ` ${redactSecrets(state.headCommitSubject)}` : "";
+      const safeHeadSubject = state.headCommitSubject
+        ? containsNoAiMarker(state.headCommitSubject)
+          ? "[REDACTED_NO_AI]"
+          : redactSecrets(state.headCommitSubject)
+        : "";
+      const subject = safeHeadSubject ? ` ${safeHeadSubject}` : "";
       lines.push(`HEAD: ${state.headCommitHash}${subject}`);
     } else {
       lines.push("HEAD: (unborn / no commits)");
@@ -436,7 +443,10 @@ export function formatObjectiveProjectState(
     if (state.recentCommits.length > 0) {
       lines.push("recentCommits:");
       for (const commit of state.recentCommits) {
-        lines.push(`  - ${commit.hash} ${redactSecrets(commit.subject)}`);
+        const safeSubject = containsNoAiMarker(commit.subject)
+          ? "[REDACTED_NO_AI]"
+          : redactSecrets(commit.subject);
+        lines.push(`  - ${commit.hash} ${safeSubject}`);
       }
     }
   } else {
@@ -453,6 +463,7 @@ function formatProjectPreferencesSection(
   projectKey?: string,
 ): string | null {
   const cleaned = preferences
+    .filter((p) => !containsNoAiMarker(p.judgment) && !containsNoAiMarker(p.action))
     .map((p) => ({
       judgment: redactSecrets(p.judgment.replace(/\r\n/g, "\n").trim()),
       action: redactSecrets(p.action.replace(/\r\n/g, "\n").trim()),
@@ -481,6 +492,7 @@ function formatProjectHistorySection(
   projectKey?: string,
 ): string | null {
   const cleaned = snippets
+    .filter((s) => !containsNoAiMarker(s.text))
     .map((s) => ({
       text: redactSecrets(s.text.replace(/\r\n/g, "\n").trim()),
       timestamp: s.timestamp,
@@ -538,7 +550,9 @@ export function buildPredictionSuffix(input: BuildPredictionSuffixInput): BuiltP
   const droppedSections: SuffixSectionName[] = [];
 
   // Section 3: [SOUL.md Global User Preferences] (semi-static, byte-normalized, optional)
-  const trimmedSoul = input.soulPack ? normalizePrefixText(redactSecrets(input.soulPack)) : "";
+  const trimmedSoul = input.soulPack
+    ? normalizePrefixText(stripNoAiLines(redactSecrets(input.soulPack)))
+    : "";
   if (trimmedSoul.length > 0) {
     const soulTrunc = truncateToTokenBudget(trimmedSoul, soulMaxTokens, "head");
     if (soulTrunc.truncated) truncatedSections.add("soulPreferences");
@@ -587,7 +601,7 @@ export function buildPredictionSuffix(input: BuildPredictionSuffixInput): BuiltP
   let dialogueTruncated = false;
 
   if (input.dialogueReview) {
-    dialogueText = input.dialogueReview.formatted.trim();
+    dialogueText = stripNoAiLines(input.dialogueReview.formatted).trim();
     dialogueTruncated = input.dialogueReview.truncated;
   } else if (input.visibleTurns && input.visibleTurns.length > 0) {
     const defaultDialogueBudget = input.nativeBranchHasFullContext
@@ -602,7 +616,11 @@ export function buildPredictionSuffix(input: BuildPredictionSuffixInput): BuiltP
     dialogueTruncated = review.truncated;
   }
 
-  if (input.pendingDialog && input.pendingDialog.trim().length > 0) {
+  if (
+    input.pendingDialog &&
+    input.pendingDialog.trim().length > 0 &&
+    !containsNoAiMarker(input.pendingDialog)
+  ) {
     const cleanPending = truncateHead(redactSecrets(input.pendingDialog.trim()), 1500);
     if (cleanPending.truncated) dialogueTruncated = true;
     const pendingBlock = `### Pending Host Prompt / Question\n${cleanPending.text}`;

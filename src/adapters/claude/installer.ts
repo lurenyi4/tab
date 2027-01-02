@@ -94,6 +94,12 @@ export function resolveClaudeSettingsPath(
   return join(configDir, "settings.json");
 }
 
+/** Resolve the higher-precedence project-local Claude Code `settings.local.json` path. */
+export function resolveClaudeLocalSettingsPath(projectCwd?: string): string {
+  const baseDir = projectCwd ? resolve(projectCwd) : process.cwd();
+  return join(baseDir, ".claude", "settings.local.json");
+}
+
 function readSettingsObject(filePath: string): {
   exists: boolean;
   data: Record<string, unknown>;

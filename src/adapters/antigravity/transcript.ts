@@ -424,10 +424,13 @@ export function parseAntigravityTranscriptContent(
       ? { usedTokens: lastUsage.inputTokens }
       : undefined;
 
+  const canonicalCwd =
+    cwd && existsSync(cwd) ? (projectCache.get(cwd)?.cwd ?? deriveProjectIdentity(cwd).cwd) : cwd;
+
   return {
     agent: "antigravity",
     sessionId,
-    ...(cwd ? { cwd } : {}),
+    ...(canonicalCwd ? { cwd: canonicalCwd } : {}),
     ...(model ? { model } : {}),
     turns,
     lastAssistantReply,
@@ -473,8 +476,8 @@ export async function parseAntigravityTranscript(
       candidateHistoryPaths,
     );
     if (historyWorkspace) {
-      result.cwd = historyWorkspace;
       const identity = deriveProjectIdentity(historyWorkspace);
+      result.cwd = identity.cwd;
       const backfillTurn = (turn: VisibleTurn): VisibleTurn => {
         if (!turn.projectUnattributed) return turn;
         const { projectUnattributed: _ignored, ...rest } = turn;

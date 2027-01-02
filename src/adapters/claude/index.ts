@@ -48,6 +48,7 @@ import {
   installClaudeHooks,
   planClaudeHookInstall,
   planClaudeHookUninstall,
+  resolveClaudeLocalSettingsPath,
   resolveClaudeSettingsPath,
   uninstallClaudeHooks,
   type ClaudeInstallerOptions,
@@ -759,29 +760,48 @@ export class ClaudeAdapter implements AgentAdapter {
     const userSettingsPath = resolveClaudeSettingsPath("user", undefined, this.installerOptions);
     const userInspect = inspectClaudeSettingsHooks(userSettingsPath);
     let projInspect: ReturnType<typeof inspectClaudeSettingsHooks> | null = null;
+    let projLocalInspect: ReturnType<typeof inspectClaudeSettingsHooks> | null = null;
     if (cwd) {
       const projectSettingsPath = resolveClaudeSettingsPath("project", cwd, this.installerOptions);
       if (projectSettingsPath !== userSettingsPath) {
         projInspect = inspectClaudeSettingsHooks(projectSettingsPath);
       }
+      const projectLocalSettingsPath = resolveClaudeLocalSettingsPath(cwd);
+      if (projectLocalSettingsPath !== userSettingsPath) {
+        projLocalInspect = inspectClaudeSettingsHooks(projectLocalSettingsPath);
+      }
     }
 
-    if (userInspect.disableAllHooks || projInspect?.disableAllHooks) {
+    const parseError =
+      projLocalInspect?.parseError ?? projInspect?.parseError ?? userInspect.parseError;
+    if (parseError) {
+      return {
+        enforced: false,
+        reason: `Pre-launch tool-constraint proof failed: cannot verify Claude hook settings due to malformed JSON (${parseError}). Fix the JSON syntax before running predictions.`,
+      };
+    }
+
+    if (userInspect.disableAllHooks || projInspect?.disableAllHooks || projLocalInspect?.disableAllHooks) {
+      const disabledSource = projLocalInspect?.disableAllHooks
+        ? "`.claude/settings.local.json`"
+        : "`settings.json`";
       return {
         enforced: false,
         reason:
-          "Pre-launch tool-constraint proof failed: Claude settings.json has `disableAllHooks: true`, which disables the mandatory PreToolUse guard. Remove `disableAllHooks: true` before running predictions.",
+          `Pre-launch tool-constraint proof failed: Claude ${disabledSource} has \`disableAllHooks: true\`, which disables the mandatory PreToolUse guard. Remove \`disableAllHooks: true\` before running predictions.`,
       };
     }
 
     let hasGuardBlock = userInspect.hasPreToolGuardOnFailureBlock;
     let hasGuardWithoutBlock = userInspect.hasPreToolGuard && !hasGuardBlock;
 
-    if (!hasGuardBlock && projInspect) {
-      if (projInspect.hasPreToolGuardOnFailureBlock) {
-        hasGuardBlock = true;
-      } else if (projInspect.hasPreToolGuard) {
-        hasGuardWithoutBlock = true;
+    for (const extraInspect of [projInspect, projLocalInspect]) {
+      if (!hasGuardBlock && extraInspect) {
+        if (extraInspect.hasPreToolGuardOnFailureBlock) {
+          hasGuardBlock = true;
+        } else if (extraInspect.hasPreToolGuard) {
+          hasGuardWithoutBlock = true;
+        }
       }
     }
 
@@ -842,12 +862,15 @@ export class ClaudeAdapter implements AgentAdapter {
 
     if (cwd) {
       const projectSettingsPath = resolveClaudeSettingsPath("project", cwd, this.installerOptions);
-      if (projectSettingsPath !== userSettingsPath) {
-        const projInspect = inspectClaudeSettingsHooks(projectSettingsPath);
-        if (projInspect.hasStopHook || projInspect.hasPreToolGuard) {
-          hookFiles.push(projectSettingsPath);
-          hasStop = hasStop || projInspect.hasStopHook;
-          hasGuard = hasGuard || projInspect.hasPreToolGuard;
+      const projectLocalSettingsPath = resolveClaudeLocalSettingsPath(cwd);
+      for (const candidatePath of [projectSettingsPath, projectLocalSettingsPath]) {
+        if (candidatePath !== userSettingsPath) {
+          const extraInspect = inspectClaudeSettingsHooks(candidatePath);
+          if (extraInspect.hasStopHook || extraInspect.hasPreToolGuard) {
+            hookFiles.push(candidatePath);
+            hasStop = hasStop || extraInspect.hasStopHook;
+            hasGuard = hasGuard || extraInspect.hasPreToolGuard;
+          }
         }
       }
     }
@@ -924,9 +947,20 @@ export class ClaudeAdapter implements AgentAdapter {
       projectSettingsPath && projectSettingsPath !== userSettingsPath
         ? inspectClaudeSettingsHooks(projectSettingsPath)
         : null;
-    const hasStatusLine = userInspect.hasStatusLine || Boolean(projInspect?.hasStatusLine);
+    const projectLocalSettingsPath = cwd ? resolveClaudeLocalSettingsPath(cwd) : null;
+    const projLocalInspect =
+      projectLocalSettingsPath && projectLocalSettingsPath !== userSettingsPath
+        ? inspectClaudeSettingsHooks(projectLocalSettingsPath)
+        : null;
+    const hasStatusLine =
+      userInspect.hasStatusLine ||
+      Boolean(projInspect?.hasStatusLine) ||
+      Boolean(projLocalInspect?.hasStatusLine);
     const hasCustomStatusLine =
-      !hasStatusLine && (userInspect.hasCustomStatusLine || Boolean(projInspect?.hasCustomStatusLine));
+      !hasStatusLine &&
+      (userInspect.hasCustomStatusLine ||
+        Boolean(projInspect?.hasCustomStatusLine) ||
+        Boolean(projLocalInspect?.hasCustomStatusLine));
 
     if (hasStatusLine) {
       checks.push({
@@ -951,6 +985,29 @@ export class ClaudeAdapter implements AgentAdapter {
       });
     }
 
+    let toolConstraintEnforced = true;
+    if (installStatus.binaryFound && installStatus.installed) {
+      const proof = this.assertToolConstraintEnforced(cwd ?? "");
+      toolConstraintEnforced = proof.enforced;
+      if (proof.enforced) {
+        checks.push({
+          name: "tool_constraint_enforced",
+          status: "ok",
+          message: "Mandatory Claude PreToolUse fail-closed tool-constraint guard is enforced.",
+        });
+      } else {
+        checks.push({
+          name: "tool_constraint_enforced",
+          status: "fail",
+          message:
+            proof.reason ??
+            "Mandatory Claude PreToolUse tool-constraint guard is not enforced.",
+          remediation:
+            "Ensure `disableAllHooks` is not true in Claude settings (including `.claude/settings.local.json`), PreToolUse guard uses `onFailure: \"block\"`, and Claude Code is >= 2.1.295.",
+        });
+      }
+    }
+
     checks.push({
       name: "kv_cache_caveat",
       status: "info",
@@ -960,7 +1017,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
     const overall = !installStatus.binaryFound
       ? "unavailable"
-      : installStatus.installed
+      : installStatus.installed && toolConstraintEnforced
         ? "ready"
         : "degraded";
 

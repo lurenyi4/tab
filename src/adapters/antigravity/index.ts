@@ -344,6 +344,14 @@ export class AntigravityAdapter implements AgentAdapter {
       }
     }
 
+    const parseError = projInspect?.parseError ?? userInspect.parseError;
+    if (parseError) {
+      return {
+        enforced: false,
+        reason: `Pre-launch tool-constraint proof failed: cannot verify Antigravity hooks.json due to malformed JSON (${parseError}). Fix the JSON syntax before running predictions.`,
+      };
+    }
+
     if (projInspect?.explicitlyDisabled) {
       return {
         enforced: false,
@@ -525,6 +533,29 @@ export class AntigravityAdapter implements AgentAdapter {
       });
     }
 
+    let toolConstraintEnforced = true;
+    if (installStatus.binaryFound && installStatus.installed) {
+      const proof = this.assertToolConstraintEnforced(cwd ?? "");
+      toolConstraintEnforced = proof.enforced;
+      if (proof.enforced) {
+        checks.push({
+          name: "tool_constraint_enforced",
+          status: "ok",
+          message: "Mandatory Antigravity PreToolUse fail-closed tool-constraint guard is enforced.",
+        });
+      } else {
+        checks.push({
+          name: "tool_constraint_enforced",
+          status: "fail",
+          message:
+            proof.reason ??
+            "Mandatory Antigravity PreToolUse tool-constraint guard is not enforced.",
+          remediation:
+            "Ensure `tab-intent-predictor` PreToolUse guard is enabled (`enabled: true`) in hooks.json and Antigravity CLI is >= 1.5.30.",
+        });
+      }
+    }
+
     checks.push({
       name: "kv_cache_caveat",
       status: "warn",
@@ -535,7 +566,7 @@ export class AntigravityAdapter implements AgentAdapter {
 
     const overall = !installStatus.binaryFound
       ? "unavailable"
-      : installStatus.installed
+      : installStatus.installed && toolConstraintEnforced
         ? "ready"
         : "degraded";
 

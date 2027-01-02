@@ -16,6 +16,7 @@ import { randomUUID } from "node:crypto";
 import {
   UNATTRIBUTED_PROJECT_KEY,
   classifyUserInputForLearning,
+  containsNoAiMarker,
   isEligibleForPreferenceLearning,
   redactSecrets,
   sha256,
@@ -136,6 +137,9 @@ export function extractEditDeltaPhrases(
   predictedText: string | null,
   actualUserText: string,
 ): string[] {
+  if (containsNoAiMarker(actualUserText)) {
+    return [];
+  }
   const cleanedActual = redactSecrets(actualUserText).replace(/\r\n?/g, "\n").trim();
   if (!cleanedActual || cleanedActual.length < 8 || cleanedActual.length > 400) {
     return [];
@@ -393,6 +397,19 @@ export class SoulCalibrator {
         comparison: null,
         calibrationRecord: null,
         resolvedProvenance: input.explicitProvenance,
+        ingested: false,
+        promotedRules: [],
+      };
+    }
+
+    // Opt-out privacy gate: turns marked [noAI] / <!-- noAI --> / #noAI must
+    // never be ingested, stored in calibration records, or learned into SOUL.md.
+    if (containsNoAiMarker(input.text)) {
+      return {
+        matchedPrediction: null,
+        comparison: null,
+        calibrationRecord: null,
+        resolvedProvenance: input.explicitProvenance ?? "human_direct",
         ingested: false,
         promotedRules: [],
       };
@@ -852,8 +869,8 @@ export class SoulCalibrator {
     };
 
     // 1. Scan strictly eligible messages (`human_direct` and `human_edited_suggestion`)
-    const eligibleMessages: StoredMessage[] = messages.filter((m) =>
-      isEligibleForPreferenceLearning(m.provenance),
+    const eligibleMessages: StoredMessage[] = messages.filter(
+      (m) => isEligibleForPreferenceLearning(m.provenance) && !containsNoAiMarker(m.text),
     );
 
     for (const msg of eligibleMessages) {
@@ -885,7 +902,8 @@ export class SoulCalibrator {
       if (
         cal.classification === "adopted_verbatim" ||
         cal.classification === "unobserved" ||
-        !cal.actualUserText
+        !cal.actualUserText ||
+        containsNoAiMarker(cal.actualUserText)
       ) {
         continue;
       }
@@ -1122,6 +1140,11 @@ export class SoulCalibrator {
         if (allPresent) continue;
       }
 
+      // Skip declined candidate until genuinely new evidence arrives
+      if (this.soulStore.isCandidateDeclined(tpl.id, evidence)) {
+        continue;
+      }
+
       const proposal: ProposeSoulRuleInput = {
         id: tpl.id,
         section: tpl.section,
@@ -1186,6 +1209,11 @@ export class SoulCalibrator {
             existingKeys.has(`${e.agent}:${e.sessionId}#${e.messageIndex}`),
           );
           if (allPresent) continue;
+        }
+
+        // Skip declined candidate until genuinely new evidence arrives
+        if (this.soulStore.isCandidateDeclined(ruleId, evidence)) {
+          continue;
         }
 
         const proposal: ProposeSoulRuleInput = {

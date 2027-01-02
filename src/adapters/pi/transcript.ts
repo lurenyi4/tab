@@ -459,10 +459,13 @@ export async function parsePiTranscript(
       .map((turn, idx) => ({ ...turn, turnIndex: idx }));
   }
 
+  const canonicalCwd =
+    cwd && existsSync(cwd) ? (projectCache.get(cwd)?.cwd ?? deriveProjectIdentity(cwd).cwd) : cwd;
+
   return {
     agent: "pi",
     sessionId,
-    cwd,
+    cwd: canonicalCwd,
     model,
     provider,
     turns: slicedTurns,

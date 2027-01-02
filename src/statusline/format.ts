@@ -4,6 +4,7 @@
  */
 
 import type { ClipboardWriteStatus } from "../core/index.ts";
+import { getClipboardStatusWord } from "../ux/status-words.ts";
 
 // Strip CSI (`\x1b[...]`), OSC (`\x1b]...\x07` or `\x1b]...\x1b\\`), 2-byte ESC, and C0/C1 control chars.
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
@@ -96,20 +97,7 @@ export function formatFreshnessAge(ageMs: number): string {
 
 /** Format an honest badge when a prediction is NOT in the system clipboard. */
 export function formatHonestNonClipboardBadge(status: ClipboardWriteStatus): string {
-  switch (status) {
-    case "failed":
-      return "⚠ clipboard failed (tab clip copy)";
-    case "skipped_disabled":
-      return "queued (clipboard off · tab clip copy)";
-    case "skipped_remote_ssh":
-      return "queued (SSH · tab clip copy)";
-    case "skipped_headless":
-      return "queued (headless · tab clip copy)";
-    case "skipped_user_owns_clipboard":
-      return "queued (clipboard busy · tab clip copy)";
-    default:
-      return "queued (tab clip copy)";
-  }
+  return getClipboardStatusWord(status).pill;
 }
 
 /** Conditionally wrap text in ANSI SGR color escape codes. */
