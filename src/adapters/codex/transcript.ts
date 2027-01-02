@@ -593,10 +593,13 @@ export async function parseCodexTranscript(
         }
       : undefined;
 
+  const canonicalCwd =
+    cwd && existsSync(cwd) ? (projectCache.get(cwd)?.cwd ?? deriveProjectIdentity(cwd).cwd) : cwd;
+
   return {
     agent: "codex",
     sessionId,
-    cwd,
+    cwd: canonicalCwd,
     model,
     turns: slicedTurns,
     lastAssistantReply,

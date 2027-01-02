@@ -2182,7 +2182,7 @@ describe("Orchestrator & CLI E2E: Codex UDS, Pi in-process, Claude, Antigravity 
     const parsedAgy = await agyAdapter.parseTranscript(
       join(agyDataDir, "brain", convCurrent, ".system_generated", "logs", "transcript.jsonl"),
     );
-    assert.equal(parsedAgy.cwd, resolve(repoDir));
+    assert.equal(parsedAgy.cwd, deriveProjectIdentity(repoDir).cwd);
 
     const agyIngestRes = await invokeCli(["ingest", "--agent", "antigravity", "--json"], {
       env,

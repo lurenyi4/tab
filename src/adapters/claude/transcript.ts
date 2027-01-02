@@ -574,10 +574,13 @@ export function parseClaudeTranscriptContent(
     }
   }
 
+  const canonicalCwd =
+    cwd && existsSync(cwd) ? (projectCache.get(cwd)?.cwd ?? deriveProjectIdentity(cwd).cwd) : cwd;
+
   return {
     agent: "claude",
     sessionId,
-    ...(cwd ? { cwd } : {}),
+    ...(canonicalCwd ? { cwd: canonicalCwd } : {}),
     ...(model ? { model } : {}),
     turns,
     lastAssistantReply,
