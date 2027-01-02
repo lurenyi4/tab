@@ -815,7 +815,7 @@ export async function runLiveVerification(
 
   return {
     generatedAt: new Date().toISOString(),
-    passed: failedCount === 0 && passedCount > 0,
+    passed: failedCount === 0 && unverifiedCount === 0 && passedCount > 0,
     strict,
     requireInstalled,
     isolated: true,
@@ -838,14 +838,20 @@ export function formatLiveVerificationMarkdown(report: LiveVerificationReport): 
     `Isolated temp workspace & TAB_HOME: yes | Strict: ${report.strict ? "yes" : "no"} | Require installed: ${report.requireInstalled ? "yes" : "no"}`,
     `Summary: ${report.summary.passed} passed, ${report.summary.failed} failed, ${report.summary.unverified} unverified, ${report.summary.skippedUninstalled} skipped (uninstalled), ${report.summary.skippedUnsupported} skipped (unsupported standalone)`,
   ];
-  if (!report.passed && report.summary.passed === 0 && report.summary.failed === 0) {
-    lines.push(
-      report.summary.unverified > 0
-        ? `Reason: 0 agent CLIs fully verified (${report.summary.unverified} unverified — missing model/provider identity or host-side tool-blocking proof); failing closed rather than reporting a false-positive pass.`
-        : report.summary.skippedUnsupported > 0
+  if (!report.passed && report.summary.failed === 0) {
+    if (report.summary.unverified > 0) {
+      lines.push(
+        report.summary.passed === 0
+          ? `Reason: 0 agent CLIs fully verified (${report.summary.unverified} unverified — missing model/provider identity or host-side tool-blocking proof); failing closed rather than reporting a false-positive pass.`
+          : `Reason: ${report.summary.unverified} agent CLI(s) unverified (${report.summary.passed} passed, ${report.summary.unverified} unverified — missing model/provider identity or host-side tool-blocking proof); failing closed rather than reporting a false-positive pass.`,
+      );
+    } else if (report.summary.passed === 0) {
+      lines.push(
+        report.summary.skippedUnsupported > 0
           ? "Reason: 0 standalone-capable agent CLIs verified (targeted agents were uninstalled or do not support standalone out-of-process probes, e.g. codex/pi); failing closed rather than reporting a false-positive pass."
           : "Reason: 0 installed agent CLIs verified; failing closed rather than reporting a false-positive pass.",
-    );
+      );
+    }
   }
   lines.push("");
 

@@ -7,7 +7,7 @@
  * `history`, `metrics`, `eval`, `v2`, and `hook`.
  */
 
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -412,6 +412,41 @@ async function cmdIngest(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
     return 1;
   }
 
+  let explicitFilePath: string | null = null;
+  if (values.file !== undefined) {
+    if (!values.agent || !values.agent.trim()) {
+      writeErr(
+        io,
+        `Option --file requires --agent <id> (expected one of: ${AGENT_IDS.join(", ")}).\n`,
+      );
+      return 1;
+    }
+    if (!values.file.trim()) {
+      writeErr(io, "Option --file requires a non-empty file path.\n");
+      return 1;
+    }
+    const candidatePath = resolve(values.file);
+    if (!existsSync(candidatePath)) {
+      writeErr(io, `Transcript file not found: ${candidatePath}\n`);
+      return 1;
+    }
+    try {
+      const st = statSync(candidatePath);
+      if (!st.isFile()) {
+        writeErr(io, `Transcript path is not a regular file: ${candidatePath}\n`);
+        return 1;
+      }
+      accessSync(candidatePath, constants.R_OK);
+    } catch (err) {
+      writeErr(
+        io,
+        `Transcript file is not readable: ${candidatePath} (${err instanceof Error ? err.message : String(err)})\n`,
+      );
+      return 1;
+    }
+    explicitFilePath = candidatePath;
+  }
+
   const adapters = values.agent ? [registry.require(values.agent)] : registry.list();
   const [{ openTabDatabase, HistoryStore, PredictionStore }, { SoulStore, SoulCalibrator }] =
     await Promise.all([loadStorageModule(), loadSoulModule()]);
@@ -431,8 +466,8 @@ async function cmdIngest(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
 
     for (const adapter of adapters) {
       const files: string[] = [];
-      if (values.file) {
-        files.push(resolve(values.file));
+      if (explicitFilePath) {
+        files.push(explicitFilePath);
       } else if (adapter.discoverTranscripts) {
         const discovered = await adapter.discoverTranscripts({
           projectRoot: identity.projectRoot,

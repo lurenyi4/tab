@@ -179,7 +179,7 @@ Parse and index host transcripts into SQLite+FTS5 and run deterministic SOUL cal
 
 Options:
   --agent <id>   Restrict ingestion to a single agent (codex, pi, claude, antigravity)
-  --file <path>  Ingest a specific transcript file
+  --file <path>  Ingest a specific transcript file (requires --agent <id>)
   --cwd <dir>    Project directory for transcript discovery (default: current directory)
   --limit <n>    Maximum discovered transcripts per agent (default: 20)
   --json         Emit machine-readable JSON output

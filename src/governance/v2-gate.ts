@@ -1076,6 +1076,29 @@ export class V2GovernanceGate {
       const runCriticalSection = ():
         | { denied: V2GateDeniedDecision }
         | { denied: null; nextCount: number; previousProgressFingerprint: string | null } => {
+        // Re-check hierarchical disarmed scopes inside the BEGIN IMMEDIATE transaction
+        // to eliminate TOCTOU races with concurrent `tab v2 disarm` writes to SQLite `v2_state`.
+        const disarmCheckInTx = this.isDisarmed(
+          {
+            agent: request.agent,
+            sessionId: request.sessionId,
+            projectKey: request.projectKey,
+            projectRoot: request.projectRoot,
+          },
+          v2.disarmedScopes,
+          request.extraDisarmedScopes ?? [],
+        );
+        if (disarmCheckInTx.disarmed) {
+          return {
+            denied: deny(
+              "scope_disarmed",
+              disarmCheckInTx.reason ??
+                `Auto-injection disarmed for scope ${disarmCheckInTx.matchedScope ?? "*"}.`,
+              { matchedDisarmScope: disarmCheckInTx.matchedScope },
+            ),
+          };
+        }
+
         // Re-check sticky HUMAN_REQUIRED pause inside the BEGIN IMMEDIATE transaction
         // to eliminate TOCTOU races with concurrent workers persisting a pause.
         const activePauseInTx = this.getHumanRequiredPause(sessionKey);
@@ -1096,6 +1119,17 @@ export class V2GovernanceGate {
         }
 
         const sessionState = this.getOrCreateSessionState(sessionKey);
+
+        // Re-check stopHookActive inside the transaction in case a concurrent human turn or
+        // rollback reset consecutiveAutoTurns to 0 before BEGIN IMMEDIATE was acquired.
+        if (request.stopHookActive === true && sessionState.consecutiveAutoTurns <= 0) {
+          return {
+            denied: deny(
+              "stop_hook_active",
+              "Stop hook is already active with 0 tracked V2 auto-turns (prevents foreign recursive injection).",
+            ),
+          };
+        }
 
         // 8. Max consecutive auto turns cap (default 3)
         if (sessionState.consecutiveAutoTurns >= v2.maxConsecutiveAutoTurns) {
