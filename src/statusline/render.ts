@@ -4,6 +4,7 @@
  */
 
 import type { ClipboardWriteStatus } from "../core/index.ts";
+import { getStatuslineWord } from "../ux/status-words.ts";
 import {
   ansiWrap,
   displayWidth,
@@ -58,6 +59,8 @@ export interface StatuslineViewModel {
   pasteShortcut: string;
   pasteHint: string | null;
   statusBadge: string;
+  /** Plain-language summary (`end` copy) sourced from centralized `STATUS_WORDS`. */
+  statusSummary: string;
   stale: boolean;
   ageMs: number | null;
 }
@@ -125,6 +128,7 @@ export function resolveStatuslineViewModel(
     hostKvCacheHitRate !== null ? "host" : tabKvCacheHitRate !== null ? "tab" : "none";
 
   if (!snapshot) {
+    const idleWord = getStatuslineWord("idle");
     return {
       model,
       contextUsedPercentage,
@@ -140,7 +144,8 @@ export function resolveStatuslineViewModel(
       clipboardStatus: null,
       pasteShortcut,
       pasteHint: null,
-      statusBadge: "tab: idle",
+      statusBadge: idleWord.pill,
+      statusSummary: idleWord.end,
       stale: false,
       ageMs: null,
     };
@@ -154,6 +159,7 @@ export function resolveStatuslineViewModel(
     kvCacheHitRate !== null && ageMs !== null && !isStale ? formatFreshnessAge(ageMs) : null;
 
   if (isStale) {
+    const staleWord = getStatuslineWord("stale");
     return {
       model,
       contextUsedPercentage,
@@ -169,13 +175,15 @@ export function resolveStatuslineViewModel(
       clipboardStatus: snapshot.clipboard.status,
       pasteShortcut,
       pasteHint: null,
-      statusBadge: "tab: stale",
+      statusBadge: staleWord.pill,
+      statusSummary: staleWord.end,
       stale: true,
       ageMs,
     };
   }
 
   if (snapshot.decision === "HUMAN_REQUIRED") {
+    const humanWord = getStatuslineWord("human_required");
     return {
       model,
       contextUsedPercentage,
@@ -191,13 +199,15 @@ export function resolveStatuslineViewModel(
       clipboardStatus: snapshot.clipboard.status,
       pasteShortcut,
       pasteHint: null,
-      statusBadge: "tab: human input needed",
+      statusBadge: humanWord.pill,
+      statusSummary: humanWord.end,
       stale: false,
       ageMs,
     };
   }
 
   if (snapshot.decision === "ABSTAIN" || !snapshot.suggestion) {
+    const abstainedWord = getStatuslineWord("abstained");
     return {
       model,
       contextUsedPercentage,
@@ -213,7 +223,8 @@ export function resolveStatuslineViewModel(
       clipboardStatus: snapshot.clipboard.status,
       pasteShortcut,
       pasteHint: null,
-      statusBadge: "tab: idle",
+      statusBadge: abstainedWord.pill,
+      statusSummary: abstainedWord.end,
       stale: false,
       ageMs,
     };
@@ -221,6 +232,7 @@ export function resolveStatuslineViewModel(
 
   const sanitizedPreview = sanitizeStatuslineText(snapshot.suggestion);
   if (!sanitizedPreview) {
+    const abstainedWord = getStatuslineWord("abstained");
     return {
       model,
       contextUsedPercentage,
@@ -236,13 +248,15 @@ export function resolveStatuslineViewModel(
       clipboardStatus: snapshot.clipboard.status,
       pasteShortcut,
       pasteHint: null,
-      statusBadge: "tab: idle",
+      statusBadge: abstainedWord.pill,
+      statusSummary: abstainedWord.end,
       stale: false,
       ageMs,
     };
   }
 
   if (snapshot.deliveryStatus === "v2_injected") {
+    const v2Word = getStatuslineWord("v2_injected");
     return {
       model,
       contextUsedPercentage,
@@ -258,7 +272,8 @@ export function resolveStatuslineViewModel(
       clipboardStatus: snapshot.clipboard.status,
       pasteShortcut,
       pasteHint: null,
-      statusBadge: "v2 auto-sent",
+      statusBadge: v2Word.pill,
+      statusSummary: v2Word.end,
       stale: false,
       ageMs,
     };
@@ -276,7 +291,7 @@ export function resolveStatuslineViewModel(
   const clipboardReady = snapshotClaimsWritten && matchesActiveClipboard && ownershipConfirmedLive;
 
   if (clipboardReady) {
-    const pasteHint = `📋 copied — ${pasteShortcut} to paste`;
+    const readyWord = getStatuslineWord("clipboard_ready", { shortcut: pasteShortcut });
     return {
       model,
       contextUsedPercentage,
@@ -291,8 +306,9 @@ export function resolveStatuslineViewModel(
       clipboardReady: true,
       clipboardStatus: "written",
       pasteShortcut,
-      pasteHint,
-      statusBadge: pasteHint,
+      pasteHint: readyWord.pill,
+      statusBadge: readyWord.pill,
+      statusSummary: readyWord.end,
       stale: false,
       ageMs,
     };
@@ -308,6 +324,9 @@ export function resolveStatuslineViewModel(
       : effectiveClipboardStatus === "skipped_disabled"
         ? "clipboard_disabled"
         : "queued";
+  const nonClipWord = getStatuslineWord(nonClipState, {
+    clipboardStatus: effectiveClipboardStatus,
+  });
 
   return {
     model,
@@ -325,6 +344,7 @@ export function resolveStatuslineViewModel(
     pasteShortcut,
     pasteHint: null,
     statusBadge: formatHonestNonClipboardBadge(effectiveClipboardStatus),
+    statusSummary: nonClipWord.end,
     stale: false,
     ageMs,
   };
@@ -435,13 +455,14 @@ export function renderStatuslineText(
 
   // Tier 3: Narrow terminal — keep KV cache hit % and truthful paste hint intact,
   // truncating or dropping preview so the paste hint is NEVER clipped off-screen.
-  const compactBadgePlain = vm.clipboardReady
-    ? `📋 ${vm.pasteShortcut}`
-    : vm.state === "clipboard_failed"
-      ? "⚠ clip failed"
-      : vm.state === "clipboard_disabled"
-        ? "clip off"
-        : badgePlain;
+  const compactWord = getStatuslineWord(vm.state, {
+    shortcut: vm.pasteShortcut,
+    clipboardStatus: vm.clipboardStatus,
+  });
+  const compactBadgePlain =
+    vm.clipboardReady || vm.state === "clipboard_failed" || vm.state === "clipboard_disabled"
+      ? compactWord.compactPill
+      : badgePlain;
   const compactBadgeStyled = ansiWrap(compactBadgePlain, badgeColor, color);
   const compactBadgeWidth = displayWidth(compactBadgePlain);
 

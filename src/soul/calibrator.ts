@@ -1122,6 +1122,11 @@ export class SoulCalibrator {
         if (allPresent) continue;
       }
 
+      // Skip declined candidate until genuinely new evidence arrives
+      if (this.soulStore.isCandidateDeclined(tpl.id, evidence)) {
+        continue;
+      }
+
       const proposal: ProposeSoulRuleInput = {
         id: tpl.id,
         section: tpl.section,
@@ -1186,6 +1191,11 @@ export class SoulCalibrator {
             existingKeys.has(`${e.agent}:${e.sessionId}#${e.messageIndex}`),
           );
           if (allPresent) continue;
+        }
+
+        // Skip declined candidate until genuinely new evidence arrives
+        if (this.soulStore.isCandidateDeclined(ruleId, evidence)) {
+          continue;
         }
 
         const proposal: ProposeSoulRuleInput = {
