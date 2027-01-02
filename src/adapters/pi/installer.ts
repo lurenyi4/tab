@@ -10,14 +10,15 @@
  *   while preserving all sibling extensions and unrelated settings.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeFileAtomic } from "../../core/index.ts";
 import type { HookFileChange, HookInstallOptions, HookInstallPlan } from "../types.ts";
 
 export const PI_EXTENSION_SPECIFIER = "tab-intent/pi-extension" as const;
+const TAB_PACKAGE_NAME = "tab-intent";
 
 export interface PiInstallerEnv {
   piAgentDir?: string;
@@ -85,17 +86,110 @@ export function resolveDefaultPiExtensionEntry(installerEnv: PiInstallerEnv = {}
   return PI_EXTENSION_SPECIFIER;
 }
 
+function canonicalizePath(filePath: string): string {
+  const resolved = resolve(filePath);
+  let target = resolved;
+  try {
+    if (existsSync(resolved)) {
+      target = realpathSync(resolved);
+    }
+  } catch {
+    // Keep resolved path when realpath fails
+  }
+  const normalized = target.replace(/\\/g, "/");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function getKnownTabExtensionCanonicalPaths(installerEnv: PiInstallerEnv = {}): Set<string> {
+  const paths = new Set<string>();
+  const explicit = installerEnv.extensionEntry?.trim();
+  if (explicit && (isAbsolute(explicit) || explicit.startsWith("."))) {
+    paths.add(canonicalizePath(explicit));
+  }
+  try {
+    const currentFile = fileURLToPath(import.meta.url);
+    const currentDir = dirname(currentFile);
+    paths.add(canonicalizePath(join(currentDir, "extension.js")));
+    paths.add(canonicalizePath(join(currentDir, "extension.ts")));
+    paths.add(canonicalizePath(resolve(currentDir, "../../../dist/adapters/pi/extension.js")));
+    paths.add(canonicalizePath(resolve(currentDir, "../../../src/adapters/pi/extension.ts")));
+  } catch {
+    // Best-effort discovery from module URL
+  }
+  return paths;
+}
+
+function isOwnedByTabPackageJson(entryPath: string): boolean {
+  let dir = dirname(resolve(entryPath));
+  for (let depth = 0; depth < 5; depth++) {
+    const pkgPath = join(dir, "package.json");
+    if (existsSync(pkgPath)) {
+      try {
+        const parsed: unknown = JSON.parse(readFileSync(pkgPath, "utf8"));
+        if (isRecord(parsed) && parsed.name === TAB_PACKAGE_NAME) {
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return false;
+}
+
 /** Identify whether a Pi `extensions` or `packages` entry belongs to `tab-intent`. */
-export function isTabOwnedPiExtensionEntry(entry: unknown): boolean {
+export function isTabOwnedPiExtensionEntry(
+  entry: unknown,
+  installerEnv: PiInstallerEnv = {},
+): boolean {
   if (typeof entry !== "string") return false;
-  const normalized = entry.replace(/\\/g, "/");
-  return (
+  const trimmed = entry.trim();
+  if (!trimmed) return false;
+  const normalized = trimmed.replace(/\\/g, "/");
+
+  if (
     normalized === PI_EXTENSION_SPECIFIER ||
-    normalized === "npm:tab-intent" ||
-    normalized.startsWith("npm:tab-intent@") ||
+    normalized === `npm:${TAB_PACKAGE_NAME}` ||
+    normalized.startsWith(`npm:${TAB_PACKAGE_NAME}@`)
+  ) {
+    return true;
+  }
+
+  const explicit = installerEnv.extensionEntry?.trim();
+  if (explicit && normalized === explicit.replace(/\\/g, "/")) {
+    return true;
+  }
+
+  const looksLikePath =
+    isAbsolute(trimmed) ||
+    trimmed.startsWith("./") ||
+    trimmed.startsWith("../") ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed);
+  if (!looksLikePath) {
+    return false;
+  }
+
+  const canonicalEntry = canonicalizePath(trimmed);
+  const knownPaths = getKnownTabExtensionCanonicalPaths(installerEnv);
+  if (knownPaths.has(canonicalEntry)) {
+    return true;
+  }
+
+  // Only match other installed copies of tab-intent if their owning package.json
+  // explicitly declares `"name": "tab-intent"` (never match third-party extensions
+  // that merely happen to share a `/adapters/pi/extension.{js,ts}` suffix).
+  if (
     normalized.endsWith("/adapters/pi/extension.js") ||
     normalized.endsWith("/adapters/pi/extension.ts")
-  );
+  ) {
+    return isOwnedByTabPackageJson(trimmed);
+  }
+
+  return false;
 }
 
 function readExistingSettings(filePath: string): {
@@ -114,15 +208,18 @@ function readExistingSettings(filePath: string): {
   return { existed: true, data: { ...parsed }, rawText };
 }
 
-export function hasPiTabExtension(filePath: string): boolean {
+export function hasPiTabExtension(
+  filePath: string,
+  installerEnv: PiInstallerEnv = {},
+): boolean {
   if (!existsSync(filePath)) return false;
   try {
     const { data } = readExistingSettings(filePath);
     const extensions = Array.isArray(data.extensions) ? data.extensions : [];
     const packages = Array.isArray(data.packages) ? data.packages : [];
     return (
-      extensions.some((entry) => isTabOwnedPiExtensionEntry(entry)) ||
-      packages.some((entry) => isTabOwnedPiExtensionEntry(entry))
+      extensions.some((entry) => isTabOwnedPiExtensionEntry(entry, installerEnv)) ||
+      packages.some((entry) => isTabOwnedPiExtensionEntry(entry, installerEnv))
     );
   } catch {
     return false;
@@ -141,7 +238,7 @@ export async function planPiInstall(
     ? data.extensions.filter((e): e is string => typeof e === "string")
     : [];
   const preservedExtensions = existingExtensions.filter(
-    (entry) => !isTabOwnedPiExtensionEntry(entry),
+    (entry) => !isTabOwnedPiExtensionEntry(entry, installerEnv),
   );
   preservedExtensions.push(targetEntry);
 
@@ -243,14 +340,14 @@ export async function planPiUninstall(
   const hasExtensions = Array.isArray(data.extensions);
   const existingExtensions = hasExtensions ? (data.extensions as unknown[]) : [];
   const keptExtensions = existingExtensions.filter(
-    (entry) => !isTabOwnedPiExtensionEntry(entry),
+    (entry) => !isTabOwnedPiExtensionEntry(entry, installerEnv),
   );
   const removedExtensions = existingExtensions.length - keptExtensions.length;
 
   const hasPackages = Array.isArray(data.packages);
   const existingPackages = hasPackages ? (data.packages as unknown[]) : [];
   const keptPackages = existingPackages.filter(
-    (entry) => !isTabOwnedPiExtensionEntry(entry),
+    (entry) => !isTabOwnedPiExtensionEntry(entry, installerEnv),
   );
   const removedPackages = existingPackages.length - keptPackages.length;
 

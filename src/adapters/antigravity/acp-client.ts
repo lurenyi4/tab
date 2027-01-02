@@ -260,11 +260,22 @@ export function buildAntigravityCacheMetrics(
   prefixConsistent = true,
   overrideReason?: string,
 ): CacheMetrics {
-  if (!usage || usage.cachedReadTokens === null) {
+  if (
+    !usage ||
+    usage.cachedReadTokens === null ||
+    !Number.isFinite(usage.cachedReadTokens) ||
+    usage.cachedReadTokens < 0
+  ) {
     return {
       status: "unverified",
       prefixConsistent,
-      inputTokens: usage?.inputTokens ?? null,
+      inputTokens:
+        usage?.inputTokens !== null &&
+        usage?.inputTokens !== undefined &&
+        Number.isFinite(usage.inputTokens) &&
+        usage.inputTokens >= 0
+          ? usage.inputTokens
+          : null,
       cachedInputTokens: null,
       cacheCreationInputTokens: usage?.cachedWriteTokens ?? null,
       outputTokens: usage?.outputTokens ?? null,
@@ -279,12 +290,24 @@ export function buildAntigravityCacheMetrics(
 
   const cached = usage.cachedReadTokens;
   const rawInput = usage.inputTokens;
-  const totalInput =
-    rawInput !== null
-      ? rawInput >= cached
-        ? rawInput
-        : rawInput + cached
-      : cached;
+  if (rawInput === null || !Number.isFinite(rawInput) || rawInput < 0) {
+    return {
+      status: "unverified",
+      prefixConsistent,
+      inputTokens: null,
+      cachedInputTokens: cached,
+      cacheCreationInputTokens: usage.cachedWriteTokens,
+      outputTokens: usage.outputTokens,
+      hitRate: null,
+      latencyMs,
+      extraCostUsd: null,
+      reason:
+        overrideReason ??
+        "ACP server omitted inputTokens; cannot verify KV-Cache hit rate without total input tokens.",
+    };
+  }
+
+  const totalInput = rawInput >= cached ? rawInput : rawInput + cached;
   const uncachedInput = Math.max(0, totalInput - cached);
   const hitRate = totalInput > 0 ? Math.min(1, cached / totalInput) : null;
 
@@ -679,10 +702,8 @@ export async function runAgyAcpForkPrediction(
           asFiniteNumber(update.limit) ??
           asFiniteNumber(update.maxTokens);
         if (size !== null && size > 0) observedUsageUpdateSizeTokens = size;
-        const cumUsage = parseUsageObject(update.cumulativeUsage);
-        if (cumUsage && !latestTokenUsage) {
-          latestTokenUsage = cumUsage;
-        }
+        // Do NOT fall back to `update.cumulativeUsage` as per-turn `latestTokenUsage`:
+        // cumulative session usage is not same-turn cache telemetry.
       }
     },
   });
@@ -850,8 +871,7 @@ export async function runAgyAcpForkPrediction(
           ...(resolvedUsageModel ? { model: resolvedUsageModel } : {}),
         }
       : null;
-    const effectiveModel =
-      resolvedUsageModel ?? modelCheck.reportedModel ?? params.expectedModel;
+    const effectiveModel = resolvedUsageModel ?? modelCheck.reportedModel;
 
     // Re-audit BOTH `latestTokenUsage.model` and `promptUsage.model` against `expectedModel`
     // so a `PromptResponse.usage` without `model` can never mask a `token_usage` model mismatch.
@@ -924,6 +944,7 @@ export async function runAgyAcpForkPrediction(
       toolCallBlocked: false,
       stale: false,
       ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(params.expectedModel ? { configuredModel: params.expectedModel } : {}),
       responseId: forkedSessionId,
       cacheMetrics,
       ...(observedContextWindow ? { contextWindow: observedContextWindow } : {}),

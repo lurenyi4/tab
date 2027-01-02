@@ -23,9 +23,11 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import {
   deriveProjectIdentity,
+  readJsonlFromByteOffset,
   scanJsonlHeadLines,
   scanJsonlTailRecords,
   sha256,
+  type ProjectIdentity,
   type VisibleTurn,
 } from "../../core/index.ts";
 import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
@@ -344,7 +346,8 @@ export function parseClaudeTranscriptContent(
 
   // Locate latest `compact_boundary` system marker & extract metadata + deduplicated usage.
   let sessionId = fallbackSessionId;
-  let cwd: string | undefined;
+  const inheritedCwd = asNonEmptyString(options.inheritedCwd);
+  let cwd: string | undefined = inheritedCwd;
   let model: string | undefined;
   let lastRecordId: string | undefined;
   let lastPromptId: string | undefined;
@@ -397,12 +400,32 @@ export function parseClaudeTranscriptContent(
   const allVisibleTurns: Array<{ turn: VisibleTurn; recordOrderIndex: number; replyId?: string }> =
     [];
   const seenPromptIds = new Set<string>();
+  const projectCache = new Map<string, ProjectIdentity>();
+  const resolveTurnProject = (
+    turnCwd: string | undefined,
+  ): Pick<VisibleTurn, "cwd" | "projectKey" | "projectRoot" | "projectUnattributed"> => {
+    if (!turnCwd) return { projectUnattributed: true };
+    let identity = projectCache.get(turnCwd);
+    if (!identity) {
+      identity = deriveProjectIdentity(turnCwd);
+      projectCache.set(turnCwd, identity);
+    }
+    return {
+      cwd: identity.cwd,
+      projectKey: identity.projectKey,
+      projectRoot: identity.projectRoot,
+    };
+  };
+  let runningCwd: string | undefined = inheritedCwd;
 
   for (let i = 0; i < dedupOrder.length; i++) {
     const entry = dedupOrder[i]!;
     const rec = entry.record;
     const timestamp = asNonEmptyString(rec.timestamp);
     const recUuid = asNonEmptyString(rec.uuid);
+    const recCwd = asNonEmptyString(rec.cwd);
+    if (recCwd) runningCwd = recCwd;
+    const turnProject = resolveTurnProject(recCwd ?? runningCwd);
 
     if (rec.type === "user") {
       if (rec.isMeta === true || rec.isSidechain === true) continue;
@@ -430,6 +453,7 @@ export function parseClaudeTranscriptContent(
           text,
           provenance: "human_direct",
           ...(timestamp ? { timestamp } : {}),
+          ...turnProject,
         },
       });
       continue;
@@ -484,6 +508,7 @@ export function parseClaudeTranscriptContent(
           provenance: "unknown",
           ...(timestamp ? { timestamp } : {}),
           ...(toolSummaries.length > 0 ? { toolSummaries } : {}),
+          ...turnProject,
         },
       });
     }
@@ -578,8 +603,20 @@ export async function parseClaudeTranscript(
 ): Promise<ClaudeTranscriptParseResult> {
   const absPath = resolve(transcriptPath);
   const fallbackSessionId = basename(absPath, ".jsonl");
+  if (options.fromByteOffset !== undefined && options.fromByteOffset > 0) {
+    const slice = await readJsonlFromByteOffset(absPath, options.fromByteOffset);
+    const parsed = parseClaudeTranscriptContent(slice.content, fallbackSessionId, options);
+    return {
+      ...parsed,
+      nextByteOffset: slice.nextByteOffset,
+    };
+  }
   const content = await readFile(absPath, "utf8");
-  return parseClaudeTranscriptContent(content, fallbackSessionId, options);
+  const parsed = parseClaudeTranscriptContent(content, fallbackSessionId, options);
+  return {
+    ...parsed,
+    nextByteOffset: Buffer.byteLength(content, "utf8"),
+  };
 }
 
 async function peekClaudeTranscriptCwd(filePath: string): Promise<string | null> {

@@ -20,6 +20,89 @@ export interface JsonlHeadScanOptions {
   maxBytes?: number;
 }
 
+export interface JsonlOffsetReadResult {
+  /** UTF-8 text of the bytes read starting from `startOffset`. */
+  content: string;
+  /** Actual byte offset where reading began (0 on truncation fallback or initial read). */
+  startOffset: number;
+  /** Byte offset immediately after the bytes read (used to advance `transcript_cursors`). */
+  nextByteOffset: number;
+  /** Total bytes read from disk during this call. */
+  bytesRead: number;
+  /** Current file size in bytes. */
+  fileSize: number;
+  /** True when `fromByteOffset > fileSize` (truncation/rotation) and reading fell back to byte 0. */
+  truncatedFallback: boolean;
+}
+
+/**
+ * Read only the newly appended bytes of a JSONL file starting at `fromByteOffset`
+ * using `fs.open` + positional `fh.read`, falling back to byte 0 if the file was
+ * truncated (`fromByteOffset > fileSize`).
+ */
+export async function readJsonlFromByteOffset(
+  filePath: string,
+  fromByteOffset = 0,
+): Promise<JsonlOffsetReadResult> {
+  const requestedOffset =
+    typeof fromByteOffset === "number" && Number.isFinite(fromByteOffset) && fromByteOffset > 0
+      ? Math.floor(fromByteOffset)
+      : 0;
+
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(filePath, "r");
+    const st = await fh.stat();
+    const fileSize = st.size;
+    const truncatedFallback = requestedOffset > fileSize;
+    const startOffset = truncatedFallback ? 0 : requestedOffset;
+
+    if (startOffset >= fileSize) {
+      return {
+        content: "",
+        startOffset,
+        nextByteOffset: fileSize,
+        bytesRead: 0,
+        fileSize,
+        truncatedFallback,
+      };
+    }
+
+    const totalToRead = fileSize - startOffset;
+    const chunks: Buffer[] = [];
+    let position = startOffset;
+    let totalRead = 0;
+
+    while (totalRead < totalToRead) {
+      const toRead = Math.min(DEFAULT_JSONL_HEAD_CHUNK_BYTES, totalToRead - totalRead);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await fh.read(buf, 0, toRead, position);
+      if (bytesRead <= 0) break;
+      chunks.push(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+      position += bytesRead;
+      totalRead += bytesRead;
+    }
+
+    const combined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalRead);
+    return {
+      content: combined.toString("utf8"),
+      startOffset,
+      nextByteOffset: startOffset + totalRead,
+      bytesRead: totalRead,
+      fileSize,
+      truncatedFallback,
+    };
+  } finally {
+    if (fh) {
+      try {
+        await fh.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+}
+
 /**
  * Scan non-empty trimmed lines from the beginning of a JSONL file using bounded
  * chunk reads. Invokes `onLine(trimmedLine)` for each complete non-empty line;

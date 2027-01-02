@@ -899,6 +899,9 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
           const nowIso = new Date().toISOString();
           recordStatuslineSnapshot(paths, {
             predictionId: item.predictionId,
+            ...(item.predictionSequence !== undefined
+              ? { predictionSequence: item.predictionSequence }
+              : {}),
             agent: item.agent,
             sessionId: item.sessionId,
             projectKey: item.projectKey,
@@ -936,6 +939,10 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
               status: "written",
               managerStatus: result.status,
               backend: result.backend,
+              ...(result.ownershipToken !== undefined || result.changeTokenAfter !== undefined
+                ? { token: result.ownershipToken ?? result.changeTokenAfter ?? null }
+                : {}),
+              ...(result.ownerPid !== undefined ? { ownerPid: result.ownerPid } : {}),
               writtenAt: nowIso,
             },
             stale: false,
@@ -1072,11 +1079,35 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
     const predictionStore = new PredictionStore(db);
     const metrics = predictionStore.computeEvaluationMetrics({ agent, projectKey });
     const cacheBreakdown = predictionStore.getCacheTelemetryBreakdown({ agent, projectKey });
+    const recentTelemetry = predictionStore
+      .getRecentCacheTelemetry({ agent, projectKey, limit: 100 })
+      .reverse();
+    const { classifyCacheSession, normalizeProviderCacheUsage } = await loadEvalModule();
+    const { report: cacheDiagnostics } = classifyCacheSession(
+      recentTelemetry.map((rec, idx) => {
+        const norm = normalizeProviderCacheUsage(rec);
+        return {
+          turnIndex: idx,
+          sessionId: rec.sessionId,
+          agent: rec.agent,
+          provider: rec.provider,
+          model: rec.model,
+          createdAt: rec.createdAt,
+          latencyMs: rec.latencyMs,
+          inputTokens: norm.inputTokens,
+          cachedInputTokens: norm.cachedInputTokens,
+          cacheCreationInputTokens: norm.cacheCreationInputTokens,
+          outputTokens: norm.outputTokens,
+          status: norm.status,
+        };
+      }),
+    );
 
     const payload = {
       filter: { agent: agent ?? "all", projectKey: projectKey ?? "all" },
       metrics,
       cacheBreakdown,
+      cacheDiagnostics,
     };
 
     if (values.json) {
@@ -1088,6 +1119,10 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
       metrics.verifiedCacheHitRate === null
         ? "unverified (no verified cache telemetry)"
         : `${(metrics.verifiedCacheHitRate * 100).toFixed(1)}% (n=${metrics.verifiedCacheSampleCount})`;
+    const causeSummary = Object.entries(cacheDiagnostics.primaryCauseCounts)
+      .sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))
+      .map(([k, v]) => `${k}=${v}`)
+      .join(", ");
 
     writeOut(
       io,
@@ -1101,6 +1136,7 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
         `  5. Overreach suggestion rate:    ${(metrics.overreachSuggestionRate * 100).toFixed(1)}%`,
         `  6. Verified KV-Cache hit rate:   ${hitRateStr}`,
         `     Telemetry breakdown: hit=${cacheBreakdown.verified_hit}, miss=${cacheBreakdown.verified_miss}, expired=${cacheBreakdown.expired_or_compacted}, unverified=${cacheBreakdown.unverified}`,
+        ...(causeSummary ? [`     Cache cause attribution: ${causeSummary}`] : []),
         `  7. Edit insights count:          ${metrics.editInsights.length}`,
         "",
       ].join("\n"),
@@ -1126,6 +1162,7 @@ async function cmdAccept(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
       agent: { type: "string" },
       cwd: { type: "string" },
       limit: { type: "string" },
+      session: { type: "string" },
       "min-hit-rate": { type: "string" },
       "min-prefix-ratio": { type: "string" },
       "require-verified": { type: "boolean", default: false },
@@ -1262,13 +1299,14 @@ async function cmdAccept(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
     return 1;
   }
   const limit = values.limit ? Math.max(1, Number.parseInt(values.limit, 10) || 50) : 50;
+  const sessionId = values.session?.trim() || undefined;
 
   const { openTabDatabase, PredictionStore } = await loadStorageModule();
   const db = openTabDatabase(paths.dbPath);
   try {
     const predictionStore = new PredictionStore(db);
     const records = predictionStore
-      .getRecentCacheTelemetry({ agent, projectKey, limit })
+      .getRecentCacheTelemetry({ agent, projectKey, sessionId, limit })
       .reverse();
     const report = runCacheAcceptanceHarness({
       mode: "live_telemetry",
@@ -1588,17 +1626,22 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
 
     if (action === "status") {
       const humanRequiredPauses = predictionStore.listHumanRequiredPauses();
+      const observedSuggestedSamples =
+        metrics.observedSuggestedCount ?? metrics.totalObserved;
       const status = {
         enabled: config.v2.enabled,
         maxConsecutiveAutoTurns: config.v2.maxConsecutiveAutoTurns,
         minContextRemainingRatio: config.v2.minContextRemainingRatio,
         v1Readiness: {
-          observedSamples: metrics.totalObserved,
+          observedSamples: observedSuggestedSamples,
+          totalObserved: metrics.totalObserved,
+          observedAbstained: metrics.observedAbstainedCount ?? 0,
+          observedHumanRequired: metrics.observedHumanRequiredCount ?? 0,
           requiredSamples: config.v2.minV1CalibrationSamples,
           observedAdoptionRate,
           requiredAdoptionRate: config.v2.minV1AdoptionRate,
           ready:
-            metrics.totalObserved >= config.v2.minV1CalibrationSamples &&
+            observedSuggestedSamples >= config.v2.minV1CalibrationSamples &&
             observedAdoptionRate >= config.v2.minV1AdoptionRate,
         },
         disarmedScopes: effectiveDisarmedScopes,
@@ -1694,11 +1737,13 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         return 1;
       }
 
-      const samplesReady = metrics.totalObserved >= config.v2.minV1CalibrationSamples;
+      const observedSuggestedSamples =
+        metrics.observedSuggestedCount ?? metrics.totalObserved;
+      const samplesReady = observedSuggestedSamples >= config.v2.minV1CalibrationSamples;
       const adoptionReady = observedAdoptionRate >= config.v2.minV1AdoptionRate;
 
       if ((!samplesReady || !adoptionReady) && !values.force) {
-        const msg = `Refusing to enable V2: V1 reliability gate not met (samples=${metrics.totalObserved}/${config.v2.minV1CalibrationSamples}, adoption=${observedAdoptionRate.toFixed(3)}/${config.v2.minV1AdoptionRate}). Pass --force --reason "..." to override explicitly.`;
+        const msg = `Refusing to enable V2: V1 reliability gate not met (suggestedSamples=${observedSuggestedSamples}/${config.v2.minV1CalibrationSamples}, adoption=${observedAdoptionRate.toFixed(3)}/${config.v2.minV1AdoptionRate}). Pass --force --reason "..." to override explicitly.`;
         if (values.json) {
           printJson(io, { enabled: false, error: "v1_reliability_gate_unmet", message: msg });
         } else {

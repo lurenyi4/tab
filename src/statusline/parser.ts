@@ -244,7 +244,7 @@ export function parseHostStatuslineStdin(rawStdin: string | undefined): HostStat
       contextUsedTokens = totalPromptTokens;
 
       const hitRate =
-        rawCacheRead !== undefined && totalPromptTokens > 0
+        rawInput !== undefined && rawCacheRead !== undefined && totalPromptTokens > 0
           ? cacheReadTokens / totalPromptTokens
           : null;
       cache = {

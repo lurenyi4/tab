@@ -29,6 +29,22 @@ import {
   type BuiltPredictionSuffix,
   type PrefixStabilityReport,
 } from "../predictor/prompt-builder.ts";
+import {
+  classifyCacheTurn,
+  type CacheMissClassification,
+  type CacheTurnObservation,
+} from "./prefixwise-classifier.ts";
+import {
+  createEphemeralSalt,
+  fingerprintPromptSections,
+  type PromptPrefixFingerprint,
+} from "./prefixwise-fingerprint.ts";
+import {
+  classifyCacheSession,
+  formatCacheDiagnosticsMarkdown,
+  type CacheSessionDiagnosticsReport,
+} from "./prefixwise-session.ts";
+import type { ProviderApiStyle } from "./prefixwise-specs.ts";
 
 export type CacheHarnessMode = "offline_deterministic" | "live_telemetry";
 
@@ -70,13 +86,29 @@ export interface CacheHarnessTurnReport {
     outputTokens: number | null;
     hitRate: number | null;
   };
+  /** 19-cause deterministic cache-miss / accounting classification for this turn. */
+  classification?: CacheMissClassification;
 }
 
 export interface LiveProviderUsageInput {
   /** Optional label or prediction/turn identifier. */
   id?: string;
+  /** Optional session identifier for per-session cold-creation grouping. */
+  sessionId?: string;
   agent?: string;
+  provider?: string;
   model?: string;
+  apiStyle?: ProviderApiStyle;
+  sentAt?: string;
+  completedAt?: string;
+  createdAt?: string;
+  latencyMs?: number | null;
+  generationDurationMs?: number | null;
+  ttlSeconds?: number | null;
+  extendedTtl?: boolean;
+  promptCacheKey?: string | null;
+  interrupted?: boolean;
+  fingerprint?: PromptPrefixFingerprint | null;
   /** Direct `tab` CacheMetrics payload. */
   cacheMetrics?: Partial<CacheMetrics>;
   /** Claude / Anthropic `usage` shape. */
@@ -142,6 +174,8 @@ export interface CacheAcceptanceReport {
     volatileViolationCount: number;
   };
   turns: CacheHarnessTurnReport[];
+  /** Aggregated 19-cause prefixwise cache-miss & accounting diagnostics. */
+  missDiagnostics?: CacheSessionDiagnosticsReport;
   failures: string[];
 }
 
@@ -381,7 +415,7 @@ export function normalizeProviderCacheUsage(payload: LiveProviderUsageInput): {
   cacheCreationInputTokens: number | null;
   outputTokens: number | null;
   hitRate: number | null;
-  prefixConsistent: boolean;
+  prefixConsistent: boolean | null;
 } {
   const cm = payload.cacheMetrics;
   const u = payload.usage;
@@ -419,15 +453,43 @@ export function normalizeProviderCacheUsage(payload: LiveProviderUsageInput): {
     u?.output ??
     null;
 
-  const explicitStatus = cm?.status ?? payload.status;
-  const prefixConsistent = cm?.prefixConsistent ?? payload.prefixConsistent ?? true;
+  const prefixConsistent: boolean | null =
+    typeof cm?.prefixConsistent === "boolean"
+      ? cm.prefixConsistent
+      : typeof payload.prefixConsistent === "boolean"
+        ? payload.prefixConsistent
+        : null;
 
-  if (
-    typeof cacheRead === "number" &&
-    Number.isFinite(cacheRead) &&
-    typeof rawInput === "number" &&
-    Number.isFinite(rawInput)
-  ) {
+  const validCacheRead =
+    typeof cacheRead === "number" && Number.isFinite(cacheRead) && cacheRead >= 0;
+  const validRawInput =
+    typeof rawInput === "number" && Number.isFinite(rawInput) && rawInput >= 0;
+  const validCacheCreate =
+    typeof cacheCreate === "number" && Number.isFinite(cacheCreate) && cacheCreate >= 0
+      ? cacheCreate
+      : 0;
+
+  const explicitStatus = cm?.status ?? payload.status;
+
+  if (explicitStatus === "unverified") {
+    return {
+      status: "unverified",
+      inputTokens: validRawInput ? rawInput : null,
+      cachedInputTokens: validCacheRead ? cacheRead : null,
+      cacheCreationInputTokens:
+        typeof cacheCreate === "number" && Number.isFinite(cacheCreate) && cacheCreate >= 0
+          ? cacheCreate
+          : null,
+      outputTokens:
+        typeof outputTokens === "number" && Number.isFinite(outputTokens) && outputTokens >= 0
+          ? outputTokens
+          : null,
+      hitRate: null,
+      prefixConsistent,
+    };
+  }
+
+  if (validCacheRead && validRawInput) {
     // Distinguish additive semantics (tab CacheMetrics / SQLite CacheTelemetryRecord where
     // `inputTokens` is uncached input per src/core/types.ts:88, plus Anthropic/Pi usage objects)
     // from inclusive provider usage objects (OpenAI/Codex/Antigravity where `inputTokens`
@@ -440,46 +502,48 @@ export function normalizeProviderCacheUsage(payload: LiveProviderUsageInput): {
       isTabCacheMetrics ||
       u?.cache_read_input_tokens !== undefined ||
       u?.cacheRead !== undefined ||
-      (typeof cacheCreate === "number" && cacheCreate > 0 && rawInput < cacheRead);
+      (validCacheCreate > 0 && rawInput < cacheRead);
     const totalInput = isAdditiveStyle
-      ? rawInput + cacheRead + (typeof cacheCreate === "number" ? cacheCreate : 0)
+      ? rawInput + cacheRead + validCacheCreate
       : Math.max(rawInput, cacheRead);
 
-    const computedHitRate =
-      typeof cm?.hitRate === "number"
-        ? cm.hitRate
-        : typeof payload.hitRate === "number"
-          ? payload.hitRate
-          : totalInput > 0
-            ? Number((cacheRead / totalInput).toFixed(4))
-            : 0;
+    if (totalInput > 0) {
+      const computedHitRate = Number(Math.min(1, cacheRead / totalInput).toFixed(4));
+      const status: CacheMetrics["status"] =
+        explicitStatus === "expired_or_compacted"
+          ? "expired_or_compacted"
+          : cacheRead > 0
+            ? "verified_hit"
+            : "verified_miss";
 
-    const status: CacheMetrics["status"] =
-      explicitStatus ?? (cacheRead > 0 ? "verified_hit" : "verified_miss");
-
-    return {
-      status,
-      inputTokens: totalInput,
-      cachedInputTokens: cacheRead,
-      cacheCreationInputTokens: typeof cacheCreate === "number" ? cacheCreate : 0,
-      outputTokens: typeof outputTokens === "number" ? outputTokens : null,
-      hitRate: computedHitRate,
-      prefixConsistent,
-    };
+      return {
+        status,
+        inputTokens: totalInput,
+        cachedInputTokens: cacheRead,
+        cacheCreationInputTokens: validCacheCreate,
+        outputTokens:
+          typeof outputTokens === "number" && Number.isFinite(outputTokens) && outputTokens >= 0
+            ? outputTokens
+            : null,
+        hitRate: computedHitRate,
+        prefixConsistent,
+      };
+    }
   }
 
   return {
-    status: explicitStatus ?? "unverified",
-    inputTokens: typeof rawInput === "number" ? rawInput : null,
-    cachedInputTokens: typeof cacheRead === "number" ? cacheRead : null,
-    cacheCreationInputTokens: typeof cacheCreate === "number" ? cacheCreate : null,
-    outputTokens: typeof outputTokens === "number" ? outputTokens : null,
-    hitRate:
-      typeof cm?.hitRate === "number"
-        ? cm.hitRate
-        : typeof payload.hitRate === "number"
-          ? payload.hitRate
-          : null,
+    status: explicitStatus === "expired_or_compacted" ? "expired_or_compacted" : "unverified",
+    inputTokens: validRawInput ? rawInput : null,
+    cachedInputTokens: validCacheRead ? cacheRead : null,
+    cacheCreationInputTokens:
+      typeof cacheCreate === "number" && Number.isFinite(cacheCreate) && cacheCreate >= 0
+        ? cacheCreate
+        : null,
+    outputTokens:
+      typeof outputTokens === "number" && Number.isFinite(outputTokens) && outputTokens >= 0
+        ? outputTokens
+        : null,
+    hitRate: null,
     prefixConsistent,
   };
 }
@@ -511,10 +575,41 @@ export function runCacheAcceptanceHarness(
     let totalUncachedInputTokens = 0;
     let warmHitRateSum = 0;
     let warmHitRateCount = 0;
-    let prefixInconsistentCount = 0;
+    let prefixVerifiedCount = 0;
+    let prefixConsistentCount = 0;
+    const sessionTurnCounts = new Map<string, number>();
+    const observations: CacheTurnObservation[] = [];
 
     for (let i = 0; i < payloads.length; i++) {
-      const norm = normalizeProviderCacheUsage(payloads[i]!);
+      const payload = payloads[i]!;
+      const sessionKey = payload.sessionId?.trim() || "__default__";
+      const turnIdxInSession = sessionTurnCounts.get(sessionKey) ?? 0;
+      sessionTurnCounts.set(sessionKey, turnIdxInSession + 1);
+
+      const norm = normalizeProviderCacheUsage(payload);
+      observations.push({
+        turnIndex: i,
+        sessionId: sessionKey,
+        agent: payload.agent,
+        provider: payload.provider,
+        model: payload.model,
+        apiStyle: payload.apiStyle,
+        sentAt: payload.sentAt,
+        completedAt: payload.completedAt,
+        createdAt: payload.createdAt,
+        latencyMs: payload.latencyMs ?? payload.cacheMetrics?.latencyMs ?? null,
+        generationDurationMs: payload.generationDurationMs ?? null,
+        ttlSeconds: payload.ttlSeconds ?? null,
+        extendedTtl: payload.extendedTtl,
+        promptCacheKey: payload.promptCacheKey ?? null,
+        inputTokens: norm.inputTokens,
+        cachedInputTokens: norm.cachedInputTokens,
+        cacheCreationInputTokens: norm.cacheCreationInputTokens,
+        outputTokens: norm.outputTokens,
+        status: norm.status,
+        interrupted: payload.interrupted,
+        fingerprint: payload.fingerprint ?? null,
+      });
       const isVerified = norm.status === "verified_hit" || norm.status === "verified_miss";
       if (isVerified) {
         verifiedSamples++;
@@ -526,8 +621,8 @@ export function runCacheAcceptanceHarness(
         totalCacheCreationTokens += create;
         totalUncachedInputTokens += uncached;
         if (typeof norm.hitRate === "number" && Number.isFinite(norm.hitRate)) {
-          // Treat turn 0 as cold cache-creation turn if cacheCreation > 0 and cacheRead === 0
-          const isColdCreation = i === 0 && read === 0 && create > 0;
+          // Treat turn 0 of each session as cold cache-creation turn if cacheCreation > 0 and cacheRead === 0
+          const isColdCreation = turnIdxInSession === 0 && read === 0 && create > 0;
           if (!isColdCreation) {
             warmHitRateSum += norm.hitRate;
             warmHitRateCount++;
@@ -537,8 +632,11 @@ export function runCacheAcceptanceHarness(
         unverifiedSamples++;
       }
 
-      if (!norm.prefixConsistent) {
-        prefixInconsistentCount++;
+      if (norm.prefixConsistent !== null) {
+        prefixVerifiedCount++;
+        if (norm.prefixConsistent) {
+          prefixConsistentCount++;
+        }
       }
 
       turns.push({
@@ -547,7 +645,8 @@ export function runCacheAcceptanceHarness(
         cacheablePrefixBytes: 0,
         totalPromptBytes: 0,
         sharedBytesWithPrev: null,
-        prefixByteMatchRatio: norm.prefixConsistent ? 1 : 0,
+        prefixByteMatchRatio:
+          norm.prefixConsistent === null ? null : norm.prefixConsistent ? 1 : 0,
         estimatedPrefixTokens: norm.cachedInputTokens ?? 0,
         estimatedTotalTokens: norm.inputTokens ?? 0,
         volatileViolations: [],
@@ -563,11 +662,16 @@ export function runCacheAcceptanceHarness(
       });
     }
 
+    const sessionDiag = classifyCacheSession(observations);
+    for (let i = 0; i < turns.length; i++) {
+      turns[i]!.classification = sessionDiag.perTurn[i];
+    }
+
     const warmCacheHitRate =
       warmHitRateCount > 0 ? Number((warmHitRateSum / warmHitRateCount).toFixed(4)) : null;
     const prefixRatio =
-      payloads.length > 0
-        ? Number(((payloads.length - prefixInconsistentCount) / payloads.length).toFixed(4))
+      prefixVerifiedCount > 0
+        ? Number((prefixConsistentCount / prefixVerifiedCount).toFixed(4))
         : null;
 
     if (thresholds.requireVerifiedTelemetry && verifiedSamples === 0) {
@@ -616,6 +720,7 @@ export function runCacheAcceptanceHarness(
         volatileViolationCount: 0,
       },
       turns,
+      missDiagnostics: sessionDiag.report,
       failures,
     };
   }
@@ -633,6 +738,8 @@ export function runCacheAcceptanceHarness(
   // Turn 0 populates cache (cache_creation); Turns 1..N read the exact byte-identical shared prefix!
   const HOST_BASE_CONTEXT_TOKENS = 1800;
   const turns: CacheHarnessTurnReport[] = [];
+  const offlineSalt = createEphemeralSalt();
+  const offlineObservations: CacheTurnObservation[] = [];
   let totalCacheReadTokens = 0;
   let totalCacheCreationTokens = 0;
   let totalUncachedInputTokens = 0;
@@ -693,6 +800,30 @@ export function runCacheAcceptanceHarness(
       warmHitRateCount++;
     }
 
+    const fp = fingerprintPromptSections(
+      {
+        system: [cur.prompt.slice(0, cur.prefixBoundaryOffset)],
+        messages: builtTurns.slice(0, i + 1).map((t) => ({
+          role: "user",
+          content: t.prompt.slice(t.prefixBoundaryOffset),
+        })),
+      },
+      { salt: offlineSalt },
+    );
+    offlineObservations.push({
+      turnIndex: i,
+      sessionId: "offline_deterministic",
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      inputTokens: totalInputTokens,
+      cachedInputTokens,
+      cacheCreationInputTokens,
+      outputTokens: 64,
+      prefixTokens: HOST_BASE_CONTEXT_TOKENS + estimatedPrefixTokens,
+      status,
+      fingerprint: fp,
+    });
+
     turns.push({
       turnIndex: i,
       cacheablePrefixHash: cur.cacheablePrefixHash,
@@ -713,6 +844,11 @@ export function runCacheAcceptanceHarness(
         hitRate,
       },
     });
+  }
+
+  const offlineDiag = classifyCacheSession(offlineObservations);
+  for (let i = 0; i < turns.length; i++) {
+    turns[i]!.classification = offlineDiag.perTurn[i];
   }
 
   const warmCacheHitRate =
@@ -759,8 +895,44 @@ export function runCacheAcceptanceHarness(
       soulPack: `${DEFAULT_HARNESS_SOUL_PACK}\nGeneratedAt: 2026-12-20T10:00:02.000Z`,
     });
     const poisonedCheck = verifyPrefixStability([poisonedA, poisonedB]);
+    const advSalt = createEphemeralSalt();
+    const fpA = fingerprintPromptSections(
+      { system: [poisonedA.prompt.slice(0, poisonedA.prefixBoundaryOffset)] },
+      { salt: advSalt },
+    );
+    const fpB = fingerprintPromptSections(
+      { system: [poisonedB.prompt.slice(0, poisonedB.prefixBoundaryOffset)] },
+      { salt: advSalt },
+    );
+    const advClassification = classifyCacheTurn(
+      {
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        inputTokens: 2000,
+        prefixTokens: 2000,
+        cachedInputTokens: 0,
+        cacheCreationInputTokens: 2000,
+        status: "verified_miss",
+        fingerprint: fpB,
+      },
+      {
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        inputTokens: 2000,
+        prefixTokens: 2000,
+        cachedInputTokens: 0,
+        cacheCreationInputTokens: 2000,
+        status: "verified_miss",
+        fingerprint: fpA,
+      },
+    );
+    const classifierCaughtVolatile =
+      advClassification.primary === "VOLATILE_SYSTEM" &&
+      advClassification.firstChanged !== null;
     adversarialDriftCaught =
-      !poisonedCheck.stable && poisonedCheck.volatileViolations.length === 2;
+      !poisonedCheck.stable &&
+      poisonedCheck.volatileViolations.length === 2 &&
+      classifierCaughtVolatile;
     if (!adversarialDriftCaught) {
       failures.push("Adversarial volatile-timestamp drift self-check failed to trigger.");
     }
@@ -792,6 +964,7 @@ export function runCacheAcceptanceHarness(
       volatileViolationCount,
     },
     turns,
+    missDiagnostics: offlineDiag.report,
     failures,
   };
 }
@@ -814,6 +987,10 @@ export function formatCacheAcceptanceMarkdown(report: CacheAcceptanceReport): st
     lines.push(
       `- **Adversarial Drift Detection:** ${report.adversarialDriftCaught ? "VERIFIED" : "FAILED"}`,
     );
+  }
+
+  if (report.missDiagnostics && report.missDiagnostics.turnsClassified > 0) {
+    lines.push("", formatCacheDiagnosticsMarkdown(report.missDiagnostics));
   }
 
   if (report.failures.length > 0) {

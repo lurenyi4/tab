@@ -348,6 +348,8 @@ export interface PiV2GateDecision {
   reason?: string;
   /** True when V2 evaluation already ran a branch prediction (and any fallback V1 delivery) for this leaf. */
   evaluated?: boolean;
+  /** Optional rollback callback invoked if `agent_before_settle` cancels an approved V2 injection before returning. */
+  rollback?: (reason?: string) => void | Promise<void>;
 }
 
 export interface TabPiExtensionDeps {
@@ -660,6 +662,50 @@ export function isPiLivePredictionHandle(value: unknown): value is PiLivePredict
   );
 }
 
+function normalizePiModelId(modelId: string): string {
+  let value = modelId.trim().toLowerCase();
+  const slashIdx = value.lastIndexOf("/");
+  if (slashIdx >= 0 && slashIdx < value.length - 1) {
+    value = value.slice(slashIdx + 1);
+  }
+  value = value.replace(/(?::|-)latest$/, "");
+  return value;
+}
+
+function stripDateSnapshotSuffix(normalizedModelId: string): string {
+  return normalizedModelId.replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/, "");
+}
+
+/**
+ * Verify that the model ID reported by the Pi provider response is identical to
+ * (or a canonical undated/dated alias of) the main session's active model ID.
+ */
+export function isCompatiblePiModelIdentity(expectedModel: string, actualModel: string): boolean {
+  const exp = normalizePiModelId(expectedModel);
+  const act = normalizePiModelId(actualModel);
+  if (!exp || !act) return true;
+  if (exp === act) return true;
+  const expBase = stripDateSnapshotSuffix(exp);
+  const actBase = stripDateSnapshotSuffix(act);
+  if (expBase === actBase && (exp === expBase || act === actBase)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Verify that the provider reported by the Pi response matches the main session's provider.
+ */
+export function isCompatiblePiProviderIdentity(
+  expectedProvider: string,
+  actualProvider: string,
+): boolean {
+  const exp = expectedProvider.trim().toLowerCase();
+  const act = actualProvider.trim().toLowerCase();
+  if (!exp || !act) return true;
+  return exp === act;
+}
+
 function appendAssistantIfMissing(
   base: PiAgentMessage[],
   assistant: PiAssistantMessage | null,
@@ -807,6 +853,44 @@ export async function runPiInProcessBranchPrediction(
       };
     }
 
+    // Same-model & same-provider identity verification (fail-closed if provider
+    // or extension silently routed the prediction to a different model/provider).
+    const reportedModel = assistantMsg.responseModel?.trim() || assistantMsg.model?.trim();
+    const reportedProvider = assistantMsg.provider?.trim();
+    const modelMismatch =
+      reportedModel !== undefined &&
+      reportedModel.length > 0 &&
+      !isCompatiblePiModelIdentity(baseModelId, reportedModel);
+    const providerMismatch =
+      reportedProvider !== undefined &&
+      reportedProvider.length > 0 &&
+      !isCompatiblePiProviderIdentity(baseProvider, reportedProvider);
+    if (modelMismatch || providerMismatch) {
+      const mismatchParts: string[] = [];
+      if (modelMismatch) {
+        mismatchParts.push(`model expected ${baseModelId} got ${reportedModel}`);
+      }
+      if (providerMismatch) {
+        mismatchParts.push(`provider expected ${baseProvider} got ${reportedProvider}`);
+      }
+      const mismatchDetail = `pi_response_model_mismatch: ${mismatchParts.join("; ")}`;
+      return {
+        rawText: null,
+        toolCallBlocked: false,
+        stale: false,
+        model: reportedModel ?? model.id,
+        provider: reportedProvider ?? model.provider,
+        responseId: assistantMsg.responseId,
+        cacheMetrics: buildPiCacheMetrics(
+          assistantMsg.usage,
+          latencyMs,
+          false,
+          mismatchDetail,
+        ),
+        error: `Pi prediction response violated same-model invariant (${mismatchParts.join("; ")})`,
+      };
+    }
+
     if (handle.recordUsageInPi && assistantMsg.usage && handle.pi.appendUsage) {
       handle.pi.appendUsage({
         kind: "tab_prediction",
@@ -839,8 +923,12 @@ export async function runPiInProcessBranchPrediction(
         rawText: null,
         toolCallBlocked: false,
         stale: true,
-        model: assistantMsg.responseModel ?? assistantMsg.model ?? model.id,
-        provider: assistantMsg.provider ?? model.provider,
+        ...(assistantMsg.responseModel ?? assistantMsg.model
+          ? { model: assistantMsg.responseModel ?? assistantMsg.model }
+          : {}),
+        ...(assistantMsg.provider ? { provider: assistantMsg.provider } : {}),
+        configuredModel: model.id,
+        configuredProvider: model.provider,
         responseId: assistantMsg.responseId,
         cacheMetrics: buildPiCacheMetrics(
           assistantMsg.usage,
@@ -856,8 +944,12 @@ export async function runPiInProcessBranchPrediction(
         rawText: null,
         toolCallBlocked: false,
         stale: false,
-        model: assistantMsg.responseModel ?? assistantMsg.model ?? model.id,
-        provider: assistantMsg.provider ?? model.provider,
+        ...(assistantMsg.responseModel ?? assistantMsg.model
+          ? { model: assistantMsg.responseModel ?? assistantMsg.model }
+          : {}),
+        ...(assistantMsg.provider ? { provider: assistantMsg.provider } : {}),
+        configuredModel: model.id,
+        configuredProvider: model.provider,
         responseId: assistantMsg.responseId,
         cacheMetrics: buildPiCacheMetrics(
           assistantMsg.usage,
@@ -874,8 +966,12 @@ export async function runPiInProcessBranchPrediction(
       rawText: text.length > 0 ? text : null,
       toolCallBlocked: false,
       stale: false,
-      model: assistantMsg.responseModel ?? assistantMsg.model ?? model.id,
-      provider: assistantMsg.provider ?? model.provider,
+      ...(assistantMsg.responseModel ?? assistantMsg.model
+        ? { model: assistantMsg.responseModel ?? assistantMsg.model }
+        : {}),
+      ...(assistantMsg.provider ? { provider: assistantMsg.provider } : {}),
+      configuredModel: model.id,
+      configuredProvider: model.provider,
       responseId: assistantMsg.responseId,
       cacheMetrics: buildPiCacheMetrics(
         assistantMsg.usage,
@@ -895,8 +991,8 @@ export async function runPiInProcessBranchPrediction(
       rawText: null,
       toolCallBlocked: false,
       stale: isAborted,
-      model: model.id,
-      provider: model.provider,
+      configuredModel: model.id,
+      configuredProvider: model.provider,
       cacheMetrics: buildPiCacheMetrics(
         undefined,
         latencyMs,
@@ -1275,6 +1371,9 @@ export default function tabPiExtension(
     try {
       const decision = await activeV2Gate(rawEvent, ctx, handle);
       if (mutationController.signal.aborted) {
+        if (decision.approved) {
+          await decision.rollback?.("session_mutated");
+        }
         return undefined;
       }
       if (handle.baseLeafId && (decision.evaluated === true || decision.approved === true)) {
@@ -1282,6 +1381,52 @@ export default function tabPiExtension(
       }
       if (!decision.approved || !decision.prompt || !decision.prompt.trim()) {
         return undefined;
+      }
+      // Late-binding pre-commit re-check immediately before returning continuation entries.
+      const cancelWithRollback = async (reason: string): Promise<undefined> => {
+        try {
+          await decision.rollback?.(reason);
+        } catch {
+          // Best-effort rollback on fail-open exit
+        }
+        return undefined;
+      };
+      if (mutationController.signal.aborted) {
+        return await cancelWithRollback("session_mutated");
+      }
+      const currentLeafId = ctx.sessionManager.getLeafId();
+      if (handle.baseLeafId !== null && currentLeafId !== handle.baseLeafId) {
+        return await cancelWithRollback("session_mutated");
+      }
+      if (typeof ctx.isIdle === "function" && !ctx.isIdle()) {
+        return await cancelWithRollback("host_not_idle");
+      }
+      try {
+        const env = runtimeDeps.env ?? process.env;
+        const { existsSync } = await import("node:fs");
+        const { deriveProjectIdentity, loadConfig, resolveTabPaths } = await import(
+          "../../core/index.ts"
+        );
+        const paths = resolveTabPaths(undefined, env);
+        if (existsSync(paths.configPath)) {
+          const freshCfg = loadConfig(paths);
+          if (!freshCfg.enabled || !freshCfg.v2.enabled) {
+            return await cancelWithRollback("v2_disabled");
+          }
+          const { evaluateDisarmScopes } = await import("../../governance/index.ts");
+          const identity = deriveProjectIdentity(ctx.cwd || ctx.sessionManager.getCwd());
+          const disarmCheck = evaluateDisarmScopes(freshCfg.v2.disarmedScopes, {
+            agent: "pi",
+            sessionId: ctx.sessionManager.getSessionId(),
+            projectKey: identity.projectKey,
+            projectRoot: identity.projectRoot,
+          });
+          if (disarmCheck.disarmed) {
+            return await cancelWithRollback("scope_disarmed");
+          }
+        }
+      } catch {
+        return await cancelWithRollback("config_validation_error");
       }
       const existingEntries = Array.isArray(rawEvent.entries) ? rawEvent.entries : [];
       return {

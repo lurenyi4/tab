@@ -367,7 +367,7 @@ describe("prefix-cache discipline & accept:cache verification harness", () => {
         cacheMetrics: {
           status: "verified_hit",
           prefixConsistent: true,
-          inputTokens: 2000,
+          inputTokens: 300,
           cachedInputTokens: 1700,
           cacheCreationInputTokens: 0,
           outputTokens: 30,

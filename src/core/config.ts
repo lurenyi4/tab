@@ -49,6 +49,9 @@ export const DEFAULT_PREDICTION_CONFIG: Readonly<PredictionConfig> = Object.free
   soulMaxTokens: 2_000,
   historyTopK: 8,
   visibleTurnsLimit: 6,
+  budgetWindowMs: 3_600_000,
+  maxPredictionTokensPerWindow: 500_000,
+  maxPredictionCostUsdPerWindow: 5.0,
 });
 
 export const DEFAULT_V2_GOVERNANCE_CONFIG: Readonly<V2GovernanceConfig> = Object.freeze({
@@ -147,6 +150,88 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
   return Math.min(max, Math.max(min, value));
 }
 
+/**
+ * Strictly validate an untrusted config object's structure and explicit V2
+ * allowlists/disarm scopes. Returns a list of human-readable validation errors.
+ */
+export function validateConfigObject(raw: unknown): string[] {
+  const errors: string[] = [];
+  if (!isRecord(raw)) {
+    errors.push("Config root must be a JSON object.");
+    return errors;
+  }
+
+  if (raw.v2 !== undefined) {
+    if (!isRecord(raw.v2)) {
+      errors.push("v2 must be a JSON object.");
+      return errors;
+    }
+
+    const rawV2 = raw.v2;
+    const validAgents = new Set<string>(AGENT_IDS);
+
+    if (rawV2.allowedAgents !== undefined) {
+      if (!Array.isArray(rawV2.allowedAgents)) {
+        errors.push("v2.allowedAgents must be an array of valid agent IDs.");
+      } else {
+        for (let i = 0; i < rawV2.allowedAgents.length; i++) {
+          const item = rawV2.allowedAgents[i];
+          if (typeof item !== "string" || !validAgents.has(item)) {
+            errors.push(
+              `v2.allowedAgents[${i}] is invalid (${JSON.stringify(item)}); expected one of: ${AGENT_IDS.join(", ")}.`,
+            );
+          }
+        }
+      }
+    }
+
+    if (rawV2.allowedProjects !== undefined) {
+      if (!Array.isArray(rawV2.allowedProjects)) {
+        errors.push("v2.allowedProjects must be an array of non-empty project keys or paths.");
+      } else {
+        for (let i = 0; i < rawV2.allowedProjects.length; i++) {
+          const item = rawV2.allowedProjects[i];
+          if (typeof item !== "string" || item.trim().length === 0) {
+            errors.push(
+              `v2.allowedProjects[${i}] is invalid (${JSON.stringify(item)}); expected a non-empty string.`,
+            );
+          }
+        }
+      }
+    }
+
+    if (rawV2.disarmedScopes !== undefined) {
+      if (!Array.isArray(rawV2.disarmedScopes)) {
+        errors.push("v2.disarmedScopes must be an array of disarm scope objects.");
+      } else {
+        for (let i = 0; i < rawV2.disarmedScopes.length; i++) {
+          const item = rawV2.disarmedScopes[i];
+          if (!isRecord(item)) {
+            errors.push(`v2.disarmedScopes[${i}] must be an object.`);
+            continue;
+          }
+          if (typeof item.scope !== "string" || !item.scope.trim()) {
+            errors.push(`v2.disarmedScopes[${i}].scope must be a non-empty string.`);
+          }
+          if (typeof item.forbidden !== "boolean") {
+            errors.push(`v2.disarmedScopes[${i}].forbidden must be a boolean.`);
+          }
+          if (item.workKeys !== undefined) {
+            if (
+              !Array.isArray(item.workKeys) ||
+              item.workKeys.some((k) => typeof k !== "string" || k.length === 0)
+            ) {
+              errors.push(`v2.disarmedScopes[${i}].workKeys must be an array of non-empty strings.`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return errors;
+}
+
 function normalizeDisarmedScopes(raw: unknown): DisarmedScope[] {
   if (!Array.isArray(raw)) return [];
   const result: DisarmedScope[] = [];
@@ -183,11 +268,22 @@ function normalizeAgentList(raw: unknown): AgentId[] | undefined {
 
 /**
  * Normalize and validate an untrusted/partial config object against safe defaults.
- * V2 auto-continuation remains strictly `false` unless explicitly set to `true`.
+ * V2 auto-continuation remains strictly `false` unless explicitly set to `true`
+ * AND all explicit V2 allowlists/disarm scopes pass strict validation.
  */
 export function normalizeConfig(raw: unknown): TabConfig {
   const defaults = createDefaultConfig();
-  if (!isRecord(raw)) return defaults;
+  const validationErrors = validateConfigObject(raw);
+  if (!isRecord(raw)) {
+    return {
+      ...defaults,
+      v2: {
+        ...defaults.v2,
+        enabled: false,
+        configValidationErrors: validationErrors,
+      },
+    };
+  }
 
   const rawClip = isRecord(raw.clipboard) ? raw.clipboard : {};
   const rawPred = isRecord(raw.prediction) ? raw.prediction : {};
@@ -198,8 +294,10 @@ export function normalizeConfig(raw: unknown): TabConfig {
       ? rawClip.mode
       : defaults.clipboard.mode;
 
+  const hasValidationErrors = validationErrors.length > 0;
+
   const v2: V2GovernanceConfig = {
-    enabled: rawV2.enabled === true,
+    enabled: hasValidationErrors ? false : rawV2.enabled === true,
     maxConsecutiveAutoTurns: clampInt(
       rawV2.maxConsecutiveAutoTurns,
       defaults.v2.maxConsecutiveAutoTurns,
@@ -225,14 +323,15 @@ export function normalizeConfig(raw: unknown): TabConfig {
       1,
     ),
     disarmedScopes: normalizeDisarmedScopes(rawV2.disarmedScopes),
+    ...(hasValidationErrors ? { configValidationErrors: validationErrors } : {}),
   };
 
-  if (Array.isArray(rawV2.allowedProjects)) {
-    v2.allowedProjects = rawV2.allowedProjects.filter(
-      (p): p is string => typeof p === "string" && p.trim().length > 0,
-    );
+  if (!hasValidationErrors && Array.isArray(rawV2.allowedProjects)) {
+    v2.allowedProjects = rawV2.allowedProjects
+      .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+      .map((p) => p.trim());
   }
-  const allowedAgents = normalizeAgentList(rawV2.allowedAgents);
+  const allowedAgents = !hasValidationErrors ? normalizeAgentList(rawV2.allowedAgents) : undefined;
   if (allowedAgents !== undefined) {
     v2.allowedAgents = allowedAgents;
   }
@@ -296,6 +395,24 @@ export function normalizeConfig(raw: unknown): TabConfig {
         1,
         50,
       ),
+      budgetWindowMs: clampInt(
+        rawPred.budgetWindowMs,
+        defaults.prediction.budgetWindowMs ?? 3_600_000,
+        1_000,
+        86_400_000,
+      ),
+      maxPredictionTokensPerWindow: clampInt(
+        rawPred.maxPredictionTokensPerWindow,
+        defaults.prediction.maxPredictionTokensPerWindow ?? 500_000,
+        0,
+        100_000_000,
+      ),
+      maxPredictionCostUsdPerWindow: clampNumber(
+        rawPred.maxPredictionCostUsdPerWindow,
+        defaults.prediction.maxPredictionCostUsdPerWindow ?? 5.0,
+        0,
+        1_000,
+      ),
     },
     v2,
   };
@@ -339,8 +456,19 @@ export function loadConfig(paths: TabPaths = resolveTabPaths()): TabConfig {
 
   try {
     const parsed: unknown = JSON.parse(raw);
+    const errors = validateConfigObject(parsed);
+    if (errors.length > 0) {
+      throw new ConfigLoadError(
+        paths.configPath,
+        undefined,
+        `Invalid config at ${paths.configPath}: ${errors.join("; ")}`,
+      );
+    }
     return normalizeConfig(parsed);
   } catch (err) {
+    if (err instanceof ConfigLoadError) {
+      throw err;
+    }
     throw new ConfigLoadError(paths.configPath, err);
   }
 }

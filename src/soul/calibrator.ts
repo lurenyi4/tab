@@ -14,6 +14,7 @@
 
 import { randomUUID } from "node:crypto";
 import {
+  UNATTRIBUTED_PROJECT_KEY,
   classifyUserInputForLearning,
   isEligibleForPreferenceLearning,
   redactSecrets,
@@ -362,10 +363,16 @@ export class SoulCalibrator {
       };
     }
 
-    // Anti-self-pollution: check generated_digests BEFORE matching pending predictions
+    // Anti-self-pollution: check scoped generated_digests BEFORE matching pending predictions
     // so a V2 auto-injected prompt echoed into the transcript can NEVER pollute
-    // calibration as adopted_verbatim or reset V2 consecutive auto-turn counters.
-    const preDigestMatch = this.historyStore.lookupGeneratedDigest(redactedText);
+    // calibration as adopted_verbatim or reset V2 consecutive auto-turn counters,
+    // while never misclassifying a human typing a common phrase in another session/project.
+    const digestScope = {
+      agent: input.agent,
+      projectKey: input.projectKey,
+      sessionId: input.sessionId,
+    };
+    const preDigestMatch = this.historyStore.lookupGeneratedDigest(redactedText, digestScope);
     if (preDigestMatch.matched && preDigestMatch.kind === "v2_injected") {
       return {
         matchedPrediction: null,
@@ -424,8 +431,8 @@ export class SoulCalibrator {
         resolvedProvenance = "human_direct";
       }
     } else {
-      // Even without a pending prediction in this turn, check generated_digests ring buffer
-      const digestMatch = this.historyStore.lookupGeneratedDigest(redactedText);
+      // Even without a pending prediction in this turn, check scoped generated_digests ring buffer
+      const digestMatch = this.historyStore.lookupGeneratedDigest(redactedText, digestScope);
       if (digestMatch.matched) {
         resolvedProvenance =
           digestMatch.kind === "v2_injected" ? "ai_auto_injected" : "human_adopted_suggestion";
@@ -762,26 +769,44 @@ export class SoulCalibrator {
           { forbiddenTerms: this.forbiddenTerms },
         ).ok;
 
-      const scope: "global" | "project" = isProjectSpecific ? "project" : "global";
       const phraseHash = sha256(normalized).slice(0, 12);
-      const bucketKey =
-        scope === "project"
-          ? `delta:project:${ref.projectKey}:${phraseHash}`
-          : `delta:global:${phraseHash}`;
       const turnKey = `${ref.agent}:${ref.sessionId}:${sha256(rawTurnText.trim())}`;
       const refKey = `${ref.agent}:${ref.sessionId}#${ref.messageIndex}`;
+      const hasValidProjectKey =
+        Boolean(ref.projectKey) && ref.projectKey !== UNATTRIBUTED_PROJECT_KEY;
 
-      touchedBucketKeys.add(bucketKey);
-      candidateObservations.push({
-        kind: "delta",
-        bucketKey,
-        phrase,
-        scope,
-        projectKey: scope === "project" ? ref.projectKey : "",
-        ref,
-        refKey,
-        turnKey,
-      });
+      // Default ALL free-text edit-delta preferences to project scope (`scope = "project"`).
+      if (hasValidProjectKey) {
+        const projectBucketKey = `delta:project:${ref.projectKey}:${phraseHash}`;
+        touchedBucketKeys.add(projectBucketKey);
+        candidateObservations.push({
+          kind: "delta",
+          bucketKey: projectBucketKey,
+          phrase,
+          scope: "project",
+          projectKey: ref.projectKey,
+          ref,
+          refKey,
+          turnKey,
+        });
+      }
+
+      // Also track cross-project global candidate ONLY when phrase is non-project-specific;
+      // promotion to global SOUL.md is strictly gated on >= 2 distinct real projectKeys below.
+      if (!isProjectSpecific && hasValidProjectKey) {
+        const globalBucketKey = `delta:global:${phraseHash}`;
+        touchedBucketKeys.add(globalBucketKey);
+        candidateObservations.push({
+          kind: "delta",
+          bucketKey: globalBucketKey,
+          phrase,
+          scope: "global",
+          projectKey: "",
+          ref,
+          refKey,
+          turnKey,
+        });
+      }
     };
 
     // 1. Scan strictly eligible messages (`human_direct` and `human_edited_suggestion`)
@@ -1096,6 +1121,19 @@ export class SoulCalibrator {
       const action = `Incorporate "${cluster.phrase}" when predicting similar follow-up steps`;
 
       if (cluster.scope === "global") {
+        const distinctProjects = new Set(
+          evidence
+            .map((e) => e.projectKey)
+            .filter((pk): pk is string => Boolean(pk) && pk !== UNATTRIBUTED_PROJECT_KEY),
+        );
+        if (distinctProjects.size < 2) {
+          skippedBelowThreshold.push({
+            ruleId: cluster.bucketKey,
+            evidenceCount: distinctProjects.size,
+            required: 2,
+          });
+          continue;
+        }
         const ruleId = `rule_delta_${sha256(normalizePhraseForCluster(cluster.phrase)).slice(0, 10)}`;
         const existing = this.soulStore.getRule(ruleId);
         if (existing && existing.evidenceCount >= evidence.length) {

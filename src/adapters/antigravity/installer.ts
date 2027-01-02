@@ -163,21 +163,36 @@ function buildTabHookEntry(options: HookInstallOptions): Record<string, unknown>
 }
 
 /** Inspect an Antigravity `hooks.json` file for `tab-intent-predictor`'s Stop and PreToolUse hooks. */
+function isCatchAllAntigravityPreToolMatcher(matcher: unknown): boolean {
+  return matcher === undefined || matcher === "" || matcher === "*";
+}
+
 export function inspectAntigravityHooksFile(filePath: string): {
   exists: boolean;
   enabled: boolean;
+  explicitlyEnabled: boolean;
+  explicitlyDisabled: boolean;
   hasStopHook: boolean;
   hasPreToolGuard: boolean;
   parseError?: string;
 } {
   const loaded = readHooksObject(filePath);
   if (!loaded.exists) {
-    return { exists: false, enabled: false, hasStopHook: false, hasPreToolGuard: false };
+    return {
+      exists: false,
+      enabled: false,
+      explicitlyEnabled: false,
+      explicitlyDisabled: false,
+      hasStopHook: false,
+      hasPreToolGuard: false,
+    };
   }
   if (loaded.parseError) {
     return {
       exists: true,
       enabled: false,
+      explicitlyEnabled: false,
+      explicitlyDisabled: false,
       hasStopHook: false,
       hasPreToolGuard: false,
       parseError: loaded.parseError,
@@ -186,10 +201,19 @@ export function inspectAntigravityHooksFile(filePath: string): {
 
   const entry = loaded.data[ANTIGRAVITY_HOOK_KEY];
   if (!isRecord(entry)) {
-    return { exists: true, enabled: false, hasStopHook: false, hasPreToolGuard: false };
+    return {
+      exists: true,
+      enabled: false,
+      explicitlyEnabled: false,
+      explicitlyDisabled: false,
+      hasStopHook: false,
+      hasPreToolGuard: false,
+    };
   }
 
   const enabled = entry.enabled !== false;
+  const explicitlyEnabled = entry.enabled === true;
+  const explicitlyDisabled = entry.enabled === false;
   const stopList = Array.isArray(entry.Stop) ? entry.Stop : [];
   const hasStopHook = stopList.some(
     (h) => isRecord(h) && typeof h.command === "string" && h.command.includes("hook antigravity stop"),
@@ -199,6 +223,7 @@ export function inspectAntigravityHooksFile(filePath: string): {
   let hasPreToolGuard = false;
   for (const group of preToolGroups) {
     if (!isRecord(group) || !Array.isArray(group.hooks)) continue;
+    if (!isCatchAllAntigravityPreToolMatcher(group.matcher)) continue;
     if (
       group.hooks.some(
         (h) =>
@@ -212,7 +237,14 @@ export function inspectAntigravityHooksFile(filePath: string): {
     }
   }
 
-  return { exists: true, enabled, hasStopHook, hasPreToolGuard };
+  return {
+    exists: true,
+    enabled,
+    explicitlyEnabled,
+    explicitlyDisabled,
+    hasStopHook,
+    hasPreToolGuard,
+  };
 }
 
 function serializeJson(obj: Record<string, unknown>): string {

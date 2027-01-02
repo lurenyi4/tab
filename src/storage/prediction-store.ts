@@ -7,6 +7,9 @@
 import { randomUUID } from "node:crypto";
 import {
   redactSecrets,
+  sanitizeCalibrationRecord,
+  sanitizePredictionRecord,
+  sanitizeQueueItem,
   type AgentId,
   type CacheMetrics,
   type CacheVerificationStatus,
@@ -274,12 +277,9 @@ export class PredictionStore {
    * to prevent self-feedback poisoning.
    */
   savePrediction(record: PredictionRecord): void {
-    const safeSuggestion = record.suggestion ? redactSecrets(record.suggestion) : null;
-    const safeAlternates = record.alternates?.map((alt) => ({
-      ...alt,
-      text: redactSecrets(alt.text),
-      rationale: redactSecrets(alt.rationale),
-    }));
+    const safeRecord = sanitizePredictionRecord(record);
+    const safeSuggestion = safeRecord.suggestion;
+    const safeAlternates = safeRecord.alternates;
 
     this.db.transaction(() => {
       this.db.run(
@@ -291,32 +291,32 @@ export class PredictionStore {
           stale, delivery_status, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
-          record.id,
-          record.agent,
-          record.sessionId,
-          record.projectKey,
-          record.turnId ?? null,
-          record.baseFingerprint ?? null,
-          record.decision,
+          safeRecord.id,
+          safeRecord.agent,
+          safeRecord.sessionId,
+          safeRecord.projectKey,
+          safeRecord.turnId ?? null,
+          safeRecord.baseFingerprint ?? null,
+          safeRecord.decision,
           safeSuggestion,
-          record.suggestionSha256,
+          safeRecord.suggestionSha256,
           safeAlternates ? JSON.stringify(safeAlternates) : null,
-          record.kind,
-          record.confidence,
-          redactSecrets(record.reasoning),
-          record.category ?? null,
-          record.humanRequiredReason ?? null,
-          record.safetyGateTriggered ?? null,
-          record.model ?? null,
-          record.provider ?? null,
-          JSON.stringify(record.cacheMetrics),
-          record.stale ? 1 : 0,
-          record.deliveryStatus,
-          record.createdAt,
+          safeRecord.kind,
+          safeRecord.confidence,
+          safeRecord.reasoning,
+          safeRecord.category ?? null,
+          safeRecord.humanRequiredReason ?? null,
+          safeRecord.safetyGateTriggered ?? null,
+          safeRecord.model ?? null,
+          safeRecord.provider ?? null,
+          JSON.stringify(safeRecord.cacheMetrics),
+          safeRecord.stale ? 1 : 0,
+          safeRecord.deliveryStatus,
+          safeRecord.createdAt,
         ],
       );
 
-      const cm = record.cacheMetrics;
+      const cm = safeRecord.cacheMetrics;
       this.db.run(
         `INSERT INTO cache_telemetry (
           prediction_id, agent, session_id, project_key, model, provider,
@@ -342,12 +342,12 @@ export class PredictionStore {
           reason = excluded.reason,
           created_at = excluded.created_at`,
         [
-          record.id,
-          record.agent,
-          record.sessionId,
-          record.projectKey,
-          record.model ?? null,
-          record.provider ?? null,
+          safeRecord.id,
+          safeRecord.agent,
+          safeRecord.sessionId,
+          safeRecord.projectKey,
+          safeRecord.model ?? null,
+          safeRecord.provider ?? null,
           cm.status,
           cm.prefixConsistent ? 1 : 0,
           cm.inputTokens,
@@ -358,24 +358,28 @@ export class PredictionStore {
           cm.latencyMs,
           cm.extraCostUsd,
           cm.reason ?? null,
-          record.createdAt,
+          safeRecord.createdAt,
         ],
       );
 
       if (safeSuggestion) {
-        const digestKind = record.deliveryStatus === "v2_injected" ? "v2_injected" : "suggestion";
+        const digestKind = safeRecord.deliveryStatus === "v2_injected" ? "v2_injected" : "suggestion";
         this.history.recordGeneratedDigest(safeSuggestion, digestKind, {
-          predictionId: record.id,
-          agent: record.agent,
-          sessionId: record.sessionId,
+          predictionId: safeRecord.id,
+          agent: safeRecord.agent,
+          projectKey: safeRecord.projectKey,
+          sessionId: safeRecord.sessionId,
+          turnId: safeRecord.turnId,
         });
       }
       if (safeAlternates) {
         for (const alt of safeAlternates) {
           this.history.recordGeneratedDigest(alt.text, "alternate", {
-            predictionId: record.id,
-            agent: record.agent,
-            sessionId: record.sessionId,
+            predictionId: safeRecord.id,
+            agent: safeRecord.agent,
+            projectKey: safeRecord.projectKey,
+            sessionId: safeRecord.sessionId,
+            turnId: safeRecord.turnId,
           });
         }
       }
@@ -418,6 +422,30 @@ export class PredictionStore {
    * `p.created_at` against `turnTimestamp` so slight clock skew between host
    * transcript timestamps and prediction persistence never drops valid matches.
    */
+  updatePredictionDeliveryStatus(
+    predictionId: string,
+    deliveryStatus: PredictionDeliveryStatus,
+    options: { stale?: boolean; reasoning?: string } = {},
+  ): boolean {
+    if (!predictionId) return false;
+    const sets: string[] = ["delivery_status = ?"];
+    const params: Array<string | number> = [deliveryStatus];
+    if (options.stale !== undefined) {
+      sets.push("stale = ?");
+      params.push(options.stale ? 1 : 0);
+    }
+    if (options.reasoning !== undefined) {
+      sets.push("reasoning = ?");
+      params.push(redactSecrets(options.reasoning));
+    }
+    params.push(predictionId);
+    const res = this.db.run(
+      `UPDATE predictions SET ${sets.join(", ")} WHERE id = ?`,
+      params,
+    );
+    return res.changes > 0;
+  }
+
   findPendingPredictionForNextTurn(
     agent: AgentId,
     sessionId: string,
@@ -539,7 +567,7 @@ export class PredictionStore {
   }
 
   getRecentCacheTelemetry(
-    options: { agent?: AgentId; projectKey?: string; limit?: number } = {},
+    options: { agent?: AgentId; projectKey?: string; sessionId?: string; limit?: number } = {},
   ): CacheTelemetryRecord[] {
     const limit = Math.max(1, Math.min(500, options.limit ?? 50));
     const where: string[] = [];
@@ -552,6 +580,10 @@ export class PredictionStore {
     if (options.projectKey) {
       where.push("project_key = ?");
       params.push(options.projectKey);
+    }
+    if (options.sessionId) {
+      where.push("session_id = ?");
+      params.push(options.sessionId);
     }
 
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
@@ -588,6 +620,7 @@ export class PredictionStore {
   // -------------------------------------------------------------------------
 
   saveCalibration(record: CalibrationRecord): void {
+    const safeRecord = sanitizeCalibrationRecord(record);
     this.db.run(
       `INSERT OR REPLACE INTO calibration_records (
         id, prediction_id, agent, session_id, project_key,
@@ -597,23 +630,23 @@ export class PredictionStore {
         edit_insight, category, recorded_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        record.id,
-        record.predictionId,
-        record.agent,
-        record.sessionId,
-        record.projectKey,
-        record.predictedDecision,
-        record.predictedText ? redactSecrets(record.predictedText) : null,
-        record.actualUserText ? redactSecrets(record.actualUserText) : null,
-        record.classification,
-        record.editDistance,
-        record.rawEditDistance ?? null,
-        record.substantiveAgreement === null ? null : record.substantiveAgreement ? 1 : 0,
-        record.unnecessaryContinuation ? 1 : 0,
-        record.overreach ? 1 : 0,
-        record.editInsight ?? null,
-        record.category ?? null,
-        record.recordedAt,
+        safeRecord.id,
+        safeRecord.predictionId,
+        safeRecord.agent,
+        safeRecord.sessionId,
+        safeRecord.projectKey,
+        safeRecord.predictedDecision,
+        safeRecord.predictedText,
+        safeRecord.actualUserText,
+        safeRecord.classification,
+        safeRecord.editDistance,
+        safeRecord.rawEditDistance ?? null,
+        safeRecord.substantiveAgreement === null ? null : safeRecord.substantiveAgreement ? 1 : 0,
+        safeRecord.unnecessaryContinuation ? 1 : 0,
+        safeRecord.overreach ? 1 : 0,
+        safeRecord.editInsight ?? null,
+        safeRecord.category ?? null,
+        safeRecord.recordedAt,
       ],
     );
   }
@@ -760,6 +793,8 @@ export class PredictionStore {
 
     const observedAll = calibrations.filter((c) => c.classification !== "unobserved");
     const observedSuggested = observedAll.filter((c) => c.predictedDecision === "SUGGEST");
+    const observedAbstained = observedAll.filter((c) => c.predictedDecision === "ABSTAIN");
+    const observedHumanRequired = observedAll.filter((c) => c.predictedDecision === "HUMAN_REQUIRED");
 
     let verbatimCount = 0;
     let editDistanceSum = 0;
@@ -816,6 +851,9 @@ export class PredictionStore {
       totalAbstained,
       totalHumanRequired,
       totalObserved: observedAll.length,
+      observedSuggestedCount: observedSuggested.length,
+      observedAbstainedCount: observedAbstained.length,
+      observedHumanRequiredCount: observedHumanRequired.length,
       verbatimAdoptionRate: denom > 0 ? verbatimCount / denom : 0,
       avgEditDistance: editDistanceCount > 0 ? editDistanceSum / editDistanceCount : 0,
       substantiveAgreementRate: denom > 0 ? substantiveCount / denom : 0,
@@ -835,12 +873,7 @@ export class PredictionStore {
   // -------------------------------------------------------------------------
 
   enqueueSuggestion(item: SuggestionQueueItem): void {
-    const safeText = redactSecrets(item.text);
-    const safeAlternates = item.alternates?.map((a) => ({
-      ...a,
-      text: redactSecrets(a.text),
-      rationale: redactSecrets(a.rationale),
-    }));
+    const safeItem = sanitizeQueueItem(item);
 
     this.db.run(
       `INSERT OR REPLACE INTO suggestion_queue (
@@ -849,21 +882,21 @@ export class PredictionStore {
         cache_status, clipboard_status, consumed, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        item.id,
-        item.predictionId,
-        item.agent,
-        item.sessionId,
-        item.projectKey,
-        item.projectRoot,
-        safeText,
-        safeAlternates ? JSON.stringify(safeAlternates) : null,
-        item.kind,
-        item.confidence,
-        redactSecrets(item.reasoning),
-        item.cacheStatus,
-        item.clipboardStatus,
-        item.consumed ? 1 : 0,
-        item.createdAt,
+        safeItem.id,
+        safeItem.predictionId,
+        safeItem.agent,
+        safeItem.sessionId,
+        safeItem.projectKey,
+        safeItem.projectRoot,
+        safeItem.text,
+        safeItem.alternates ? JSON.stringify(safeItem.alternates) : null,
+        safeItem.kind,
+        safeItem.confidence,
+        safeItem.reasoning,
+        safeItem.cacheStatus,
+        safeItem.clipboardStatus,
+        safeItem.consumed ? 1 : 0,
+        safeItem.createdAt,
       ],
     );
   }
@@ -1005,6 +1038,18 @@ export class PredictionStore {
       [agent, sessionId, turnId],
     );
     return row !== null;
+  }
+
+  /**
+   * Roll back an uncommitted turn admission when a host commit boundary cancels
+   * a V2 injection before it was delivered to the host.
+   */
+  unadmitTurn(agent: AgentId, sessionId: string, turnId: string): boolean {
+    const res = this.db.run(
+      "DELETE FROM admitted_turns WHERE agent = ? AND session_id = ? AND turn_id = ?",
+      [agent, sessionId, turnId],
+    );
+    return res.changes > 0;
   }
 
   getSessionCircuitState(
@@ -1840,5 +1885,95 @@ export class PredictionStore {
         updatedAt: r.updated_at,
       };
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Rolling Prediction Token & Cost Usage Ledger (pre-invocation budget guard)
+  // -------------------------------------------------------------------------
+
+  recordPredictionUsage(entry: {
+    predictionId: string;
+    agent: AgentId;
+    sessionId: string;
+    projectKey: string;
+    inputTokens?: number | null;
+    cachedInputTokens?: number | null;
+    cacheCreationInputTokens?: number | null;
+    outputTokens?: number | null;
+    extraCostUsd?: number | null;
+    createdAt?: string;
+  }): void {
+    const cleanCount = (v: number | null | undefined): number =>
+      typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+    const inputTokens = cleanCount(entry.inputTokens);
+    const cachedInputTokens = cleanCount(entry.cachedInputTokens);
+    const cacheCreationInputTokens = cleanCount(entry.cacheCreationInputTokens);
+    const outputTokens = cleanCount(entry.outputTokens);
+    const totalTokens = inputTokens + cachedInputTokens + cacheCreationInputTokens + outputTokens;
+    const extraCostUsd =
+      typeof entry.extraCostUsd === "number" &&
+      Number.isFinite(entry.extraCostUsd) &&
+      entry.extraCostUsd > 0
+        ? entry.extraCostUsd
+        : 0;
+    if (totalTokens === 0 && extraCostUsd === 0) {
+      return;
+    }
+    const createdAt = entry.createdAt ?? new Date().toISOString();
+    this.db.run(
+      `INSERT OR REPLACE INTO prediction_usage_ledger (
+        prediction_id, agent, session_id, project_key,
+        input_tokens, cached_input_tokens, cache_creation_input_tokens,
+        output_tokens, total_tokens, extra_cost_usd, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        entry.predictionId,
+        entry.agent,
+        entry.sessionId,
+        entry.projectKey,
+        inputTokens,
+        cachedInputTokens,
+        cacheCreationInputTokens,
+        outputTokens,
+        totalTokens,
+        extraCostUsd,
+        createdAt,
+      ],
+    );
+  }
+
+  getRollingPredictionUsage(options: {
+    sinceTimestamp: string;
+    agent?: AgentId;
+    projectKey?: string;
+  }): { totalTokens: number; totalCostUsd: number; invocationCount: number } {
+    const where: string[] = ["created_at >= ?"];
+    const params: Array<string | number> = [options.sinceTimestamp];
+    if (options.agent) {
+      where.push("agent = ?");
+      params.push(options.agent);
+    }
+    if (options.projectKey) {
+      where.push("project_key = ?");
+      params.push(options.projectKey);
+    }
+    const row = this.db.get<{
+      total_tokens: number | null;
+      total_cost_usd: number | null;
+      invocation_count: number | null;
+    }>(
+      `SELECT
+         COALESCE(SUM(total_tokens), 0) AS total_tokens,
+         COALESCE(SUM(extra_cost_usd), 0) AS total_cost_usd,
+         COUNT(*) AS invocation_count
+       FROM prediction_usage_ledger
+       WHERE ${where.join(" AND ")}`,
+      params,
+    );
+    return {
+      totalTokens: Number(row?.total_tokens ?? 0),
+      totalCostUsd: Number(row?.total_cost_usd ?? 0),
+      invocationCount: Number(row?.invocation_count ?? 0),
+    };
   }
 }

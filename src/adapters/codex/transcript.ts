@@ -13,16 +13,20 @@
  *   assistant text in the turn. Reasoning and tool outputs are strictly excluded.
  */
 
-import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import * as zlib from "node:zlib";
-import type { VisibleTurn } from "../../core/index.ts";
-import { deriveProjectIdentity, scanJsonlHeadLines } from "../../core/index.ts";
+import type { ProjectIdentity, VisibleTurn } from "../../core/index.ts";
+import { deriveProjectIdentity, readJsonlFromByteOffset, scanJsonlHeadLines } from "../../core/index.ts";
 import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
 import { resolveCodexHome } from "./protocol.ts";
 
-export type ZstdDecompressFn = (filePath: string) => string;
+const execFileAsync = promisify(execFile);
+
+export type ZstdDecompressFn = (filePath: string) => string | Promise<string>;
 
 export interface CodexTranscriptParseOptions extends TranscriptParseOptions {
   zstdDecompress?: ZstdDecompressFn;
@@ -39,7 +43,7 @@ export interface CodexDiscoverOptions {
 const DEFAULT_ZSTD_MAX_BUFFER = 64 * 1024 * 1024;
 const ROLLOUT_FILE_RE = /^rollout-.*\.jsonl(?:\.zst)?$/;
 
-function decompressZstdWithNodeZlib(filePath: string): string | null {
+async function decompressZstdWithNodeZlib(filePath: string): Promise<string | null> {
   const fn = (
     zlib as {
       zstdDecompressSync?: (
@@ -49,11 +53,11 @@ function decompressZstdWithNodeZlib(filePath: string): string | null {
     }
   ).zstdDecompressSync;
   if (typeof fn !== "function") return null;
-  const st = statSync(filePath);
+  const st = await stat(filePath);
   if (st.size > DEFAULT_ZSTD_MAX_BUFFER) {
     throw new Error(`Compressed rollout exceeds maximum allowed size (${DEFAULT_ZSTD_MAX_BUFFER} bytes)`);
   }
-  const compressed = readFileSync(filePath);
+  const compressed = await readFile(filePath);
   const decompressed = fn(compressed, { maxOutputLength: DEFAULT_ZSTD_MAX_BUFFER });
   if (decompressed.byteLength > DEFAULT_ZSTD_MAX_BUFFER) {
     throw new Error(`Decompressed rollout exceeds maximum allowed size (${DEFAULT_ZSTD_MAX_BUFFER} bytes)`);
@@ -61,15 +65,15 @@ function decompressZstdWithNodeZlib(filePath: string): string | null {
   return decompressed.toString("utf8");
 }
 
-function defaultZstdDecompress(filePath: string): string {
-  const viaNode = decompressZstdWithNodeZlib(filePath);
+async function defaultZstdDecompress(filePath: string): Promise<string> {
+  const viaNode = await decompressZstdWithNodeZlib(filePath);
   if (viaNode !== null) return viaNode;
-  return execFileSync("zstd", ["-dc", "--", filePath], {
+  const { stdout } = await execFileAsync("zstd", ["-dc", "--", filePath], {
     encoding: "utf8",
     maxBuffer: DEFAULT_ZSTD_MAX_BUFFER,
     timeout: 10_000,
-    stdio: ["ignore", "pipe", "pipe"],
   });
+  return stdout;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -115,11 +119,13 @@ interface PendingAssistantCandidate {
 }
 
 interface RawTurnBucket {
+  cwd?: string;
   user?: {
     text: string;
     messageIndex: number;
     recordId?: string;
     timestamp?: string;
+    cwd?: string;
   };
   assistants: PendingAssistantCandidate[];
   turnCompleteLastMessage?: {
@@ -175,16 +181,21 @@ export async function parseCodexTranscript(
   const warnings: string[] = [];
   const afterLastCompaction = options.afterLastCompaction ?? true;
   let sessionId = extractSessionIdFromFilename(transcriptPath);
-  let cwd: string | undefined;
+  const inheritedCwd =
+    typeof options.inheritedCwd === "string" && options.inheritedCwd.trim()
+      ? options.inheritedCwd.trim()
+      : undefined;
+  let cwd: string | undefined = inheritedCwd;
   let model: string | undefined;
   let lastRecordId: string | undefined;
 
   let rawContent: string;
+  let nextByteOffset: number | undefined;
   try {
     if (transcriptPath.endsWith(".zst")) {
       const decompress = options.zstdDecompress ?? defaultZstdDecompress;
       try {
-        rawContent = decompress(transcriptPath);
+        rawContent = await decompress(transcriptPath);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         warnings.push(
@@ -200,8 +211,13 @@ export async function parseCodexTranscript(
           warnings,
         };
       }
+    } else if (options.fromByteOffset !== undefined && options.fromByteOffset > 0) {
+      const slice = await readJsonlFromByteOffset(transcriptPath, options.fromByteOffset);
+      rawContent = slice.content;
+      nextByteOffset = slice.nextByteOffset;
     } else {
-      rawContent = readFileSync(transcriptPath, "utf8");
+      rawContent = await readFile(transcriptPath, "utf8");
+      nextByteOffset = Buffer.byteLength(rawContent, "utf8");
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -283,10 +299,23 @@ export async function parseCodexTranscript(
     afterLastCompaction && compacted ? lastCompactionLineIdx + 1 : 0;
 
   const buckets: RawTurnBucket[] = [];
+  let activeCwd: string | undefined = inheritedCwd;
+  for (let idx = 0; idx < startOffset; idx++) {
+    const pre = parsedLines[idx]?.obj;
+    const prePayload = pre && isRecord(pre.payload) ? pre.payload : undefined;
+    if (
+      (pre?.type === "session_meta" || pre?.type === "turn_context") &&
+      prePayload &&
+      typeof prePayload.cwd === "string" &&
+      prePayload.cwd.trim()
+    ) {
+      activeCwd = prePayload.cwd.trim();
+    }
+  }
   const ensureCurrentBucket = (): RawTurnBucket => {
     let current = buckets[buckets.length - 1];
     if (!current) {
-      current = { assistants: [] };
+      current = { cwd: activeCwd, assistants: [] };
       buckets.push(current);
     }
     return current;
@@ -306,6 +335,16 @@ export async function parseCodexTranscript(
     const timestamp = typeof obj.timestamp === "string" ? obj.timestamp : undefined;
     const ordinalId =
       typeof obj.ordinal === "number" ? `ord:${obj.ordinal}` : undefined;
+
+    if (
+      (type === "session_meta" || type === "turn_context") &&
+      payload &&
+      typeof payload.cwd === "string" &&
+      payload.cwd.trim()
+    ) {
+      activeCwd = payload.cwd.trim();
+      continue;
+    }
 
     // Top-level token_usage_record (newer Codex rollout format)
     if (type === "token_usage_record") {
@@ -362,7 +401,12 @@ export async function parseCodexTranscript(
       if (eventType === "user_message" && typeof payload.message === "string") {
         const text = payload.message.trim();
         if (text.length > 0) {
+          const msgCwd =
+            typeof payload.cwd === "string" && payload.cwd.trim()
+              ? payload.cwd.trim()
+              : activeCwd;
           buckets.push({
+            cwd: msgCwd,
             user: {
               text,
               messageIndex: lineIndex,
@@ -371,6 +415,7 @@ export async function parseCodexTranscript(
                   ? payload.client_id
                   : ordinalId,
               timestamp,
+              cwd: msgCwd,
             },
             assistants: [],
           });
@@ -389,13 +434,19 @@ export async function parseCodexTranscript(
               : extractTextFromContent(item.content)
           ).trim();
           if (text.length > 0) {
+            const msgCwd =
+              typeof item.cwd === "string" && item.cwd.trim()
+                ? item.cwd.trim()
+                : activeCwd;
             buckets.push({
+              cwd: msgCwd,
               user: {
                 text,
                 messageIndex: lineIndex,
                 recordId:
                   typeof item.id === "string" ? item.id : ordinalId,
                 timestamp,
+                cwd: msgCwd,
               },
               assistants: [],
             });
@@ -478,8 +529,25 @@ export async function parseCodexTranscript(
 
   const turns: VisibleTurn[] = [];
   let lastAssistantReply: string | null = null;
+  const projectCache = new Map<string, ProjectIdentity>();
+  const resolveTurnProject = (
+    turnCwd: string | undefined,
+  ): Pick<VisibleTurn, "cwd" | "projectKey" | "projectRoot" | "projectUnattributed"> => {
+    if (!turnCwd) return { projectUnattributed: true };
+    let identity = projectCache.get(turnCwd);
+    if (!identity) {
+      identity = deriveProjectIdentity(turnCwd);
+      projectCache.set(turnCwd, identity);
+    }
+    return {
+      cwd: identity.cwd,
+      projectKey: identity.projectKey,
+      projectRoot: identity.projectRoot,
+    };
+  };
 
   for (const bucket of buckets) {
+    const bucketProject = resolveTurnProject(bucket.user?.cwd ?? bucket.cwd);
     if (bucket.user) {
       turns.push({
         turnIndex: turns.length,
@@ -489,6 +557,7 @@ export async function parseCodexTranscript(
         text: bucket.user.text,
         provenance: "human_direct",
         timestamp: bucket.user.timestamp,
+        ...bucketProject,
       });
     }
 
@@ -502,6 +571,7 @@ export async function parseCodexTranscript(
         text: bestAssistant.text,
         provenance: "system_synthetic",
         timestamp: bestAssistant.timestamp,
+        ...bucketProject,
       });
       lastAssistantReply = bestAssistant.text;
     }
@@ -537,6 +607,7 @@ export async function parseCodexTranscript(
     totalRecordsParsed: parsedLines.length,
     compacted,
     ...(contextWindow ? { contextWindow } : {}),
+    ...(nextByteOffset !== undefined ? { nextByteOffset } : {}),
     warnings,
   };
 }
@@ -558,8 +629,8 @@ async function peekRolloutSessionCwd(
     let firstLine: string;
     if (filePath.endsWith(".zst")) {
       const content = zstdDecompress
-        ? zstdDecompress(filePath)
-        : defaultZstdDecompress(filePath);
+        ? await zstdDecompress(filePath)
+        : await defaultZstdDecompress(filePath);
       const firstNewline = content.indexOf("\n");
       firstLine = (firstNewline === -1 ? content : content.slice(0, firstNewline)).trim();
     } else {

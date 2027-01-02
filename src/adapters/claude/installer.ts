@@ -155,12 +155,33 @@ function stripTabHandlersFromEventList(
   return cleaned;
 }
 
-function hasTabHandlerInEventList(eventGroups: unknown, kind: "stop" | "pretool"): boolean {
+function isCatchAllPreToolMatcher(matcher: unknown): boolean {
+  return matcher === undefined || matcher === "" || matcher === "*";
+}
+
+function hasTabHandlerInEventList(
+  eventGroups: unknown,
+  kind: "stop" | "pretool",
+  options: {
+    requireOnFailureBlock?: boolean;
+    requireCatchAllMatcher?: boolean;
+    requireCommandType?: boolean;
+  } = {},
+): boolean {
   if (!Array.isArray(eventGroups)) return false;
   for (const item of eventGroups) {
     if (!isRecord(item) || !Array.isArray(item.hooks)) continue;
+    if (options.requireCatchAllMatcher && !isCatchAllPreToolMatcher(item.matcher)) {
+      continue;
+    }
     for (const handler of item.hooks) {
       if (isRecord(handler) && isTabClaudeHookCommand(handler.command, kind)) {
+        if (options.requireCommandType && handler.type !== "command") {
+          continue;
+        }
+        if (options.requireOnFailureBlock && handler.onFailure !== "block") {
+          continue;
+        }
         return true;
       }
     }
@@ -171,8 +192,10 @@ function hasTabHandlerInEventList(eventGroups: unknown, kind: "stop" | "pretool"
 /** Check whether `tab`'s Stop, PreToolUse, and statusLine entries are installed in a `settings.json` file. */
 export function inspectClaudeSettingsHooks(filePath: string): {
   exists: boolean;
+  disableAllHooks: boolean;
   hasStopHook: boolean;
   hasPreToolGuard: boolean;
+  hasPreToolGuardOnFailureBlock: boolean;
   hasStatusLine: boolean;
   hasCustomStatusLine: boolean;
   parseError?: string;
@@ -181,8 +204,10 @@ export function inspectClaudeSettingsHooks(filePath: string): {
   if (!loaded.exists) {
     return {
       exists: false,
+      disableAllHooks: false,
       hasStopHook: false,
       hasPreToolGuard: false,
+      hasPreToolGuardOnFailureBlock: false,
       hasStatusLine: false,
       hasCustomStatusLine: false,
     };
@@ -190,21 +215,30 @@ export function inspectClaudeSettingsHooks(filePath: string): {
   if (loaded.parseError) {
     return {
       exists: true,
+      disableAllHooks: false,
       hasStopHook: false,
       hasPreToolGuard: false,
+      hasPreToolGuardOnFailureBlock: false,
       hasStatusLine: false,
       hasCustomStatusLine: false,
       parseError: loaded.parseError,
     };
   }
+  const disableAllHooks = loaded.data.disableAllHooks === true;
   const hooks = isRecord(loaded.data.hooks) ? loaded.data.hooks : {};
   const statusLine = isRecord(loaded.data.statusLine) ? loaded.data.statusLine : null;
   const hasStatusLine = Boolean(statusLine && isTabClaudeStatusLineCommand(statusLine.command));
   const hasCustomStatusLine = Boolean(statusLine && !hasStatusLine);
   return {
     exists: true,
+    disableAllHooks,
     hasStopHook: hasTabHandlerInEventList(hooks.Stop, "stop"),
     hasPreToolGuard: hasTabHandlerInEventList(hooks.PreToolUse, "pretool"),
+    hasPreToolGuardOnFailureBlock: hasTabHandlerInEventList(hooks.PreToolUse, "pretool", {
+      requireOnFailureBlock: true,
+      requireCatchAllMatcher: true,
+      requireCommandType: true,
+    }),
     hasStatusLine,
     hasCustomStatusLine,
   };

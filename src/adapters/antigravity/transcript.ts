@@ -21,7 +21,9 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   deriveProjectIdentity,
+  readJsonlFromByteOffset,
   scanJsonlTailRecords,
+  type ProjectIdentity,
   type SessionRef,
   type VisibleTurn,
 } from "../../core/index.ts";
@@ -239,12 +241,32 @@ export function parseAntigravityTranscriptContent(
 
   const allEntries: ParsedEntry[] = [];
   let totalRecordsParsed = 0;
-  let cwd: string | undefined;
+  const inheritedCwd = normalizeAntigravityWorkspacePath(options.inheritedCwd);
+  let cwd: string | undefined = inheritedCwd;
+  let runningCwd: string | undefined = inheritedCwd;
+  let runningCwdAmbiguous = false;
   let model: string | undefined;
   let lastStepIndex: number | undefined;
   let lastRecordId: string | undefined;
   let lastUsage: AntigravityStepUsage | undefined;
   let lastCheckpointLineIndex = -1;
+  const projectCache = new Map<string, ProjectIdentity>();
+  const resolveTurnProject = (
+    turnCwd: string | undefined,
+    ambiguous: boolean,
+  ): Pick<VisibleTurn, "cwd" | "projectKey" | "projectRoot" | "projectUnattributed"> => {
+    if (ambiguous || !turnCwd) return { projectUnattributed: true };
+    let identity = projectCache.get(turnCwd);
+    if (!identity) {
+      identity = deriveProjectIdentity(turnCwd);
+      projectCache.set(turnCwd, identity);
+    }
+    return {
+      cwd: identity.cwd,
+      projectKey: identity.projectKey,
+      projectRoot: identity.projectRoot,
+    };
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i]?.trim();
@@ -263,17 +285,36 @@ export function parseAntigravityTranscriptContent(
     }
 
     totalRecordsParsed++;
-    if (!cwd) {
-      const firstWorkspacePath = Array.isArray(parsed.workspacePaths)
-        ? parsed.workspacePaths[0]
-        : undefined;
-      cwd =
-        normalizeAntigravityWorkspacePath(parsed.cwd) ??
-        normalizeAntigravityWorkspacePath(parsed.workspace) ??
-        normalizeAntigravityWorkspacePath(parsed.workspacePath) ??
-        normalizeAntigravityWorkspacePath(parsed.workspace_path) ??
-        normalizeAntigravityWorkspacePath(firstWorkspacePath);
+    const singularWs =
+      normalizeAntigravityWorkspacePath(parsed.cwd) ??
+      normalizeAntigravityWorkspacePath(parsed.workspace) ??
+      normalizeAntigravityWorkspacePath(parsed.workspacePath) ??
+      normalizeAntigravityWorkspacePath(parsed.workspace_path);
+    let recordAmbiguous = false;
+    let recordCwd = singularWs;
+    if (!recordCwd && Array.isArray(parsed.workspacePaths)) {
+      const normalizedPaths = Array.from(
+        new Set(
+          parsed.workspacePaths
+            .map((p) => normalizeAntigravityWorkspacePath(p))
+            .filter((p): p is string => Boolean(p)),
+        ),
+      );
+      if (normalizedPaths.length === 1) {
+        recordCwd = normalizedPaths[0];
+      } else if (normalizedPaths.length > 1) {
+        recordAmbiguous = true;
+      }
     }
+    if (recordCwd) {
+      runningCwd = recordCwd;
+      runningCwdAmbiguous = false;
+      if (!cwd) cwd = recordCwd;
+    } else if (recordAmbiguous) {
+      runningCwd = undefined;
+      runningCwdAmbiguous = true;
+    }
+    const turnProject = resolveTurnProject(recordCwd ?? runningCwd, recordAmbiguous || runningCwdAmbiguous);
     const recType = asNonEmptyString(parsed.type);
     const stepIndex = asFiniteNumber(parsed.step_index) ?? i;
     const timestamp = asNonEmptyString(parsed.created_at);
@@ -313,6 +354,7 @@ export function parseAntigravityTranscriptContent(
           text,
           provenance: "human_direct",
           ...(timestamp ? { timestamp } : {}),
+          ...turnProject,
         },
       });
       continue;
@@ -339,6 +381,7 @@ export function parseAntigravityTranscriptContent(
           provenance: "unknown",
           ...(timestamp ? { timestamp } : {}),
           ...(toolSummaries.length > 0 ? { toolSummaries } : {}),
+          ...turnProject,
         },
       });
     }
@@ -408,8 +451,18 @@ export async function parseAntigravityTranscript(
 ): Promise<AntigravityTranscriptParseResult> {
   const resolvedFile = resolveAntigravityTranscriptFile(transcriptPath);
   const sessionId = inferConversationIdFromTranscriptPath(resolvedFile);
-  const content = await readFile(resolvedFile, "utf8");
+  let content: string;
+  let nextByteOffset: number;
+  if (options.fromByteOffset !== undefined && options.fromByteOffset > 0) {
+    const slice = await readJsonlFromByteOffset(resolvedFile, options.fromByteOffset);
+    content = slice.content;
+    nextByteOffset = slice.nextByteOffset;
+  } else {
+    content = await readFile(resolvedFile, "utf8");
+    nextByteOffset = Buffer.byteLength(content, "utf8");
+  }
   const result = parseAntigravityTranscriptContent(content, sessionId, options);
+  result.nextByteOffset = nextByteOffset;
 
   if (!result.cwd) {
     const candidateHistoryPaths: string[] = [];
@@ -428,6 +481,21 @@ export async function parseAntigravityTranscript(
     );
     if (historyWorkspace) {
       result.cwd = historyWorkspace;
+      const identity = deriveProjectIdentity(historyWorkspace);
+      const backfillTurn = (turn: VisibleTurn): VisibleTurn => {
+        if (!turn.projectUnattributed) return turn;
+        const { projectUnattributed: _ignored, ...rest } = turn;
+        return {
+          ...rest,
+          cwd: identity.cwd,
+          projectKey: identity.projectKey,
+          projectRoot: identity.projectRoot,
+        };
+      };
+      result.turns = result.turns.map(backfillTurn);
+      if (result.initialGoal) {
+        result.initialGoal = backfillTurn(result.initialGoal);
+      }
     }
   }
 

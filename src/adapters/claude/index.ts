@@ -106,6 +106,12 @@ export interface ClaudeBinaryProbe {
   version?: string;
 }
 
+export type ClaudeToolConstraintProof =
+  | { enforced: true }
+  | { enforced: false; reason: string };
+
+export const MIN_CLAUDE_ON_FAILURE_BLOCK_VERSION = "2.1.295" as const;
+
 export interface ClaudeAdapterOptions {
   /** Override path to the `claude` CLI binary (defaults to `"claude"` on `PATH`). */
   claudeBinary?: string;
@@ -117,6 +123,8 @@ export interface ClaudeAdapterOptions {
   commandRunner?: ClaudeCommandRunner;
   /** Injectable binary probe for deterministic unit tests. */
   probeBinary?: () => ClaudeBinaryProbe;
+  /** Injectable pre-launch tool-constraint proof verifier for deterministic unit tests. */
+  verifyToolConstraint?: (cwd: string) => ClaudeToolConstraintProof;
   /** Install synchronous Stop hook (for V2 opt-in continuation); defaults to false (`async: true`). */
   syncStop?: boolean;
 }
@@ -694,6 +702,7 @@ export class ClaudeAdapter implements AgentAdapter {
   private readonly env: NodeJS.ProcessEnv;
   private readonly commandRunner: ClaudeCommandRunner;
   private readonly probeBinaryFn: () => ClaudeBinaryProbe;
+  private readonly verifyToolConstraintFn: ((cwd: string) => ClaudeToolConstraintProof) | undefined;
   private readonly syncStop: boolean;
 
   constructor(options: ClaudeAdapterOptions = {}) {
@@ -703,7 +712,82 @@ export class ClaudeAdapter implements AgentAdapter {
     this.commandRunner = options.commandRunner ?? defaultClaudeCommandRunner;
     this.probeBinaryFn =
       options.probeBinary ?? (() => defaultProbeClaudeBinary(this.claudeBinary, this.env));
+    this.verifyToolConstraintFn = options.verifyToolConstraint;
     this.syncStop = options.syncStop ?? false;
+  }
+
+  /**
+   * Mandatory pre-launch proof that Claude Code's fail-closed `PreToolUse` guard
+   * (`hook claude pretool-guard` with `onFailure: "block"`) is installed and
+   * supported by the host `claude` binary (`>= 2.1.295`).
+   */
+  assertToolConstraintEnforced(cwd: string): ClaudeToolConstraintProof {
+    if (this.verifyToolConstraintFn) {
+      return this.verifyToolConstraintFn(cwd);
+    }
+
+    const userSettingsPath = resolveClaudeSettingsPath("user", undefined, this.installerOptions);
+    const userInspect = inspectClaudeSettingsHooks(userSettingsPath);
+    let projInspect: ReturnType<typeof inspectClaudeSettingsHooks> | null = null;
+    if (cwd) {
+      const projectSettingsPath = resolveClaudeSettingsPath("project", cwd, this.installerOptions);
+      if (projectSettingsPath !== userSettingsPath) {
+        projInspect = inspectClaudeSettingsHooks(projectSettingsPath);
+      }
+    }
+
+    if (userInspect.disableAllHooks || projInspect?.disableAllHooks) {
+      return {
+        enforced: false,
+        reason:
+          "Pre-launch tool-constraint proof failed: Claude settings.json has `disableAllHooks: true`, which disables the mandatory PreToolUse guard. Remove `disableAllHooks: true` before running predictions.",
+      };
+    }
+
+    let hasGuardBlock = userInspect.hasPreToolGuardOnFailureBlock;
+    let hasGuardWithoutBlock = userInspect.hasPreToolGuard && !hasGuardBlock;
+
+    if (!hasGuardBlock && projInspect) {
+      if (projInspect.hasPreToolGuardOnFailureBlock) {
+        hasGuardBlock = true;
+      } else if (projInspect.hasPreToolGuard) {
+        hasGuardWithoutBlock = true;
+      }
+    }
+
+    if (!hasGuardBlock) {
+      return {
+        enforced: false,
+        reason: hasGuardWithoutBlock
+          ? `Pre-launch tool-constraint proof failed: Claude PreToolUse guard must use a catch-all matcher ("*"/""/omitted), type: "command", and onFailure: "block". Re-run \`tab install claude\`.`
+          : `Pre-launch tool-constraint proof failed: mandatory Claude PreToolUse guard (\`hook claude pretool-guard\` with \`onFailure: "block"\`) is not installed. Run \`tab install claude\`.`,
+      };
+    }
+
+    const probe = this.probeBinaryFn();
+    if (!probe.found) {
+      return {
+        enforced: false,
+        reason: `Pre-launch tool-constraint proof failed: Claude CLI binary "${this.claudeBinary}" was not found.`,
+      };
+    }
+
+    const semverMatch = probe.version ? /(\d+\.\d+\.\d+)/.exec(probe.version) : null;
+    if (!semverMatch) {
+      return {
+        enforced: false,
+        reason: `Pre-launch tool-constraint proof failed: unable to verify Claude Code version (requires >= ${MIN_CLAUDE_ON_FAILURE_BLOCK_VERSION} for PreToolUse onFailure: "block").`,
+      };
+    }
+
+    if (compareSemver(semverMatch[1]!, MIN_CLAUDE_ON_FAILURE_BLOCK_VERSION) < 0) {
+      return {
+        enforced: false,
+        reason: `Pre-launch tool-constraint proof failed: Claude Code v${semverMatch[1]} predates v${MIN_CLAUDE_ON_FAILURE_BLOCK_VERSION} required for fail-closed PreToolUse onFailure: "block". Upgrade via \`claude update\`.`,
+      };
+    }
+
+    return { enforced: true };
   }
 
   private get installerOptions(): ClaudeInstallerOptions {
@@ -945,6 +1029,22 @@ export class ClaudeAdapter implements AgentAdapter {
           ),
         };
       }
+    }
+
+    // Mandatory pre-launch fail-closed tool-constraint proof before spawning `claude`
+    const constraintProof = this.assertToolConstraintEnforced(request.session.cwd);
+    if (!constraintProof.enforced) {
+      return {
+        rawText: null,
+        toolCallBlocked: false,
+        stale: false,
+        ...(request.session.model ? { model: request.session.model } : {}),
+        cacheMetrics: makeUnverifiedCacheMetrics(
+          Date.now() - startedAt,
+          constraintProof.reason,
+        ),
+        error: constraintProof.reason,
+      };
     }
 
     const args = buildClaudeForkArgs(request);

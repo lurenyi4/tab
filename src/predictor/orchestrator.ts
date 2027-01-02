@@ -14,16 +14,23 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { stat as statFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
+  UNATTRIBUTED_PROJECT_KEY,
   collectObjectiveProjectState,
   createDefaultConfig,
   deriveProjectIdentity,
   isHumanAuthoredProvenance,
+  loadConfig,
+  redactSecrets,
   resolveTabPaths,
+  sanitizeCacheMetrics,
+  sanitizePredictionRecord,
+  sanitizeQueueItem,
   sanitizeSingleLine,
   sha256,
-  writeFileAtomic,
   type AgentId,
   type CacheMetrics,
   type DisarmedScope,
@@ -91,7 +98,9 @@ import {
 } from "./parser.ts";
 import {
   formatPiStatusline,
+  readStatuslineStateFile,
   recordStatuslineSnapshot,
+  writeLatestSuggestionMonotonic,
   type StatuslinePredictionSnapshot,
 } from "../statusline/index.ts";
 
@@ -190,6 +199,11 @@ export function createPredictionStoreV2Persistence(store: PredictionStore): V2St
       if (!parsed) return false;
       return store.admitTurnOnce(parsed.agent, parsed.sessionId, turnId, turnId);
     },
+    unadmitTurn(sessionKey: string, turnId: string): boolean {
+      const parsed = splitSessionGateKey(sessionKey);
+      if (!parsed) return false;
+      return store.unadmitTurn(parsed.agent, parsed.sessionId, turnId);
+    },
     hasAdmittedTurn(sessionKey: string, turnId: string): boolean {
       const parsed = splitSessionGateKey(sessionKey);
       if (!parsed) return false;
@@ -255,6 +269,57 @@ function makeUnverifiedCacheMetrics(reason: string): CacheMetrics {
   };
 }
 
+function computeTurnStateHash(params: {
+  visibleTurns: readonly VisibleTurn[];
+  lastAssistantMessage?: string | null;
+  cwd: string;
+  includeWorkspaceStat: boolean;
+}): string | null {
+  const parts: string[] = [];
+  const recentTurns = params.visibleTurns.slice(-4);
+  for (const turn of recentTurns) {
+    const cleanText = redactSecrets(turn.text).trim();
+    if (!cleanText) continue;
+    parts.push(`${turn.role}:${turn.turnIndex}:${sha256(cleanText).slice(0, 16)}`);
+  }
+  if (params.lastAssistantMessage?.trim()) {
+    parts.push(`assistant:${sha256(redactSecrets(params.lastAssistantMessage.trim())).slice(0, 16)}`);
+  }
+
+  if (params.includeWorkspaceStat && params.cwd && existsSync(params.cwd)) {
+    try {
+      const entries = readdirSync(params.cwd)
+        .filter(
+          (name) =>
+            name !== ".git" &&
+            name !== "node_modules" &&
+            name !== ".tab" &&
+            name !== "dist" &&
+            !name.startsWith(".DS_Store"),
+        )
+        .sort()
+        .slice(0, 64);
+      const statLines: string[] = [];
+      for (const name of entries) {
+        try {
+          const st = statSync(join(params.cwd, name));
+          statLines.push(`${name}:${st.isDirectory() ? "d" : "f"}:${st.size}:${Math.floor(st.mtimeMs)}`);
+        } catch {
+          // Ignore transient entry errors
+        }
+      }
+      if (statLines.length > 0) {
+        parts.push(`ws:${sha256(statLines.join("\n")).slice(0, 16)}`);
+      }
+    } catch {
+      // Ignore unreadable cwd
+    }
+  }
+
+  if (parts.length === 0) return null;
+  return sha256(parts.join("|"));
+}
+
 function buildSearchQueryFromContext(
   turns: readonly VisibleTurn[],
   fallbackAssistant?: string | null,
@@ -290,6 +355,7 @@ export class TabOrchestrator {
   readonly paths: TabPaths;
 
   private config: TabConfig;
+  private inMemoryConfigDiskHash: string | null = null;
   private readonly env: NodeJS.ProcessEnv;
   private readonly now: () => Date;
   private readonly activeSlots = new Map<string, SessionSlot>();
@@ -339,6 +405,13 @@ export class TabOrchestrator {
   setConfig(config: TabConfig): void {
     this.config = config;
     this.clipboard.updateConfig(config.clipboard);
+    try {
+      this.inMemoryConfigDiskHash = existsSync(this.paths.configPath)
+        ? sha256(readFileSync(this.paths.configPath, "utf8"))
+        : null;
+    } catch {
+      this.inMemoryConfigDiskHash = null;
+    }
   }
 
   /**
@@ -494,8 +567,13 @@ export class TabOrchestrator {
       const fingerprintBefore = snapshotBefore ?? options.sessionFingerprint ?? null;
 
       // 2. Parse transcript (if present), ingest visible turns, and run continuous next-turn calibration
+      const digestScope = {
+        agent: session.agent,
+        projectKey: session.projectKey,
+        sessionId: session.sessionId,
+      };
       const isV2InjectedText = (text: string): boolean => {
-        const match = this.historyStore.lookupGeneratedDigest(text);
+        const match = this.historyStore.lookupGeneratedDigest(text, digestScope);
         return match.matched && match.kind === "v2_injected";
       };
       const tagV2InjectedTurns = (turns: readonly VisibleTurn[]): VisibleTurn[] =>
@@ -513,27 +591,154 @@ export class TabOrchestrator {
 
       if (session.transcriptPath && existsSync(session.transcriptPath)) {
         try {
-          const parsedTranscript = await adapter.parseTranscript(session.transcriptPath);
-          if (parsedTranscript.model && !session.model) session.model = parsedTranscript.model;
-          if (parsedTranscript.provider && !session.provider) {
-            session.provider = parsedTranscript.provider;
-          }
-          if (parsedTranscript.contextWindow) {
-            transcriptContextWindow = parsedTranscript.contextWindow;
+          const transcriptStat = await statFile(session.transcriptPath);
+          const existingCursor = this.historyStore.getTranscriptCursor(
+            session.agent,
+            session.sessionId,
+          );
+          const samePath = existingCursor?.transcriptPath === session.transcriptPath;
+          const fileTruncated =
+            existingCursor !== null &&
+            (!samePath || transcriptStat.size < existingCursor.byteOffset);
+          const fileUnchanged =
+            existingCursor !== null &&
+            samePath &&
+            !fileTruncated &&
+            existingCursor.lastTurnCount > 0 &&
+            transcriptStat.size === existingCursor.fileSize &&
+            transcriptStat.size === existingCursor.byteOffset;
+          const canReadIncremental =
+            existingCursor !== null &&
+            samePath &&
+            !fileTruncated &&
+            !fileUnchanged &&
+            existingCursor.byteOffset > 0 &&
+            transcriptStat.size > existingCursor.byteOffset &&
+            !session.transcriptPath.endsWith(".zst");
+
+          const explicitSessionModel = Boolean(session.model);
+          const explicitSessionProvider = Boolean(session.provider);
+          const restoreCursorMetadata = (cursor: typeof existingCursor): void => {
+            if (!cursor) return;
+            if (!session.model && cursor.model) {
+              session.model = cursor.model;
+            }
+            if (!session.provider && cursor.provider) {
+              session.provider = cursor.provider;
+            }
+            if (cursor.contextUsedTokens !== null || cursor.contextMaxTokens !== null) {
+              transcriptContextWindow = {
+                ...(cursor.contextUsedTokens !== null
+                  ? { usedTokens: cursor.contextUsedTokens }
+                  : {}),
+                ...(cursor.contextMaxTokens !== null
+                  ? { maxTokens: cursor.contextMaxTokens }
+                  : {}),
+              };
+            }
+          };
+
+          const loadCachedTurns = (): VisibleTurn[] =>
+            this.historyStore
+              .listSessionMessages(session.agent, session.sessionId, {
+                limit: Math.max(this.config.prediction.visibleTurnsLimit * 2, 32),
+              })
+              .map((msg) => ({
+                turnIndex: msg.messageIndex,
+                messageIndex: msg.messageIndex,
+                recordId: msg.sourceMessageId,
+                role: msg.role,
+                text: msg.text,
+                provenance: msg.provenance,
+                timestamp: msg.timestamp,
+                projectKey: msg.projectKey,
+                projectRoot: msg.projectRoot,
+              }));
+
+          if (fileTruncated) {
+            this.historyStore.deleteTranscriptCursor(session.agent, session.sessionId);
           }
 
-          const taggedTurns = tagV2InjectedTurns(parsedTranscript.turns);
-          if (taggedTurns.length > 0 && visibleTurns.length === 0) {
-            visibleTurns = taggedTurns;
+          let turnsToIngest: VisibleTurn[] = [];
+          let turnsToObserve: VisibleTurn[] = [];
+          let usedIncremental = false;
+          let parsedByteOffset = transcriptStat.size;
+          let cursorCwd: string | null = existingCursor?.cwd ?? null;
+          let cursorModel: string | null = existingCursor?.model ?? session.model ?? null;
+          let cursorProvider: string | null = existingCursor?.provider ?? session.provider ?? null;
+
+          if (fileUnchanged) {
+            restoreCursorMetadata(existingCursor);
+            const cachedTurns = loadCachedTurns();
+            if (cachedTurns.length > 0 && visibleTurns.length === 0) {
+              visibleTurns = cachedTurns;
+            }
+          } else {
+            let parsedDelta: Awaited<ReturnType<typeof adapter.parseTranscript>> | null = null;
+            if (canReadIncremental) {
+              restoreCursorMetadata(existingCursor);
+              const candidateDelta = await adapter.parseTranscript(session.transcriptPath, {
+                fromByteOffset: existingCursor.byteOffset,
+                ...(existingCursor.cwd ? { inheritedCwd: existingCursor.cwd } : {}),
+              });
+              if (!candidateDelta.compacted) {
+                parsedDelta = candidateDelta;
+                usedIncremental = true;
+              }
+            }
+
+            if (usedIncremental && parsedDelta && existingCursor) {
+              cursorCwd = parsedDelta.cwd ?? existingCursor.cwd ?? null;
+              if (parsedDelta.model) {
+                cursorModel = parsedDelta.model;
+                if (!explicitSessionModel) session.model = parsedDelta.model;
+              }
+              if (parsedDelta.provider) {
+                cursorProvider = parsedDelta.provider;
+                if (!explicitSessionProvider) session.provider = parsedDelta.provider;
+              }
+              if (parsedDelta.contextWindow) {
+                transcriptContextWindow = parsedDelta.contextWindow;
+              }
+              parsedByteOffset = parsedDelta.nextByteOffset ?? transcriptStat.size;
+              const baseIndex = existingCursor.lastTurnCount;
+              turnsToIngest = tagV2InjectedTurns(parsedDelta.turns).map((turn, idx) => ({
+                ...turn,
+                turnIndex: baseIndex + idx,
+                messageIndex: baseIndex + idx,
+              }));
+              turnsToObserve = turnsToIngest;
+            } else {
+              const parsedTranscript = await adapter.parseTranscript(session.transcriptPath);
+              cursorCwd = parsedTranscript.cwd ?? null;
+              if (parsedTranscript.model) {
+                cursorModel = parsedTranscript.model;
+                if (!explicitSessionModel) session.model = parsedTranscript.model;
+              }
+              if (parsedTranscript.provider) {
+                cursorProvider = parsedTranscript.provider;
+                if (!explicitSessionProvider) session.provider = parsedTranscript.provider;
+              }
+              if (parsedTranscript.contextWindow) {
+                transcriptContextWindow = parsedTranscript.contextWindow;
+              }
+              parsedByteOffset = parsedTranscript.nextByteOffset ?? transcriptStat.size;
+              turnsToIngest = tagV2InjectedTurns(parsedTranscript.turns);
+              turnsToObserve = turnsToIngest;
+              if (turnsToIngest.length > 0 && visibleTurns.length === 0) {
+                visibleTurns = turnsToIngest;
+              }
+            }
           }
 
           // Inspect the MOST RECENT user turn (never skipping over a trailing `ai_auto_injected`
           // turn to falsely re-observe an older human turn!).
-          const latestUserTurn = [...taggedTurns]
+          const latestUserTurn = [...turnsToObserve]
             .reverse()
             .find((t) => t.role === "user");
 
           if (
+            !fileUnchanged &&
             latestUserTurn &&
             latestUserTurn.provenance !== "ai_auto_injected" &&
             isHumanAuthoredProvenance(latestUserTurn.provenance)
@@ -547,13 +752,19 @@ export class TabOrchestrator {
             const sourceMessageId =
               latestUserTurn.recordId ??
               `user:${msgIndex}:${sha256(latestUserTurn.text).slice(0, 12)}`;
+            const latestUserProjectKey = latestUserTurn.projectUnattributed
+              ? UNATTRIBUTED_PROJECT_KEY
+              : (latestUserTurn.projectKey ?? session.projectKey);
+            const latestUserProjectRoot = latestUserTurn.projectUnattributed
+              ? ""
+              : (latestUserTurn.projectRoot ?? latestUserTurn.cwd ?? session.projectRoot);
 
             if (pendingPred) {
               calibrationOutcome = this.calibrator.observeNextUserTurn({
                 agent: session.agent,
                 sessionId: session.sessionId,
-                projectKey: session.projectKey,
-                projectRoot: session.projectRoot,
+                projectKey: latestUserProjectKey,
+                projectRoot: latestUserProjectRoot,
                 sourceMessageId,
                 messageIndex: msgIndex,
                 text: latestUserTurn.text,
@@ -574,8 +785,8 @@ export class TabOrchestrator {
               const ingestCheck = this.historyStore.ingestMessage({
                 agent: session.agent,
                 sessionId: session.sessionId,
-                projectKey: session.projectKey,
-                projectRoot: session.projectRoot,
+                projectKey: latestUserProjectKey,
+                projectRoot: latestUserProjectRoot,
                 sourceMessageId,
                 messageIndex: msgIndex,
                 role: "user",
@@ -594,7 +805,38 @@ export class TabOrchestrator {
             }
           }
 
-          this.historyStore.ingestVisibleTurns(session, taggedTurns);
+          if (!fileUnchanged) {
+            if (turnsToIngest.length > 0) {
+              this.historyStore.ingestVisibleTurns(session, turnsToIngest);
+            }
+            if (usedIncremental && visibleTurns.length === 0) {
+              const cachedTurns = loadCachedTurns();
+              if (cachedTurns.length > 0) {
+                visibleTurns = cachedTurns;
+              }
+            }
+            const lastTurn = turnsToIngest[turnsToIngest.length - 1];
+            const nextTurnCount =
+              usedIncremental && existingCursor
+                ? existingCursor.lastTurnCount + turnsToIngest.length
+                : turnsToIngest.length;
+            this.historyStore.setTranscriptCursor({
+              agent: session.agent,
+              sessionId: session.sessionId,
+              transcriptPath: session.transcriptPath,
+              fileSize: transcriptStat.size,
+              byteOffset: parsedByteOffset,
+              lastRecordId:
+                lastTurn?.recordId ?? (usedIncremental ? (existingCursor?.lastRecordId ?? null) : null),
+              lastTurnCount: nextTurnCount,
+              cwd: cursorCwd,
+              model: cursorModel ?? session.model ?? null,
+              provider: cursorProvider ?? session.provider ?? null,
+              contextUsedTokens: transcriptContextWindow?.usedTokens ?? null,
+              contextMaxTokens: transcriptContextWindow?.maxTokens ?? null,
+              updatedAt: this.now().toISOString(),
+            });
+          }
         } catch {
           // Non-fatal: continue with hook-provided fields if transcript is temporarily mid-flush.
         }
@@ -777,6 +1019,36 @@ export class TabOrchestrator {
         suffix.volatilePrefixViolations.length === 0 && prefixHashConsistent;
       this.sessionPrefixHashes.set(slotKey, suffix.cacheablePrefixHash);
 
+      // 4b. Pre-invocation rolling token & cost budget guard (enforced across all 4 hosts)
+      const budgetWindowMs = this.config.prediction.budgetWindowMs ?? 3_600_000;
+      const maxTokensPerWindow = this.config.prediction.maxPredictionTokensPerWindow ?? 500_000;
+      const maxCostUsdPerWindow = this.config.prediction.maxPredictionCostUsdPerWindow ?? 5.0;
+      if (maxTokensPerWindow > 0 || maxCostUsdPerWindow > 0) {
+        const sinceTimestamp = new Date(this.now().getTime() - budgetWindowMs).toISOString();
+        const rollingUsage = this.predictionStore.getRollingPredictionUsage({ sinceTimestamp });
+        const tokenBudgetExceeded =
+          maxTokensPerWindow > 0 && rollingUsage.totalTokens >= maxTokensPerWindow;
+        const costBudgetExceeded =
+          maxCostUsdPerWindow > 0 && rollingUsage.totalCostUsd >= maxCostUsdPerWindow;
+        if (tokenBudgetExceeded || costBudgetExceeded) {
+          return {
+            outcomeStatus: "skipped",
+            deliveryStatus: "abstained",
+            skipReason: "prediction_budget_exceeded",
+            session,
+            prediction: null,
+            record: null,
+            queueItem: null,
+            clipboardResult: null,
+            v2Decision: null,
+            stopHookDecision: { mode: "v1_observe" },
+            calibrationOutcome,
+            cacheMetrics: null,
+            stale: false,
+          };
+        }
+      }
+
       // 5. Execute Form A ephemeral branch prediction on host's active model/provider/auth
       let response: BranchPredictionResponse;
       try {
@@ -798,9 +1070,9 @@ export class TabOrchestrator {
           model: session.model,
           provider: session.provider,
           cacheMetrics: makeUnverifiedCacheMetrics(
-            `adapter_error: ${err instanceof Error ? err.message : String(err)}`,
+            redactSecrets(`adapter_error: ${err instanceof Error ? err.message : String(err)}`),
           ),
-          error: err instanceof Error ? err.message : String(err),
+          error: redactSecrets(err instanceof Error ? err.message : String(err)),
         };
       }
 
@@ -822,10 +1094,23 @@ export class TabOrchestrator {
       const predictionId = randomUUID();
       const createdAt = this.now().toISOString();
 
-      const effectiveCacheMetrics: CacheMetrics = {
+      const effectiveCacheMetrics: CacheMetrics = sanitizeCacheMetrics({
         ...response.cacheMetrics,
         prefixConsistent: response.cacheMetrics.prefixConsistent && clientPrefixConsistent,
-      };
+      });
+      // Record actual host token/cost usage in the rolling budget ledger (even if discarded stale).
+      this.predictionStore.recordPredictionUsage({
+        predictionId,
+        agent: session.agent,
+        sessionId: session.sessionId,
+        projectKey: session.projectKey,
+        inputTokens: effectiveCacheMetrics.inputTokens,
+        cachedInputTokens: effectiveCacheMetrics.cachedInputTokens,
+        cacheCreationInputTokens: effectiveCacheMetrics.cacheCreationInputTokens,
+        outputTokens: effectiveCacheMetrics.outputTokens,
+        extraCostUsd: effectiveCacheMetrics.extraCostUsd,
+        createdAt,
+      });
       const responseWithPrefixMetrics: BranchPredictionResponse = {
         ...response,
         cacheMetrics: effectiveCacheMetrics,
@@ -836,7 +1121,7 @@ export class TabOrchestrator {
           { ...responseWithPrefixMetrics, stale: true },
           { confidenceThreshold: this.config.prediction.confidenceThreshold },
         );
-        const staleRecord: PredictionRecord = {
+        const staleRecord: PredictionRecord = sanitizePredictionRecord({
           id: predictionId,
           agent: session.agent,
           sessionId: session.sessionId,
@@ -859,41 +1144,45 @@ export class TabOrchestrator {
           stale: true,
           deliveryStatus: "stale",
           createdAt,
-        };
-        this.predictionStore.savePrediction(staleRecord);
-        recordStatuslineSnapshot(this.paths, {
-          predictionId,
-          agent: session.agent,
-          sessionId: session.sessionId,
-          projectKey: session.projectKey,
-          projectRoot: session.projectRoot,
-          cwd: session.cwd,
-          decision: "ABSTAIN",
-          deliveryStatus: "stale",
-          suggestion: null,
-          kind: null,
-          confidence: 0,
-          model: staleRecord.model,
-          provider: staleRecord.provider,
-          cacheMetrics: {
-            status: effectiveCacheMetrics.status,
-            hitRate: effectiveCacheMetrics.hitRate,
-            inputTokens: effectiveCacheMetrics.inputTokens,
-            cachedInputTokens: effectiveCacheMetrics.cachedInputTokens,
-            cacheCreationInputTokens: effectiveCacheMetrics.cacheCreationInputTokens,
-            outputTokens: effectiveCacheMetrics.outputTokens,
-            latencyMs: effectiveCacheMetrics.latencyMs,
-            prefixConsistent: effectiveCacheMetrics.prefixConsistent,
-          },
-          clipboard: {
-            written: false,
-            status: "skipped_disabled",
-            reason: "Discarded stale prediction",
-          },
-          stale: true,
-          createdAt,
-          updatedAt: createdAt,
         });
+        this.predictionStore.savePrediction(staleRecord);
+        // Only update statusline snapshot if this slot has NOT already been superseded by a newer prediction.
+        if (isLatestSlot()) {
+          recordStatuslineSnapshot(this.paths, {
+            predictionId,
+            predictionSequence,
+            agent: session.agent,
+            sessionId: session.sessionId,
+            projectKey: session.projectKey,
+            projectRoot: session.projectRoot,
+            cwd: session.cwd,
+            decision: "ABSTAIN",
+            deliveryStatus: "stale",
+            suggestion: null,
+            kind: null,
+            confidence: 0,
+            model: staleRecord.model,
+            provider: staleRecord.provider,
+            cacheMetrics: {
+              status: effectiveCacheMetrics.status,
+              hitRate: effectiveCacheMetrics.hitRate,
+              inputTokens: effectiveCacheMetrics.inputTokens,
+              cachedInputTokens: effectiveCacheMetrics.cachedInputTokens,
+              cacheCreationInputTokens: effectiveCacheMetrics.cacheCreationInputTokens,
+              outputTokens: effectiveCacheMetrics.outputTokens,
+              latencyMs: effectiveCacheMetrics.latencyMs,
+              prefixConsistent: effectiveCacheMetrics.prefixConsistent,
+            },
+            clipboard: {
+              written: false,
+              status: "skipped_disabled",
+              reason: "Discarded stale prediction",
+            },
+            stale: true,
+            createdAt,
+            updatedAt: createdAt,
+          });
+        }
 
         return {
           outcomeStatus: "discarded_stale",
@@ -931,6 +1220,8 @@ export class TabOrchestrator {
       let stopHookDecision: StopHookDecision = { mode: "v1_observe" };
 
       if (parsed.decision === "SUGGEST" && parsed.suggestion) {
+        let lateSessionMutated = false;
+
         // 8a. Optional V2 opt-in auto-hook injection check (strictly off by default
         // and disabled for adapters that do not support synchronous V2 continuation inject)
         if (
@@ -938,39 +1229,148 @@ export class TabOrchestrator {
           this.config.v2.enabled === true &&
           adapter.capabilities.supportsV2ContinuationInject === true
         ) {
-          const metrics = this.predictionStore.computeEvaluationMetrics();
-          const turnId = session.turnId ?? fingerprintBefore ?? predictionId;
-          v2Decision = this.v2Gate.evaluateInjection({
-            config: this.config,
-            agent: session.agent,
-            sessionId: session.sessionId,
-            projectKey: session.projectKey,
-            projectRoot: session.projectRoot,
-            turnId,
-            predictionId,
-            prediction: parsed,
-            evaluationMetrics: metrics,
-            v1ReliabilityOverride:
-              options.v1ReliabilityOverride ?? this.config.v2.v1ReliabilityOverride,
-            extraDisarmedScopes: options.extraDisarmedScopes,
-            sessionMutated: false,
-            stopHookActive: options.stopHookActive,
-            hasBackgroundWork: options.hasBackgroundWork,
-            isSubagent: options.isSubagent,
-            hasPendingQuestion: options.hasPendingQuestion,
-            contextWindow: effectiveContextWindow,
-            objectiveProjectState,
-            visibleTurns,
-            lastAssistantMessage: options.lastAssistantMessage,
-            pendingDialog: options.pendingDialog,
-          });
+          // Run late-binding pre-commit re-check BEFORE `v2Gate.evaluateInjection(...)`
+          // so SQLite V2 state (`admitOnce`, `consecutiveAutoTurns`, `recentSuggestionHashes`,
+          // `lastProgressFingerprint`) is NEVER committed when config/disarm/abort/fingerprint
+          // invalidates injection.
+          let preCommitDenial: { reason: V2GateDecision["reason"]; detail: string } | null = null;
+          let effectiveV2Config = this.config;
+
+          if (controller.signal.aborted || !isLatestSlot()) {
+            preCommitDenial = {
+              reason: "session_mutated",
+              detail: "Late-binding V2 pre-commit re-check failed: session slot aborted or superseded.",
+            };
+          } else if (existsSync(this.paths.configPath)) {
+            let shouldReloadDiskConfig = true;
+            if (this.inMemoryConfigDiskHash !== null) {
+              try {
+                const currentDiskHash = sha256(readFileSync(this.paths.configPath, "utf8"));
+                if (currentDiskHash === this.inMemoryConfigDiskHash) {
+                  shouldReloadDiskConfig = false;
+                }
+              } catch {
+                shouldReloadDiskConfig = true;
+              }
+            }
+            if (shouldReloadDiskConfig) {
+              try {
+                const freshConfig = loadConfig(this.paths);
+                if (
+                  freshConfig.v2.configValidationErrors &&
+                  freshConfig.v2.configValidationErrors.length > 0
+                ) {
+                  preCommitDenial = {
+                    reason: "config_validation_error",
+                    detail: `Late-binding config validation error: ${freshConfig.v2.configValidationErrors.join("; ")}`,
+                  };
+                } else if (!freshConfig.enabled || !freshConfig.v2.enabled) {
+                  preCommitDenial = {
+                    reason: "v2_disabled",
+                    detail: "Late-binding V2 pre-commit re-check failed: V2 was disabled on disk.",
+                  };
+                } else {
+                  const freshDisarm = this.v2Gate.isDisarmed(
+                    {
+                      agent: session.agent,
+                      sessionId: session.sessionId,
+                      projectKey: session.projectKey,
+                      projectRoot: session.projectRoot,
+                    },
+                    freshConfig.v2.disarmedScopes,
+                    options.extraDisarmedScopes,
+                  );
+                  if (freshDisarm.disarmed) {
+                    preCommitDenial = {
+                      reason: "scope_disarmed",
+                      detail: `Late-binding V2 pre-commit re-check failed: scope '${freshDisarm.matchedScope ?? "*"}' was disarmed.`,
+                    };
+                  } else {
+                    effectiveV2Config = freshConfig;
+                  }
+                }
+              } catch (err) {
+                preCommitDenial = {
+                  reason: "config_validation_error",
+                  detail: `Late-binding config reload failed closed: ${err instanceof Error ? err.message : String(err)}`,
+                };
+              }
+            }
+          }
+
+          if (!preCommitDenial && fingerprintBefore !== null) {
+            const commitFingerprint = await adapter
+              .snapshotSessionFingerprint(session)
+              .catch(() => null);
+            if (commitFingerprint !== null && commitFingerprint !== fingerprintBefore) {
+              preCommitDenial = {
+                reason: "session_mutated",
+                detail: "Late-binding V2 pre-commit re-check failed: session fingerprint mutated before injection.",
+              };
+            }
+          }
+
+          if (preCommitDenial) {
+            v2Decision = {
+              allowed: false,
+              reason: preCommitDenial.reason as Exclude<V2GateDecision["reason"], "allowed">,
+              detail: preCommitDenial.detail,
+              failOpenToHostStop: true,
+            };
+            if (preCommitDenial.reason === "session_mutated") {
+              lateSessionMutated = true;
+            }
+          } else {
+            const metrics = this.predictionStore.computeEvaluationMetrics();
+            const turnId = session.turnId ?? fingerprintBefore ?? predictionId;
+            const turnStateHash = !objectiveProjectState?.isGitRepo
+              ? computeTurnStateHash({
+                  visibleTurns,
+                  lastAssistantMessage: options.lastAssistantMessage,
+                  cwd: session.cwd,
+                  includeWorkspaceStat: true,
+                })
+              : null;
+            v2Decision = this.v2Gate.evaluateInjection({
+              config: effectiveV2Config,
+              agent: session.agent,
+              sessionId: session.sessionId,
+              projectKey: session.projectKey,
+              projectRoot: session.projectRoot,
+              turnId,
+              predictionId,
+              prediction: parsed,
+              evaluationMetrics: metrics,
+              v1ReliabilityOverride:
+                options.v1ReliabilityOverride ?? effectiveV2Config.v2.v1ReliabilityOverride,
+              extraDisarmedScopes: options.extraDisarmedScopes,
+              sessionMutated: false,
+              stopHookActive: options.stopHookActive,
+              hasBackgroundWork: options.hasBackgroundWork,
+              isSubagent: options.isSubagent,
+              hasPendingQuestion: options.hasPendingQuestion,
+              contextWindow: effectiveContextWindow,
+              objectiveProjectState,
+              turnStateHash: turnStateHash ?? undefined,
+              visibleTurns,
+              lastAssistantMessage: options.lastAssistantMessage,
+              pendingDialog: options.pendingDialog,
+            });
+          }
         }
 
-        if (v2Decision?.allowed) {
+        if (lateSessionMutated) {
+          // Do NOT fall through to deliver a stale suggestion to clipboard or queue.
+          deliveryStatus = "stale";
+          outcomeStatus = "discarded_stale";
+          stopHookDecision = { mode: "v1_observe" };
+        } else if (v2Decision?.allowed) {
           this.historyStore.recordGeneratedDigest(v2Decision.payload.text, "v2_injected", {
             predictionId,
             agent: session.agent,
+            projectKey: session.projectKey,
             sessionId: session.sessionId,
+            turnId: v2Decision.payload.metadata.turnId,
           });
           deliveryStatus = "v2_injected";
           outcomeStatus = "v2_injected";
@@ -1000,7 +1400,7 @@ export class TabOrchestrator {
           deliveryStatus = wroteClipboard ? "clipboard" : "queue_only";
           outcomeStatus = wroteClipboard ? "delivered_clipboard" : "queued_only";
 
-          queueItem = {
+          queueItem = sanitizeQueueItem({
             id: randomUUID(),
             predictionId,
             agent: session.agent,
@@ -1015,16 +1415,13 @@ export class TabOrchestrator {
             cacheStatus: parsed.cacheMetrics.status,
             clipboardStatus: clipboardResult?.clipboardStatus ?? "skipped_disabled",
             consumed: false,
+            predictionSequence,
             createdAt,
-          };
+          });
           this.predictionStore.enqueueSuggestion(queueItem);
 
           try {
-            writeFileAtomic(
-              this.paths.latestSuggestionPath,
-              `${JSON.stringify(queueItem, null, 2)}\n`,
-              0o600,
-            );
+            writeLatestSuggestionMonotonic(this.paths.latestSuggestionPath, queueItem);
           } catch {
             // Non-fatal: SQLite queue remains authoritative.
           }
@@ -1070,15 +1467,16 @@ export class TabOrchestrator {
               sessionId: session.sessionId,
               projectKey: session.projectKey,
               turnId,
-              reason:
+              reason: redactSecrets(
                 parsed.humanRequiredReason ??
-                "Prediction requires human confirmation (HUMAN_REQUIRED).",
+                  "Prediction requires human confirmation (HUMAN_REQUIRED).",
+              ),
               triggers: [
                 parsed.safetyGateTriggered
                   ? `safety_gate:${parsed.safetyGateTriggered}`
                   : "model_human_required",
               ],
-              evidence: parsed.reasoning?.trim() ? [parsed.reasoning.trim()] : [],
+              evidence: parsed.reasoning?.trim() ? [redactSecrets(parsed.reasoning.trim())] : [],
               pausedAt: createdAt,
             });
           }
@@ -1108,9 +1506,9 @@ export class TabOrchestrator {
         : parsed;
       const normalizedSug =
         effectiveDecision === "SUGGEST" && parsed.suggestion
-          ? sanitizeSingleLine(parsed.suggestion, 1000)
+          ? redactSecrets(sanitizeSingleLine(parsed.suggestion, 1000))
           : null;
-      const record: PredictionRecord = {
+      const record: PredictionRecord = sanitizePredictionRecord({
         id: predictionId,
         agent: session.agent,
         sessionId: session.sessionId,
@@ -1130,15 +1528,16 @@ export class TabOrchestrator {
         model: parsed.model ?? session.model,
         provider: parsed.provider ?? session.provider,
         cacheMetrics: parsed.cacheMetrics,
-        stale: false,
+        stale: deliveryStatus === "stale",
         deliveryStatus,
         createdAt,
-      };
+      });
       this.predictionStore.savePrediction(record);
 
       const clipboardWritten = clipboardResult?.status === "written";
       const statusSnapshot: StatuslinePredictionSnapshot = {
         predictionId: record.id,
+        predictionSequence,
         agent: session.agent,
         sessionId: session.sessionId,
         projectKey: session.projectKey,
@@ -1166,7 +1565,12 @@ export class TabOrchestrator {
           status: clipboardResult?.clipboardStatus ?? "skipped_disabled",
           ...(clipboardResult?.status ? { managerStatus: clipboardResult.status } : {}),
           ...(clipboardResult?.backend ? { backend: clipboardResult.backend } : {}),
-          ...(clipboardResult?.reason ? { reason: clipboardResult.reason } : {}),
+          ...(clipboardResult?.ownershipToken !== undefined ||
+          clipboardResult?.changeTokenAfter !== undefined
+            ? { token: clipboardResult.ownershipToken ?? clipboardResult.changeTokenAfter ?? null }
+            : {}),
+          ...(clipboardResult?.ownerPid !== undefined ? { ownerPid: clipboardResult.ownerPid } : {}),
+          ...(clipboardResult?.reason ? { reason: redactSecrets(clipboardResult.reason) } : {}),
           ...(clipboardWritten ? { writtenAt: createdAt } : {}),
         },
         stale: record.stale,
@@ -1187,7 +1591,7 @@ export class TabOrchestrator {
         stopHookDecision,
         calibrationOutcome,
         cacheMetrics: parsed.cacheMetrics,
-        stale: false,
+        stale: deliveryStatus === "stale",
         ...(response.error ? { adapterError: response.error } : {}),
       };
     } finally {
@@ -1205,6 +1609,57 @@ export class TabOrchestrator {
       } catch {
         // Best-effort lease release on shutdown
       }
+    }
+  }
+
+  getPaths(): TabPaths {
+    return this.paths;
+  }
+
+  /**
+   * Roll back uncommitted `v2_injected` persistence (`generated_digests`,
+   * `predictions.delivery_status`, and `v2Gate` turn admission / circuit state)
+   * when a host commit boundary cancels injection after `handleStopEvent` returned.
+   */
+  rollbackUncommittedV2Injection(
+    result: OrchestratorRunResult,
+    reason = "cancelled_at_host_commit_boundary",
+  ): void {
+    if (result.deliveryStatus !== "v2_injected" || !result.session) {
+      return;
+    }
+
+    const predictionId = result.record?.id;
+    const isMutated = reason === "session_mutated" || reason === "host_not_idle";
+    const nextDeliveryStatus: PredictionDeliveryStatus = isMutated ? "stale" : "abstained";
+
+    this.db.transaction(() => {
+      if (predictionId) {
+        this.historyStore.deleteGeneratedDigestByPredictionId(predictionId, "v2_injected");
+        this.predictionStore.updatePredictionDeliveryStatus(predictionId, nextDeliveryStatus, {
+          stale: isMutated,
+          reasoning: `Rolled back uncommitted v2_injected turn (${reason}).`,
+        });
+      }
+
+      if (result.v2Decision?.allowed) {
+        const sessionKey = buildSessionGateKey(result.session!.agent, result.session!.sessionId);
+        this.v2Gate.rollbackUncommittedAdmission({
+          sessionKey,
+          turnId: result.v2Decision.payload.metadata.turnId,
+          suggestionText: result.v2Decision.payload.text,
+          previousProgressFingerprint: result.v2Decision.previousProgressFingerprint,
+        });
+      }
+    });
+
+    result.deliveryStatus = nextDeliveryStatus;
+    result.outcomeStatus = isMutated ? "discarded_stale" : "abstained";
+    result.stale = isMutated;
+    result.stopHookDecision = { mode: "v1_observe" };
+    if (result.record) {
+      result.record.deliveryStatus = nextDeliveryStatus;
+      result.record.stale = isMutated;
     }
   }
 
@@ -1257,7 +1712,7 @@ export function createPiRuntimeDeps(
           result.record.decision === "SUGGEST" &&
           result.record.deliveryStatus !== "human_required" &&
           result.record.suggestion
-            ? result.record.suggestion
+            ? redactSecrets(result.record.suggestion)
             : null;
         handle.setLatestSuggestion?.(usableSuggestion);
       }
@@ -1271,7 +1726,7 @@ export function createPiRuntimeDeps(
           projectKey: result.record.projectKey,
           decision: result.record.decision,
           deliveryStatus: result.record.deliveryStatus,
-          suggestion: result.record.suggestion,
+          suggestion: result.record.suggestion ? redactSecrets(result.record.suggestion) : null,
           kind: result.record.kind,
           confidence: result.record.confidence,
           model: result.record.model,
@@ -1291,14 +1746,28 @@ export function createPiRuntimeDeps(
             status: result.clipboardResult?.clipboardStatus ?? "skipped_disabled",
             ...(result.clipboardResult?.status ? { managerStatus: result.clipboardResult.status } : {}),
             ...(result.clipboardResult?.backend ? { backend: result.clipboardResult.backend } : {}),
-            ...(result.clipboardResult?.reason ? { reason: result.clipboardResult.reason } : {}),
+            ...(result.clipboardResult?.reason
+              ? { reason: redactSecrets(result.clipboardResult.reason) }
+              : {}),
             ...(clipboardWritten ? { writtenAt: result.record.createdAt } : {}),
           },
           stale: result.stale,
           createdAt: result.record.createdAt,
           updatedAt: result.record.createdAt,
         };
-        handle.ctx.ui.setStatus("tab-intent", formatPiStatusline(piSnapshot));
+        const statuslineState = readStatuslineStateFile(orchestrator.getPaths().statuslineStatePath);
+        const activeClipboard = statuslineState?.activeClipboard ?? null;
+        const clipboardOwnershipLive =
+          clipboardWritten &&
+          activeClipboard !== null &&
+          activeClipboard.predictionId === piSnapshot.predictionId;
+        handle.ctx.ui.setStatus(
+          "tab-intent",
+          formatPiStatusline(piSnapshot, {
+            activeClipboard,
+            clipboardOwnershipLive,
+          }),
+        );
       }
     }
 
@@ -1377,10 +1846,50 @@ export function createPiRuntimeDeps(
       });
 
       if (result.v2Decision?.allowed) {
+        // Late-binding re-check immediately before returning approval to Pi `agent_before_settle`.
+        const cancelPiV2 = (reason: string) => {
+          orchestrator.rollbackUncommittedV2Injection(result, reason);
+          return { approved: false, reason, evaluated: true } as const;
+        };
+        if (handle.mutationController.signal.aborted) {
+          return cancelPiV2("session_mutated");
+        }
+        const currentLeafId = ctx.sessionManager.getLeafId();
+        if (handle.baseLeafId !== null && currentLeafId !== handle.baseLeafId) {
+          return cancelPiV2("session_mutated");
+        }
+        if (existsSync(orchestrator.paths.configPath)) {
+          try {
+            const freshCfg = loadConfig(orchestrator.paths);
+            if (!freshCfg.enabled || !freshCfg.v2.enabled) {
+              return cancelPiV2("v2_disabled");
+            }
+            const freshDisarm = orchestrator.v2Gate.isDisarmed(
+              {
+                agent: "pi",
+                sessionId: stopEvent.sessionId,
+                projectKey: identity.projectKey,
+                projectRoot: identity.projectRoot,
+              },
+              freshCfg.v2.disarmedScopes,
+            );
+            if (freshDisarm.disarmed) {
+              return cancelPiV2("scope_disarmed");
+            }
+          } catch {
+            return cancelPiV2("config_validation_error");
+          }
+        }
         return {
           approved: true,
           prompt: result.v2Decision.payload.text,
           evaluated: true,
+          rollback: (reason?: string) => {
+            orchestrator.rollbackUncommittedV2Injection(
+              result,
+              reason ?? "cancelled_at_pi_commit_boundary",
+            );
+          },
         };
       }
 

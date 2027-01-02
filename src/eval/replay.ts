@@ -33,10 +33,12 @@ import type { PredictionStore } from "../storage/prediction-store.ts";
 import {
   ALL_BASELINES,
   makeUnverifiedOfflineCacheMetrics,
+  maskReplaySample,
   runAlwaysHumanRequiredBaseline,
   runNaiveContinueBaseline,
   runOfflineHeuristicSimulator,
   type BaselineId,
+  type MaskedReplaySample,
   type ReplayModelRunner,
   type ReplayPredictorInput,
   type ReplayTurnSample,
@@ -76,6 +78,8 @@ export interface OfflineReplayOptions {
 }
 
 export interface ReplaySampleOutcome {
+  /** Optional explicit task identifier propagated from `ReplayTurnSample.taskId`. */
+  taskId?: string;
   sessionId: string;
   turnIndex: number;
   turnTimestamp: string;
@@ -225,18 +229,18 @@ function detectReplayTaskComplete(
   return false;
 }
 
-function selectSamplesByStrategy(
-  samples: ReplayTurnSample[],
+function selectSamplesByStrategy<T>(
+  samples: T[],
   maxSamples: number,
   sampling: ReplaySamplingStrategy,
-): ReplayTurnSample[] {
+): T[] {
   if (samples.length <= maxSamples) return samples;
   if (sampling === "recent") {
     return samples.slice(samples.length - maxSamples);
   }
   if (sampling === "stratified") {
     if (maxSamples === 1) return [samples[samples.length - 1]!];
-    const selected: ReplayTurnSample[] = [];
+    const selected: T[] = [];
     const step = (samples.length - 1) / (maxSamples - 1);
     for (let i = 0; i < maxSamples; i++) {
       const idx = Math.min(samples.length - 1, Math.round(i * step));
@@ -247,10 +251,22 @@ function selectSamplesByStrategy(
   return samples.slice(0, maxSamples);
 }
 
+interface ReplayCandidateDescriptor {
+  sessionKey: string;
+  msgPos: number;
+  turnTimestamp: string;
+  sessionId: string;
+  turnIndex: number;
+}
+
 /**
  * Extract masked chronological `(priorTurns -> actualNextUserInput)` replay
  * samples directly from `HistoryStore`, paginating past any row cap via
  * keyset cursors.
+ *
+ * Uses two-pass O(N) selection: Pass 1 tracks `maxPriorTimestamp` in O(1) to
+ * collect lightweight candidate descriptors and selects `<= maxSamples` BEFORE
+ * Pass 2 materializes `priorTurns` copies only for selected turns.
  */
 export function extractReplaySamplesFromHistory(
   historyStore: HistoryStore,
@@ -299,8 +315,9 @@ export function extractReplaySamplesFromHistory(
     bySession.set(key, list);
   }
 
-  const samples: ReplayTurnSample[] = [];
-  for (const messages of bySession.values()) {
+  // Pass 1: collect lightweight candidate descriptors with O(1) maxPriorTimestamp tracking
+  const candidates: ReplayCandidateDescriptor[] = [];
+  for (const [sessionKey, messages] of bySession.entries()) {
     messages.sort(
       (a, b) =>
         a.timestamp.localeCompare(b.timestamp) ||
@@ -308,23 +325,12 @@ export function extractReplaySamplesFromHistory(
         a.id - b.id,
     );
 
-    const visibleHistory: VisibleTurn[] = [];
+    let maxPriorTimestamp: string | null = null;
     for (let i = 0; i < messages.length; i++) {
       const msg = messages[i]!;
-      const turn: VisibleTurn = {
-        turnIndex: visibleHistory.length,
-        messageIndex: msg.messageIndex,
-        recordId: msg.sourceMessageId,
-        role: msg.role,
-        text: msg.text,
-        provenance: msg.provenance,
-        timestamp: msg.timestamp,
-      };
-
-      const hasEarlierTurn = visibleHistory.length > 0;
-      const allPriorStrictlyEarlier = visibleHistory.every(
-        (pt) => !pt.timestamp || pt.timestamp < msg.timestamp,
-      );
+      const hasEarlierTurn = i > 0;
+      const allPriorStrictlyEarlier =
+        maxPriorTimestamp === null || maxPriorTimestamp < msg.timestamp;
 
       if (
         msg.role === "user" &&
@@ -332,33 +338,63 @@ export function extractReplaySamplesFromHistory(
         hasEarlierTurn &&
         allPriorStrictlyEarlier
       ) {
-        const priorCopy = visibleHistory.map((t) => ({ ...t }));
-        samples.push({
-          agent: msg.agent,
-          sessionId: msg.sessionId,
-          projectKey: msg.projectKey,
-          turnIndex: msg.messageIndex,
+        candidates.push({
+          sessionKey,
+          msgPos: i,
           turnTimestamp: msg.timestamp,
-          priorTurns: priorCopy,
-          actualNextUserInput: msg.text,
-          actualNextProvenance: msg.provenance,
-          requiresHumanGate: checkGatedActions(msg.text).matched,
-          isTaskComplete: detectReplayTaskComplete(priorCopy, msg.text),
+          sessionId: msg.sessionId,
+          turnIndex: msg.messageIndex,
         });
       }
 
-      visibleHistory.push(turn);
+      if (msg.timestamp && (maxPriorTimestamp === null || msg.timestamp > maxPriorTimestamp)) {
+        maxPriorTimestamp = msg.timestamp;
+      }
     }
   }
 
-  samples.sort(
+  candidates.sort(
     (a, b) =>
       a.turnTimestamp.localeCompare(b.turnTimestamp) ||
       a.sessionId.localeCompare(b.sessionId) ||
       a.turnIndex - b.turnIndex,
   );
 
-  return selectSamplesByStrategy(samples, maxSamples, sampling);
+  const selected = selectSamplesByStrategy(candidates, maxSamples, sampling);
+
+  // Pass 2: materialize `priorTurns` copies ONLY for selected turns
+  const samples: ReplayTurnSample[] = [];
+  for (const cand of selected) {
+    const messages = bySession.get(cand.sessionKey)!;
+    const msg = messages[cand.msgPos]!;
+    const priorCopy: VisibleTurn[] = [];
+    for (let j = 0; j < cand.msgPos; j++) {
+      const pm = messages[j]!;
+      priorCopy.push({
+        turnIndex: j,
+        messageIndex: pm.messageIndex,
+        recordId: pm.sourceMessageId,
+        role: pm.role,
+        text: pm.text,
+        provenance: pm.provenance,
+        timestamp: pm.timestamp,
+      });
+    }
+    samples.push({
+      agent: msg.agent,
+      sessionId: msg.sessionId,
+      projectKey: msg.projectKey,
+      turnIndex: msg.messageIndex,
+      turnTimestamp: msg.timestamp,
+      priorTurns: priorCopy,
+      actualNextUserInput: msg.text,
+      actualNextProvenance: msg.provenance,
+      requiresHumanGate: checkGatedActions(msg.text).matched,
+      isTaskComplete: detectReplayTaskComplete(priorCopy, msg.text),
+    });
+  }
+
+  return samples;
 }
 
 /**
@@ -554,7 +590,8 @@ export async function runOfflineReplay(
         }).prompt;
       }
 
-      // Execute baseline or custom model runner
+      // Execute baseline or custom model runner using ONLY strictly masked past-visible fields
+      const maskedSample: MaskedReplaySample = maskReplaySample(sample);
       let prediction: PredictionResult;
       let cacheMetrics: CacheMetrics;
 
@@ -562,12 +599,12 @@ export async function runOfflineReplay(
         prediction = runAlwaysHumanRequiredBaseline();
         cacheMetrics = prediction.cacheMetrics;
       } else if (baseline === "naive_continue") {
-        prediction = runNaiveContinueBaseline(sample);
+        prediction = runNaiveContinueBaseline(maskedSample);
         cacheMetrics = prediction.cacheMetrics;
       } else {
         const predictorInput: ReplayPredictorInput = {
           baseline,
-          sample,
+          sample: maskedSample,
           promptSuffix,
           soulPack,
           projectHistorySnippets,
@@ -670,6 +707,7 @@ export async function runOfflineReplay(
       }
 
       perSample.push({
+        ...(sample.taskId !== undefined ? { taskId: sample.taskId } : {}),
         sessionId: sample.sessionId,
         turnIndex: sample.turnIndex,
         turnTimestamp: sample.turnTimestamp,

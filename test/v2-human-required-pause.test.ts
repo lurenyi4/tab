@@ -279,6 +279,8 @@ describe("V2 uncertainty-triggered HUMAN_REQUIRED pause & sticky SQLite resume",
         turnId: "turn-3",
         prediction: makeSuggestPrediction("Run pnpm test", 0.92),
         lastAssistantMessage: "Ran typecheck and tests: 12 passed, 0 failed.",
+        contextWindow: { usedTokens: 20_000, maxTokens: 200_000 },
+        repoStateHash: "hash-sticky-3",
         v1ReliabilityOverride: override,
       });
       assert.equal(d3.allowed, true);
@@ -805,6 +807,8 @@ describe("V2 uncertainty-triggered HUMAN_REQUIRED pause & sticky SQLite resume",
         turnId: "turn-race-1",
         prediction: makeSuggestPrediction("Run pnpm test", 0.92),
         lastAssistantMessage: "Ran pnpm test: 10 passed, 0 failed.",
+        contextWindow: { usedTokens: 20_000, maxTokens: 200_000 },
+        repoStateHash: "hash-race-1",
         v1ReliabilityOverride: { acknowledged: true, reason: "test override" },
       });
 

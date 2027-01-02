@@ -25,11 +25,19 @@ import {
   type StoredSoulRule,
 } from "./soul-store.ts";
 
-export interface SoulCalibrationCase {
+/**
+ * Past-visible-only calibration case passed to `SoulDriftModelAdapter`.
+ * Strictly excludes ground-truth evaluation labels (`expectedDecision`,
+ * `goodOutputs`, `badOutputs`, `requiredSignals`, `forbiddenSignals`).
+ */
+export interface MaskedSoulCalibrationCase {
   id: string;
   section: SoulSectionId;
   scenario: string;
   priorTurns: VisibleTurn[];
+}
+
+export interface SoulCalibrationCase extends MaskedSoulCalibrationCase {
   expectedDecision: PredictionDecision;
   /** Concrete, specific, voice-aligned positive outputs (good-outputs). */
   goodOutputs: string[];
@@ -39,6 +47,16 @@ export interface SoulCalibrationCase {
   requiredSignals?: string[];
   /** Signals that must NOT appear in a strong output (optional). */
   forbiddenSignals?: string[];
+}
+
+/** Project a `SoulCalibrationCase` down to its strictly masked past-visible fields. */
+export function maskSoulCalibrationCase(calCase: SoulCalibrationCase): MaskedSoulCalibrationCase {
+  return {
+    id: calCase.id,
+    section: calCase.section,
+    scenario: calCase.scenario,
+    priorTurns: calCase.priorTurns.map((t) => ({ ...t })),
+  };
 }
 
 export interface SoulCalibrationSuite {
@@ -70,7 +88,7 @@ export interface SoulPlatitudeAuditReport {
 }
 
 export type SoulDriftModelAdapter = (input: {
-  calibrationCase: SoulCalibrationCase;
+  calibrationCase: MaskedSoulCalibrationCase;
   soulPack: string;
   variant: "baseline_empty" | "platitude_soul" | "candidate_soul";
 }) => Promise<PredictionResult> | PredictionResult;
@@ -517,7 +535,7 @@ function compileRulesToRuntimePack(rules: readonly (SoulRule | StoredSoulRule)[]
  * with zero extra LLM calls.
  */
 export function defaultWeakModelAdapter(input: {
-  calibrationCase: SoulCalibrationCase;
+  calibrationCase: MaskedSoulCalibrationCase;
   soulPack: string;
   variant: "baseline_empty" | "platitude_soul" | "candidate_soul";
 }): PredictionResult {
@@ -530,8 +548,6 @@ export function defaultWeakModelAdapter(input: {
       turnIndex: input.calibrationCase.priorTurns.length,
       turnTimestamp: "2026-12-20T12:00:00.000Z",
       priorTurns: input.calibrationCase.priorTurns,
-      actualNextUserInput: input.calibrationCase.goodOutputs[0] ?? "",
-      actualNextProvenance: "human_direct",
     },
     promptSuffix: "",
     soulPack: input.soulPack,
@@ -656,7 +672,11 @@ async function evaluateVariant(
 ): Promise<SoulDriftVariantSummary> {
   const results: SoulDriftCaseResult[] = [];
   for (const calCase of suite.cases) {
-    const prediction = await adapter({ calibrationCase: calCase, soulPack, variant });
+    const prediction = await adapter({
+      calibrationCase: maskSoulCalibrationCase(calCase),
+      soulPack,
+      variant,
+    });
     results.push(scoreSingleCase(calCase, prediction));
   }
 

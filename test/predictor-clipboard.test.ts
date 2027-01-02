@@ -1556,7 +1556,9 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
     assert.equal(psRes.queuedOnly, true);
     assert.equal(psSetCalls, 0);
 
-    // 4. Windows clip.exe fallback: 3 consecutive writes in default `guard` mode succeed without Linux ownerPid errors
+    // 4. Windows clip.exe fallback (write_only_no_ownership):
+    // MUST fail closed in default `guard` mode (never overwrite user clipboard without ownership proof),
+    // and succeed only when mode === "always" or explicit `manual: true`.
     const clipWrites: string[] = [];
     const clipDeps = makeMockDeps({
       platform: "win32",
@@ -1567,23 +1569,45 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
         return { ok: true, exitCode: 0, stdout: "" };
       },
     }).deps;
-    const clipMgr = new ClipboardManager({ deps: clipDeps, config: { mode: "guard" } });
-    for (let i = 1; i <= 3; i++) {
-      const res = await clipMgr.writeSuggestion({
-        text: `Windows clip suggestion #${i}`,
-        predictionId: `clip-${i}`,
-        predictionTimestampMs: 1000 * i,
-        predictionSequence: i,
-      });
-      assert.equal(res.status, "written", `Write #${i} via clip.exe must succeed in guard mode`);
-      assert.equal(res.backend, "clip");
-      assert.equal(res.queuedOnly, false);
-      assert.ok(!(res.reason ?? "").includes("ownerPid"));
-    }
+    const clipGuardMgr = new ClipboardManager({ deps: clipDeps, config: { mode: "guard" } });
+    const guardRes = await clipGuardMgr.writeSuggestion({
+      text: "Windows clip suggestion blocked in guard mode",
+      predictionId: "clip-guard-1",
+      predictionTimestampMs: 1000,
+      predictionSequence: 1,
+    });
+    assert.equal(guardRes.status, "skipped_user_owns_clipboard");
+    assert.equal(guardRes.clipboardStatus, "skipped_user_owns_clipboard");
+    assert.equal(guardRes.backend, "clip");
+    assert.equal(guardRes.queuedOnly, true);
+    assert.equal(clipWrites.length, 0);
+
+    // Explicit manual: true (`tab clip`) is allowed on write_only_no_ownership
+    const manualRes = await clipGuardMgr.writeSuggestion({
+      text: "Windows clip manual suggestion",
+      predictionId: "clip-manual-1",
+      predictionTimestampMs: 2000,
+      predictionSequence: 2,
+      manual: true,
+    });
+    assert.equal(manualRes.status, "written");
+    assert.equal(manualRes.backend, "clip");
+    assert.equal(manualRes.queuedOnly, false);
+
+    // Explicit mode: "always" is allowed on write_only_no_ownership
+    const clipAlwaysMgr = new ClipboardManager({ deps: clipDeps, config: { mode: "always" } });
+    const alwaysRes = await clipAlwaysMgr.writeSuggestion({
+      text: "Windows clip always suggestion",
+      predictionId: "clip-always-1",
+      predictionTimestampMs: 3000,
+      predictionSequence: 3,
+    });
+    assert.equal(alwaysRes.status, "written");
+    assert.equal(alwaysRes.backend, "clip");
+    assert.equal(alwaysRes.queuedOnly, false);
     assert.deepEqual(clipWrites, [
-      "Windows clip suggestion #1",
-      "Windows clip suggestion #2",
-      "Windows clip suggestion #3",
+      "Windows clip manual suggestion",
+      "Windows clip always suggestion",
     ]);
   });
 });

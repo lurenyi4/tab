@@ -95,6 +95,7 @@ describe("ClaudeAdapter", () => {
 
     const adapter = new ClaudeAdapter({
       claudeBinary: "/usr/local/bin/claude",
+      verifyToolConstraint: () => ({ enforced: true }),
       env: {
         PATH: "/usr/bin:/bin",
         ANTHROPIC_API_KEY: "sk-ant-test-preserve-me",
@@ -668,6 +669,7 @@ describe("ClaudeAdapter", () => {
 
     const adapter = new ClaudeAdapter({
       claudeConfigDir: fakeClaudeDir,
+      verifyToolConstraint: () => ({ enforced: true }),
       commandRunner: async () => {
         // Simulate user appending a new turn to main transcript while fork is running!
         writeFileSync(

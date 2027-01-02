@@ -15,12 +15,13 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ensureTabHome,
   loadConfig,
+  redactJsonPayloadString,
   resolveTabPaths,
   writeFileAtomic,
   type AgentId,
@@ -273,7 +274,7 @@ export async function handleStopHookCommand(
         paths.locksDir,
         `hook-${options.agent}-${process.pid}-${randomUUID()}.json`,
       );
-      writeFileAtomic(payloadFile, rawText, 0o600);
+      writeFileAtomic(payloadFile, redactJsonPayloadString(rawText), 0o600);
 
       const cliEntry = options.cliEntryPath ?? defaultCliEntryPath();
       const workerArgs = [cliEntry, "hook", "worker", options.agent, "--payload-file", payloadFile];
@@ -321,7 +322,47 @@ export async function handleStopHookCommand(
       const result = await orchestrator.handleStopEvent(stopEvent, {
         syncV2: effectiveSyncV2,
       });
-      const formatted = adapter.formatStopHookOutput?.(result.stopHookDecision) ?? {
+      let finalStopHookDecision = result.stopHookDecision;
+      if (finalStopHookDecision.mode === "v2_inject" && result.session) {
+        let invalidationReason: string | null = null;
+        if (existsSync(paths.configPath)) {
+          try {
+            const freshConfig = loadConfig(paths);
+            if (!freshConfig.enabled || !freshConfig.v2.enabled) {
+              invalidationReason = "v2_disabled";
+            } else {
+              const disarmCheck = orchestrator.v2Gate.isDisarmed(
+                {
+                  agent: result.session.agent,
+                  sessionId: result.session.sessionId,
+                  projectKey: result.session.projectKey,
+                  projectRoot: result.session.projectRoot,
+                },
+                freshConfig.v2.disarmedScopes,
+              );
+              if (disarmCheck.disarmed) {
+                invalidationReason = "scope_disarmed";
+              }
+            }
+          } catch {
+            invalidationReason = "config_validation_error";
+          }
+        }
+        const expectedFp = result.record?.baseFingerprint ?? stopEvent.sessionFingerprint ?? null;
+        if (!invalidationReason && expectedFp) {
+          const freshFp = await adapter
+            .snapshotSessionFingerprint(result.session)
+            .catch(() => null);
+          if (freshFp !== null && freshFp !== expectedFp) {
+            invalidationReason = "session_mutated";
+          }
+        }
+        if (invalidationReason) {
+          orchestrator.rollbackUncommittedV2Injection(result, invalidationReason);
+          finalStopHookDecision = { mode: "v1_observe" };
+        }
+      }
+      const formatted = adapter.formatStopHookOutput?.(finalStopHookDecision) ?? {
         exitCode: 0,
         stdout: "{}",
       };
