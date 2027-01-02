@@ -21,8 +21,11 @@
 import {
   DEFAULT_PREDICTION_CONFIG,
   checkGatedActions,
+  containsNoAiMarker,
+  containsSecret,
   redactSecrets,
   sanitizeSingleLine,
+  stripNoAiMarkers,
   truncateHead,
   type CacheMetrics,
   type GatedActionPattern,
@@ -428,7 +431,16 @@ function parseAlternates(
     if (!rawText) continue;
 
     const unwrapped = stripAccidentalSuggestionWrappers(rawText);
-    const sanitized = sanitizeSingleLine(unwrapped.text, maxSuggestionChars);
+    let cleanedText = unwrapped.text;
+    if (containsSecret(cleanedText)) {
+      cleanedText = redactSecrets(cleanedText);
+      warnings.push("redacted_secret_in_alternate");
+    }
+    if (containsNoAiMarker(cleanedText)) {
+      cleanedText = stripNoAiMarkers(cleanedText);
+      warnings.push("stripped_no_ai_marker_in_alternate");
+    }
+    const sanitized = sanitizeSingleLine(cleanedText, maxSuggestionChars);
     if (!sanitized) continue;
 
     const dedupeKey = sanitized.toLowerCase();
@@ -661,13 +673,23 @@ export function parsePredictionOutput(
     });
   }
 
-  // Strip accidental wrappers & sanitize to TUI-safe single line
+  // Strip accidental wrappers, redact secrets, strip [noAI] markers, & sanitize to TUI-safe single line
   const unwrapped = stripAccidentalSuggestionWrappers(obj.suggestion);
   if (unwrapped.stripped) {
     warnings.push("stripped_suggestion_wrapper");
   }
 
-  const sanitized = sanitizeSingleLine(unwrapped.text, maxSuggestionChars);
+  let cleanedSuggestion = unwrapped.text;
+  if (containsSecret(cleanedSuggestion)) {
+    cleanedSuggestion = redactSecrets(cleanedSuggestion);
+    warnings.push("redacted_secret_in_suggestion");
+  }
+  if (containsNoAiMarker(cleanedSuggestion)) {
+    cleanedSuggestion = stripNoAiMarkers(cleanedSuggestion);
+    warnings.push("stripped_no_ai_marker_in_suggestion");
+  }
+
+  const sanitized = sanitizeSingleLine(cleanedSuggestion, maxSuggestionChars);
 
   // Offerable prompt guard (rejects lone `-`, `...`, empty punctuation, raw JSON, wake echoes)
   const offerableCheck = offerablePromptSuggestion(sanitized);

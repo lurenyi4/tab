@@ -16,6 +16,7 @@
 import {
   UNATTRIBUTED_PROJECT_KEY,
   classifyUserInputForLearning,
+  containsNoAiMarker,
   isEligibleForPreferenceLearning,
   redactSecrets,
   sanitizeSingleLine,
@@ -351,6 +352,10 @@ export class HistoryStore {
       return { inserted: false, skippedReason: "empty_text" };
     }
 
+    if (containsNoAiMarker(rawTrimmed)) {
+      return { inserted: false, skippedReason: "no_ai_opt_out" };
+    }
+
     if (HIDDEN_OR_TOOL_PREFIX_RE.test(rawTrimmed)) {
       return { inserted: false, skippedReason: "hidden_or_tool_wrapper" };
     }
@@ -574,11 +579,13 @@ export class HistoryStore {
       params,
     );
 
-    return rows.map((row) => ({
-      ...mapMessageRow(row),
-      score: Number(row.score),
-      snippet: String(row.snippet ?? ""),
-    }));
+    return rows
+      .filter((row) => !containsNoAiMarker(row.text))
+      .map((row) => ({
+        ...mapMessageRow(row),
+        score: Number(row.score),
+        snippet: String(row.snippet ?? ""),
+      }));
   }
 
   /**
@@ -606,7 +613,7 @@ export class HistoryStore {
       `SELECT * FROM messages WHERE ${where.join(" AND ")} ORDER BY timestamp DESC, id DESC LIMIT ?`,
       params,
     );
-    return rows.map(mapMessageRow);
+    return rows.filter((row) => !containsNoAiMarker(row.text)).map(mapMessageRow);
   }
 
   /**
@@ -682,7 +689,7 @@ export class HistoryStore {
       `SELECT * FROM messages ${whereSql} ORDER BY timestamp ${orderDir}, message_index ${orderDir}, id ${orderDir} LIMIT ?`,
       params,
     );
-    return rows.map(mapMessageRow);
+    return rows.filter((row) => !containsNoAiMarker(row.text)).map(mapMessageRow);
   }
 
   /**
@@ -723,7 +730,7 @@ export class HistoryStore {
       `SELECT * FROM messages WHERE ${where.join(" AND ")} ${orderSql} LIMIT ?`,
       params,
     );
-    return rows.map(mapMessageRow);
+    return rows.filter((row) => !containsNoAiMarker(row.text)).map(mapMessageRow);
   }
 
   /** Return the most recently ingested user message for a specific `(agent, sessionId[, projectKey])`. */

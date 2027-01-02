@@ -101,9 +101,78 @@ const LOCAL_HOST_HOOK_RE = /\b(?:settings\.json|hooks\.json|statusLine|not-insta
 const LOCAL_BINARY_MISSING_RE = /\bbinary\s+(?:not\s+found|missing)\b|\bnot\s+installed\b/i;
 const LOCAL_FS_ERROR_RE = /\b(?:ENOENT|EACCES|EPERM)\b/;
 
+function classifyDiagnosticText(
+  text: string,
+): { boundary: DiagnosticBoundary; nextAction: string } | null {
+  if (!text.trim()) return null;
+
+  if (AUTH_RE.test(text)) {
+    return {
+      boundary: "auth",
+      nextAction:
+        "Check your host coding-agent login or API credentials, then re-run `tab doctor`.",
+    };
+  }
+  if (NETWORK_RE.test(text)) {
+    return {
+      boundary: "network_route",
+      nextAction:
+        "Check your network/proxy connection or local host daemon socket, then retry.",
+    };
+  }
+  if (LOCAL_CLIPBOARD_RE.test(text)) {
+    return {
+      boundary: "local_cli_config",
+      nextAction:
+        "Use `tab clip latest` or `tab clip copy` to recover the queued suggestion locally.",
+    };
+  }
+  if (LOCAL_TAB_CONFIG_RE.test(text)) {
+    return {
+      boundary: "local_cli_config",
+      nextAction:
+        "Check your local CLI installation and `~/.tab/config.json`, or run `tab doctor --verbose` for technical details.",
+    };
+  }
+  if (LOCAL_HOST_HOOK_RE.test(text)) {
+    return {
+      boundary: "local_cli_config",
+      nextAction:
+        "Run `tab install <agent> --dry-run` to preview hook setup, then `tab install <agent>`.",
+    };
+  }
+  if (LOCAL_BINARY_MISSING_RE.test(text)) {
+    return {
+      boundary: "local_cli_config",
+      nextAction:
+        "Install the host CLI on PATH or target an installed agent with `--agent <id>`.",
+    };
+  }
+  if (LOCAL_FS_ERROR_RE.test(text)) {
+    return {
+      boundary: "local_cli_config",
+      nextAction:
+        "Check local file paths and permissions, or run `tab doctor --verbose` for technical details.",
+    };
+  }
+  if (VENDOR_MODEL_RE.test(text)) {
+    return {
+      boundary: "vendor_model",
+      nextAction:
+        "Wait briefly or check your active host model/provider settings, then re-run `tab verify`.",
+    };
+  }
+
+  return null;
+}
+
 /**
  * Deterministically attribute an error or diagnostic message to one of the
  * 4 honest failure boundaries with a plain-language summary and next action.
+ *
+ * Evaluates `rawText` first so a caller's `contextHint` (e.g. `"hook"`) never
+ * overrides an explicit `vendor_model`, `auth`, or `network_route` error in
+ * the actual error message; `contextHint` only disambiguates ambiguous errors.
  */
 export function diagnoseFailure(rawError: unknown, contextHint?: string): PlainDiagnostic {
   const rawText =
@@ -116,45 +185,15 @@ export function diagnoseFailure(rawError: unknown, contextHint?: string): PlainD
   const scrubbed = scrubInternalJargon(
     rawError instanceof Error ? rawError.message : rawText,
   );
-  const probeText = `${contextHint ?? ""} ${rawText}`;
 
-  let boundary: DiagnosticBoundary = "local_cli_config";
-  let nextAction =
+  const matched =
+    classifyDiagnosticText(rawText) ??
+    (contextHint ? classifyDiagnosticText(contextHint) : null);
+
+  const boundary: DiagnosticBoundary = matched?.boundary ?? "local_cli_config";
+  const nextAction =
+    matched?.nextAction ??
     "Check your local CLI installation and `~/.tab/config.json`, or run `tab doctor --verbose` for technical details.";
-
-  if (AUTH_RE.test(probeText)) {
-    boundary = "auth";
-    nextAction =
-      "Check your host coding-agent login or API credentials, then re-run `tab doctor`.";
-  } else if (NETWORK_RE.test(probeText)) {
-    boundary = "network_route";
-    nextAction =
-      "Check your network/proxy connection or local host daemon socket, then retry.";
-  } else if (LOCAL_CLIPBOARD_RE.test(probeText)) {
-    boundary = "local_cli_config";
-    nextAction =
-      "Use `tab clip latest` or `tab clip copy` to recover the queued suggestion locally.";
-  } else if (LOCAL_TAB_CONFIG_RE.test(probeText)) {
-    boundary = "local_cli_config";
-    nextAction =
-      "Check your local CLI installation and `~/.tab/config.json`, or run `tab doctor --verbose` for technical details.";
-  } else if (LOCAL_HOST_HOOK_RE.test(probeText)) {
-    boundary = "local_cli_config";
-    nextAction =
-      "Run `tab install <agent> --dry-run` to preview hook setup, then `tab install <agent>`.";
-  } else if (LOCAL_BINARY_MISSING_RE.test(probeText)) {
-    boundary = "local_cli_config";
-    nextAction =
-      "Install the host CLI on PATH or target an installed agent with `--agent <id>`.";
-  } else if (LOCAL_FS_ERROR_RE.test(probeText)) {
-    boundary = "local_cli_config";
-    nextAction =
-      "Check local file paths and permissions, or run `tab doctor --verbose` for technical details.";
-  } else if (VENDOR_MODEL_RE.test(probeText)) {
-    boundary = "vendor_model";
-    nextAction =
-      "Wait briefly or check your active host model/provider settings, then re-run `tab verify`.";
-  }
 
   return {
     boundary,

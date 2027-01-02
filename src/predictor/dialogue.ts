@@ -17,6 +17,7 @@
  */
 
 import {
+  containsNoAiMarker,
   estimateTokens,
   isHumanAuthoredProvenance,
   redactSecrets,
@@ -191,6 +192,7 @@ function cleanVisibleText(raw: string, shouldRedact: boolean): string {
 
 function isIncludedVisibleTurn(turn: VisibleTurn): boolean {
   if (!turn.text || !turn.text.trim()) return false;
+  if (containsNoAiMarker(turn.text)) return false;
   if (turn.role === "assistant") {
     return true;
   }
@@ -291,6 +293,7 @@ export function extractVisibleDialogue(
   }
 
   const rawSnippets = (options.projectHistorySnippets ?? [])
+    .filter((s) => !containsNoAiMarker(s.text))
     .map((s) => ({
       ...s,
       text: cleanVisibleText(s.text, shouldRedact),

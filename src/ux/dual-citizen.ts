@@ -10,7 +10,7 @@
  *   parity metadata for machine callers.
  */
 
-import { redactSecrets } from "../core/index.ts";
+import { containsNoAiMarker, redactSecrets } from "../core/index.ts";
 
 export type MachinePermissionBoundary =
   | "read_only"
@@ -31,8 +31,6 @@ export interface MachineContractMetadata {
 
 const SENSITIVE_FIELD_KEY_RE =
   /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|secret(?:[_-]?key)?|password|passwd|private[_-]?key|client[_-]?secret|authorization|cookie|set[_-]?cookie|session[_-]?secret|credential(?:s)?)$/i;
-
-const NO_AI_INLINE_RE = /(?:\[noai\]|<!--\s*noai\s*-->|#noai\b)/i;
 
 const NO_AI_CONTENT_KEYS = new Set([
   "text",
@@ -68,7 +66,7 @@ function hasNoAiMarker(record: Record<string, unknown>): boolean {
 
 function sanitizeStringValue(value: string, respectNoAi: boolean): string {
   if (!value) return value;
-  if (respectNoAi && NO_AI_INLINE_RE.test(value)) {
+  if (respectNoAi && containsNoAiMarker(value)) {
     return "[REDACTED_NO_AI]";
   }
   return redactSecrets(value);

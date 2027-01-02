@@ -26,6 +26,7 @@ import {
   DEFAULT_PREDICTION_CONFIG,
   DEFAULT_V2_GOVERNANCE_CONFIG,
   checkGatedActions,
+  containsSecret,
   sanitizeSingleLine,
   sha256,
   type AgentId,
@@ -68,6 +69,7 @@ export type V2DenialReason =
   | "empty_suggestion"
   | "low_confidence"
   | "safety_gate_triggered"
+  | "secret_detected"
   | "kind_not_auto_injectable"
   | "context_budget_unknown"
   | "context_budget_low"
@@ -984,6 +986,18 @@ export class V2GovernanceGate {
         return deny(
           "low_confidence",
           `Prediction confidence (${pred.confidence}) below threshold (${confidenceThreshold}).`,
+        );
+      }
+
+      // Defense-in-depth: never auto-inject raw or redacted secret material
+      if (
+        containsSecret(cleanSuggestion) ||
+        (Array.isArray(pred.parseWarnings) &&
+          pred.parseWarnings.includes("redacted_secret_in_suggestion"))
+      ) {
+        return deny(
+          "secret_detected",
+          "Prediction suggestion contained secret/credential material; refusing V2 auto-injection.",
         );
       }
 

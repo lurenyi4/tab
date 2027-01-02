@@ -324,20 +324,26 @@ async function cmdDoctor(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
   const adapters = await registry.doctorAll(cwd);
 
   let sqliteOk = false;
+  let sqliteInitialized = false;
   let schemaVersion: number | null = null;
   let sqliteError: string | undefined;
-  try {
-    ensureTabHome(paths);
-    const { openTabDatabase } = await loadStorageModule();
-    const db = openTabDatabase(paths.dbPath);
+  if (existsSync(paths.dbPath)) {
+    sqliteInitialized = true;
     try {
-      schemaVersion = db.getSchemaVersion();
-      sqliteOk = true;
-    } finally {
-      db.close();
+      const { openTabDatabase } = await loadStorageModule();
+      const db = openTabDatabase(paths.dbPath);
+      try {
+        schemaVersion = db.getSchemaVersion();
+        sqliteOk = true;
+      } finally {
+        db.close();
+      }
+    } catch (err) {
+      sqliteError = err instanceof Error ? err.message : String(err);
     }
-  } catch (err) {
-    sqliteError = err instanceof Error ? err.message : String(err);
+  } else {
+    // Read-only boundary: do not create `$TAB_HOME` or `tab.db` before `tab init`.
+    sqliteOk = true;
   }
 
   const clipDeps = createDefaultClipboardDeps(env);
@@ -348,7 +354,13 @@ async function cmdDoctor(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
     cwd,
     tabHome: paths.home,
     v2Enabled: config.v2.enabled,
-    sqlite: { ok: sqliteOk, dbPath: paths.dbPath, schemaVersion, ...(sqliteError ? { error: sqliteError } : {}) },
+    sqlite: {
+      ok: sqliteOk,
+      initialized: sqliteInitialized,
+      dbPath: paths.dbPath,
+      schemaVersion,
+      ...(sqliteError ? { error: sqliteError } : {}),
+    },
     clipboard,
     adapters,
     disclosure,
@@ -367,9 +379,14 @@ async function cmdDoctor(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
 
   const verbose = Boolean(values.verbose);
   const modeWord = getV2ModeWord(config.v2.enabled ? "enabled" : "disabled");
+  const sqliteSummary = sqliteOk
+    ? sqliteInitialized
+      ? `ready (v${schemaVersion})`
+      : "not initialized yet (run `tab init`)"
+    : `unavailable (${scrubInternalJargon(sqliteError ?? "")})`;
   const lines: string[] = [
     `tab-intent doctor (v${TAB_CLI_VERSION})`,
-    `Home: ${paths.home} | SQLite+FTS5: ${sqliteOk ? `ready (v${schemaVersion})` : `unavailable (${scrubInternalJargon(sqliteError ?? "")})`}`,
+    `Home: ${paths.home} | SQLite+FTS5: ${sqliteSummary}`,
     `Clipboard: ${clipboard.backend}${clipboard.isRemoteSsh ? " (SSH fallback queue)" : clipboard.isHeadless ? " (headless fallback queue)" : ""}`,
     `Mode: ${modeWord.pill} — ${modeWord.end}`,
     "Boundary: read-only local inspection (0 cloud calls).",
@@ -715,7 +732,73 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
 
   const action = positionals[0] ?? "show";
   const paths = resolveTabPaths(undefined, env);
-  ensureTabHome(paths);
+  const isReadOnlySoulAction = action === "show" || action === "rules" || action === "review";
+
+  if (isReadOnlySoulAction && !existsSync(paths.dbPath)) {
+    const soulExists = existsSync(paths.soulPath);
+    const { SoulStore } = await loadSoulModule();
+    const readOnlySoulStore = new SoulStore({ soulPath: paths.soulPath });
+
+    if (action === "show") {
+      const markdown = soulExists ? readFileSync(paths.soulPath, "utf8") : "";
+      const pack = soulExists ? readOnlySoulStore.renderRuntimePack() : "";
+      if (values.json) {
+        printJson(io, {
+          soulPath: paths.soulPath,
+          initialized: soulExists,
+          markdown,
+          runtimePack: pack,
+        });
+      } else if (!soulExists) {
+        writeOut(io, "SOUL.md is not initialized yet. Run `tab init` to create it.\n");
+      } else {
+        writeOut(io, markdown.endsWith("\n") ? markdown : `${markdown}\n`);
+      }
+      return 0;
+    }
+
+    if (action === "rules") {
+      const rules = soulExists ? readOnlySoulStore.listRules() : [];
+      const verbose = Boolean(values.verbose);
+      if (values.json) {
+        printJson(io, { count: rules.length, rules });
+      } else if (rules.length === 0) {
+        writeOut(io, "No managed SOUL.md rules yet.\n");
+      } else {
+        for (const r of rules) {
+          const statusLabel = verbose ? r.status : getSoulStatusWord(r.status).pill;
+          writeOut(
+            io,
+            `- [${r.id}] (${r.section}, ${statusLabel}, evidence=${r.evidenceCount}) ${r.appliesWhen} -> ${r.action}\n`,
+          );
+        }
+      }
+      return 0;
+    }
+
+    // action === "review" without tab.db: no history to calibrate; read-only inspection only.
+    const existingRules = soulExists ? readOnlySoulStore.listRules() : [];
+    const items = buildSoulReviewItems(existingRules, []);
+    if (values.json) {
+      printJson(io, {
+        count: items.length,
+        items,
+        contract: buildMachineContract({
+          permissionBoundary: "read_only",
+          override: "tab soul resolve <ruleId> --choice keep-old",
+          interrupt: "tab soul undo",
+          rollback: "tab soul undo",
+        }),
+      });
+    } else {
+      writeOut(io, formatSoulReviewItems(items));
+    }
+    return 0;
+  }
+
+  if (!isReadOnlySoulAction) {
+    ensureTabHome(paths);
+  }
   const [
     { openTabDatabase, HistoryStore, PredictionStore },
     { SoulStore, SoulCalibrator, runSoulDriftEvaluation, formatSoulDriftMarkdown },
@@ -726,7 +809,9 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
     const historyStore = new HistoryStore(db);
     const predictionStore = new PredictionStore(db);
     const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
-    soulStore.ensureInitialized();
+    if (!isReadOnlySoulAction) {
+      soulStore.ensureInitialized();
+    }
 
     if (action === "show") {
       const markdown = existsSync(paths.soulPath) ? readFileSync(paths.soulPath, "utf8") : "";
@@ -997,13 +1082,34 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   }
 
   const paths = resolveTabPaths(undefined, env);
-  ensureTabHome(paths);
   const config = loadConfig(paths);
   const projectKey = values.cwd ? deriveProjectIdentity(values.cwd).projectKey : undefined;
   const agent = values.agent && isAgentId(values.agent) ? values.agent : undefined;
   if (values.agent && !agent) {
     writeErr(io, `Invalid --agent "${values.agent}".\n`);
     return 1;
+  }
+
+  const isReadOnlyClipAction = action === "latest" || action === "list";
+  if (isReadOnlyClipAction && !existsSync(paths.dbPath)) {
+    if (action === "latest") {
+      if (values.json) {
+        printJson(io, { item: null });
+      } else {
+        writeOut(io, "No queued suggestions found.\n");
+      }
+      return 0;
+    }
+    if (values.json) {
+      printJson(io, { count: 0, items: [] });
+    } else {
+      writeOut(io, "Suggestion queue is empty.\n");
+    }
+    return 0;
+  }
+
+  if (!isReadOnlyClipAction) {
+    ensureTabHome(paths);
   }
 
   const { openTabDatabase, PredictionStore } = await loadStorageModule();
@@ -1278,9 +1384,46 @@ async function cmdHistory(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
 
   const action = positionals[0] ?? "stats";
   const paths = resolveTabPaths(undefined, env);
-  ensureTabHome(paths);
   const cwd = resolve(values.cwd ?? io.cwd ?? process.cwd());
   const identity = deriveProjectIdentity(cwd);
+
+  if (action !== "stats" && action !== "search") {
+    writeErr(io, `Unknown history subcommand "${action}". Expected: search <query>, stats.\n`);
+    return 1;
+  }
+
+  if (action === "search") {
+    const query = positionals.slice(1).join(" ").trim();
+    if (!query) {
+      writeErr(io, "Usage: tab history search <query> [--cwd <dir>] [--limit <n>] [--json]\n");
+      return 1;
+    }
+    if (!existsSync(paths.dbPath)) {
+      if (values.json) {
+        printJson(io, { projectKey: identity.projectKey, query, count: 0, matches: [] });
+      } else {
+        writeOut(io, `No project-scoped matches for "${query}" in ${identity.projectDisplay}.\n`);
+      }
+      return 0;
+    }
+  } else if (!existsSync(paths.dbPath)) {
+    const summary = {
+      projectKey: identity.projectKey,
+      projectRoot: identity.projectRoot,
+      projectMessages: 0,
+      totalMessages: 0,
+      learningEligibleCount: 0,
+    };
+    if (values.json) {
+      printJson(io, summary);
+    } else {
+      writeOut(
+        io,
+        `History (${identity.projectDisplay}, key=${identity.projectKey}): 0 project message(s), 0 total, 0 learning-eligible.\n`,
+      );
+    }
+    return 0;
+  }
 
   const { openTabDatabase, HistoryStore } = await loadStorageModule();
   const db = openTabDatabase(paths.dbPath);
@@ -1349,7 +1492,6 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
   });
 
   const paths = resolveTabPaths(undefined, env);
-  ensureTabHome(paths);
   const projectKey = values.cwd ? deriveProjectIdentity(values.cwd).projectKey : undefined;
   const agent = values.agent && isAgentId(values.agent) ? values.agent : undefined;
   if (values.agent && !agent) {
@@ -1357,93 +1499,142 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
     return 1;
   }
 
-  const { openTabDatabase, PredictionStore } = await loadStorageModule();
-  const db = openTabDatabase(paths.dbPath);
-  try {
-    const predictionStore = new PredictionStore(db);
-    const metrics = predictionStore.computeEvaluationMetrics({ agent, projectKey });
-    const cacheBreakdown = predictionStore.getCacheTelemetryBreakdown({ agent, projectKey });
-    const recentTelemetry = predictionStore
-      .getRecentCacheTelemetry({ agent, projectKey, limit: 100 })
-      .reverse();
-    const { classifyCacheSession, normalizeProviderCacheUsage } = await loadEvalModule();
-    const { report: cacheDiagnostics } = classifyCacheSession(
-      recentTelemetry.map((rec, idx) => {
-        const norm = normalizeProviderCacheUsage(rec);
-        return {
-          turnIndex: idx,
-          sessionId: rec.sessionId,
-          agent: rec.agent,
-          provider: rec.provider,
-          model: rec.model,
-          createdAt: rec.createdAt,
-          latencyMs: rec.latencyMs,
-          inputTokens: norm.inputTokens,
-          cachedInputTokens: norm.cachedInputTokens,
-          cacheCreationInputTokens: norm.cacheCreationInputTokens,
-          outputTokens: norm.outputTokens,
-          status: norm.status,
-        };
-      }),
-    );
+  let metrics: import("../core/index.ts").EvaluationMetrics;
+  let cacheBreakdown: Record<
+    "verified_hit" | "verified_miss" | "expired_or_compacted" | "unverified",
+    number
+  >;
+  let recentTelemetry: Array<{
+    sessionId: string;
+    agent: import("../core/index.ts").AgentId;
+    provider?: string;
+    model?: string;
+    createdAt: string;
+    latencyMs: number;
+    inputTokens: number | null;
+    cachedInputTokens: number | null;
+    cacheCreationInputTokens: number | null;
+    outputTokens: number | null;
+    status: import("../core/index.ts").CacheVerificationStatus;
+  }>;
 
-    const payload = {
-      filter: { agent: agent ?? "all", projectKey: projectKey ?? "all" },
-      metrics,
-      cacheBreakdown,
-      cacheDiagnostics,
+  if (!existsSync(paths.dbPath)) {
+    metrics = {
+      totalPredictions: 0,
+      totalSuggested: 0,
+      totalAbstained: 0,
+      totalHumanRequired: 0,
+      totalObserved: 0,
+      observedSuggestedCount: 0,
+      observedAbstainedCount: 0,
+      observedHumanRequiredCount: 0,
+      verbatimAdoptionRate: 0,
+      adoptionRate: 0,
+      avgEditDistance: 0,
+      substantiveAgreementRate: 0,
+      unnecessaryContinuationRate: 0,
+      overreachSuggestionRate: 0,
+      verifiedCacheHitRate: null,
+      verifiedCacheSampleCount: 0,
+      editInsights: [],
     };
-
-    if (values.json) {
-      printJson(io, payload);
-      return 0;
+    cacheBreakdown = {
+      verified_hit: 0,
+      verified_miss: 0,
+      expired_or_compacted: 0,
+      unverified: 0,
+    };
+    recentTelemetry = [];
+  } else {
+    const { openTabDatabase, PredictionStore } = await loadStorageModule();
+    const db = openTabDatabase(paths.dbPath);
+    try {
+      const predictionStore = new PredictionStore(db);
+      metrics = predictionStore.computeEvaluationMetrics({ agent, projectKey });
+      cacheBreakdown = predictionStore.getCacheTelemetryBreakdown({ agent, projectKey });
+      recentTelemetry = predictionStore
+        .getRecentCacheTelemetry({ agent, projectKey, limit: 100 })
+        .reverse();
+    } finally {
+      db.close();
     }
+  }
 
-    const hitRateStr =
-      metrics.verifiedCacheHitRate === null
-        ? "unverified (no verified cache telemetry)"
-        : `${(metrics.verifiedCacheHitRate * 100).toFixed(1)}% (n=${metrics.verifiedCacheSampleCount})`;
-    const causeSummary = Object.entries(cacheDiagnostics.primaryCauseCounts)
-      .sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))
-      .map(([k, v]) => `${k}=${v}`)
-      .join(", ");
+  const { classifyCacheSession, normalizeProviderCacheUsage } = await loadEvalModule();
+  const { report: cacheDiagnostics } = classifyCacheSession(
+    recentTelemetry.map((rec, idx) => {
+      const norm = normalizeProviderCacheUsage(rec);
+      return {
+        turnIndex: idx,
+        sessionId: rec.sessionId,
+        agent: rec.agent,
+        provider: rec.provider ?? undefined,
+        model: rec.model ?? undefined,
+        createdAt: rec.createdAt,
+        latencyMs: rec.latencyMs,
+        inputTokens: norm.inputTokens,
+        cachedInputTokens: norm.cachedInputTokens,
+        cacheCreationInputTokens: norm.cacheCreationInputTokens,
+        outputTokens: norm.outputTokens,
+        status: norm.status,
+      };
+    }),
+  );
 
-    if (!values.verbose) {
-      writeOut(
-        io,
-        [
-          `tab-intent metrics (agent=${agent ?? "all"}, project=${projectKey ?? "all"})`,
-          `  Predictions: ${metrics.totalPredictions} (observed: ${metrics.totalObserved})`,
-          `  Adoption:    ${(metrics.verbatimAdoptionRate * 100).toFixed(1)}% verbatim | ${(metrics.substantiveAgreementRate * 100).toFixed(1)}% substantive agreement`,
-          `  KV-Cache:    ${hitRateStr}`,
-          "  Tip: run `tab metrics --verbose` for full 7-metric breakdown, cache cause attribution, and edit insights.",
-          "",
-        ].join("\n"),
-      );
-      return 0;
-    }
+  const payload = {
+    filter: { agent: agent ?? "all", projectKey: projectKey ?? "all" },
+    metrics,
+    cacheBreakdown,
+    cacheDiagnostics,
+  };
 
+  if (values.json) {
+    printJson(io, payload);
+    return 0;
+  }
+
+  const hitRateStr =
+    metrics.verifiedCacheHitRate === null
+      ? "unverified (no verified cache telemetry)"
+      : `${(metrics.verifiedCacheHitRate * 100).toFixed(1)}% (n=${metrics.verifiedCacheSampleCount})`;
+  const causeSummary = Object.entries(cacheDiagnostics.primaryCauseCounts)
+    .sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ");
+
+  if (!values.verbose) {
     writeOut(
       io,
       [
         `tab-intent metrics (agent=${agent ?? "all"}, project=${projectKey ?? "all"})`,
-        `  Predictions: ${metrics.totalPredictions} (SUGGEST=${metrics.totalSuggested}, ABSTAIN=${metrics.totalAbstained}, HUMAN_REQUIRED=${metrics.totalHumanRequired}, observed=${metrics.totalObserved})`,
-        `  1. Verbatim adoption rate:       ${(metrics.verbatimAdoptionRate * 100).toFixed(1)}%`,
-        `  2. Avg normalized edit distance: ${metrics.avgEditDistance.toFixed(3)}`,
-        `  3. Substantive agreement rate:   ${(metrics.substantiveAgreementRate * 100).toFixed(1)}%`,
-        `  4. Unnecessary continuation:     ${(metrics.unnecessaryContinuationRate * 100).toFixed(1)}%`,
-        `  5. Overreach suggestion rate:    ${(metrics.overreachSuggestionRate * 100).toFixed(1)}%`,
-        `  6. Verified KV-Cache hit rate:   ${hitRateStr}`,
-        `     Telemetry breakdown: hit=${cacheBreakdown.verified_hit}, miss=${cacheBreakdown.verified_miss}, expired=${cacheBreakdown.expired_or_compacted}, unverified=${cacheBreakdown.unverified}`,
-        ...(causeSummary ? [`     Cache cause attribution: ${causeSummary}`] : []),
-        `  7. Edit insights count:          ${metrics.editInsights.length}`,
+        `  Predictions: ${metrics.totalPredictions} (observed: ${metrics.totalObserved})`,
+        `  Adoption:    ${(metrics.verbatimAdoptionRate * 100).toFixed(1)}% verbatim | ${(metrics.substantiveAgreementRate * 100).toFixed(1)}% substantive agreement`,
+        `  KV-Cache:    ${hitRateStr}`,
+        "  Tip: run `tab metrics --verbose` for full 7-metric breakdown, cache cause attribution, and edit insights.",
         "",
       ].join("\n"),
     );
     return 0;
-  } finally {
-    db.close();
   }
+
+  writeOut(
+    io,
+    [
+      `tab-intent metrics (agent=${agent ?? "all"}, project=${projectKey ?? "all"})`,
+      `  Predictions: ${metrics.totalPredictions} (SUGGEST=${metrics.totalSuggested}, ABSTAIN=${metrics.totalAbstained}, HUMAN_REQUIRED=${metrics.totalHumanRequired}, observed=${metrics.totalObserved})`,
+      `  1. Verbatim adoption rate:       ${(metrics.verbatimAdoptionRate * 100).toFixed(1)}%`,
+      `  2. Avg normalized edit distance: ${metrics.avgEditDistance.toFixed(3)}`,
+      `  3. Substantive agreement rate:   ${(metrics.substantiveAgreementRate * 100).toFixed(1)}%`,
+      `  4. Unnecessary continuation:     ${(metrics.unnecessaryContinuationRate * 100).toFixed(1)}%`,
+      `  5. Overreach suggestion rate:    ${(metrics.overreachSuggestionRate * 100).toFixed(1)}%`,
+      `  6. Verified KV-Cache hit rate:   ${hitRateStr}`,
+      `     Telemetry breakdown: hit=${cacheBreakdown.verified_hit}, miss=${cacheBreakdown.verified_miss}, expired=${cacheBreakdown.expired_or_compacted}, unverified=${cacheBreakdown.unverified}`,
+      ...(causeSummary ? [`     Cache cause attribution: ${causeSummary}`] : []),
+      `  7. Edit insights count:          ${metrics.editInsights.length}`,
+      "",
+    ].join("\n"),
+  );
+  return 0;
 }
 
 function parseUnitFloat(raw: string, flagName: string): number | null {
@@ -1901,8 +2092,66 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
 
   const action = positionals[0] ?? "status";
   const paths = resolveTabPaths(undefined, env);
-  ensureTabHome(paths);
   const config = loadConfig(paths);
+
+  if (action === "status" && !existsSync(paths.dbPath)) {
+    const configScopes = config.v2.disarmedScopes ?? [];
+    const status = {
+      enabled: config.v2.enabled,
+      maxConsecutiveAutoTurns: config.v2.maxConsecutiveAutoTurns,
+      minContextRemainingRatio: config.v2.minContextRemainingRatio,
+      v1Readiness: {
+        observedSamples: 0,
+        totalObserved: 0,
+        observedAbstained: 0,
+        observedHumanRequired: 0,
+        requiredSamples: config.v2.minV1CalibrationSamples,
+        observedAdoptionRate: 0,
+        requiredAdoptionRate: config.v2.minV1AdoptionRate,
+        ready: false,
+      },
+      disarmedScopes: configScopes,
+      persistedDisarmedScopes: [] as DisarmedScope[],
+      configDisarmedScopes: configScopes,
+      humanRequiredPauses: [] as Array<{
+        agent: string;
+        sessionId: string;
+        reason: string;
+        triggers: string[];
+      }>,
+    };
+
+    if (values.json) {
+      printJson(io, status);
+    } else {
+      const modeWord = getV2ModeWord(status.enabled ? "enabled" : "disabled");
+      const configNote =
+        configScopes.length > 0
+          ? ` (${configScopes.length} config-pinned in config.json: ${configScopes.map((s) => s.scope).join(", ")})`
+          : "";
+      const lines = [
+        `Mode: ${modeWord.pill} — ${modeWord.end}`,
+        `  V1 Readiness: not ready yet (0/${status.v1Readiness.requiredSamples} samples, 0.0%/${(config.v2.minV1AdoptionRate * 100).toFixed(1)}% adoption)`,
+        ...(values.verbose
+          ? [
+              `  Caps: maxConsecutiveAutoTurns=${status.maxConsecutiveAutoTurns}, minContextRemainingRatio=${status.minContextRemainingRatio}`,
+            ]
+          : []),
+        `  Active disarm scopes: ${status.disarmedScopes.length}${configNote}`,
+        "  Active human-decision pauses: 0",
+        ...(values.verbose
+          ? []
+          : ["  Tip: run `tab v2 status --verbose` for raw governance caps and pause triggers."]),
+        "",
+      ];
+      writeOut(io, lines.join("\n"));
+    }
+    return 0;
+  }
+
+  if (action !== "status") {
+    ensureTabHome(paths);
+  }
   const { openTabDatabase, PredictionStore } = await loadStorageModule();
   const db = openTabDatabase(paths.dbPath);
 
@@ -2193,21 +2442,36 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         saveConfig(config, paths);
       }
 
-      // Check whether a broader config-pinned scope (e.g. "*") still keeps this scope disarmed.
-      const blockingConfigScopes = remainingConfigScopes.filter(
-        (entry) =>
-          entry.forbidden !== false &&
-          (entry.scope.trim() === "*" || entry.scope.trim() === scope),
-      );
-      if (blockingConfigScopes.length > 0) {
-        const warning = `Scope "${scope}" remains disarmed by config.json (${blockingConfigScopes.map((s) => s.scope).join(", ")}). Run \`tab v2 arm --scope "*"\` or \`tab v2 arm --all\` to clear it.`;
+      // Check whether a broader scope (e.g. "*") in EITHER config.json OR SQLite state
+      // still keeps this scope disarmed.
+      const remainingPersistedScopes = predictionStore.listDisarmedScopes();
+      const isBlockingScope = (entry: DisarmedScope): boolean =>
+        entry.forbidden !== false &&
+        (entry.scope.trim() === "*" || entry.scope.trim() === scope);
+      const blockingConfigScopes = remainingConfigScopes.filter(isBlockingScope);
+      const blockingPersistedScopes = remainingPersistedScopes.filter(isBlockingScope);
+      if (blockingConfigScopes.length > 0 || blockingPersistedScopes.length > 0) {
+        const sources: string[] = [];
+        if (blockingConfigScopes.length > 0) {
+          sources.push(
+            `config.json (${blockingConfigScopes.map((s) => s.scope).join(", ")})`,
+          );
+        }
+        if (blockingPersistedScopes.length > 0) {
+          sources.push(
+            `SQLite state (${blockingPersistedScopes.map((s) => s.scope).join(", ")})`,
+          );
+        }
+        const warning = `Scope "${scope}" remains disarmed by ${sources.join(" and ")}. Run \`tab v2 arm --scope "*"\` or \`tab v2 arm --all\` to clear it.`;
         if (values.json) {
           printJson(io, {
             armed: false,
             scope,
             removedFromConfig,
-            stillDisarmedByConfig: true,
+            stillDisarmedByConfig: blockingConfigScopes.length > 0,
+            stillDisarmedByState: blockingPersistedScopes.length > 0,
             blockingConfigScopes,
+            blockingPersistedScopes,
             warning,
           });
         } else {

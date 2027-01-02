@@ -668,6 +668,7 @@ function deriveRuleStatus(
   explicit?: SoulRuleStatus,
 ): SoulRuleStatus {
   if (explicit === "deprecated") return "deprecated";
+  if (explicit === "confirmed") return "confirmed";
   const distinctSessions = new Set(evidence.map((e) => `${e.agent}:${e.sessionId}`)).size;
   if (projectKeys.length >= 2 && evidence.length >= 3) return "confirmed";
   if (distinctSessions >= 2 || evidence.length >= 2) return "emerging";
