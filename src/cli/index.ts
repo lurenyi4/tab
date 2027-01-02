@@ -47,6 +47,26 @@ import {
   readStdinTextSafely,
   type SpawnHookWorkerFn,
 } from "./hook-handler.ts";
+import {
+  buildDiscoveryDisclosure,
+  buildInstallImpactPreview,
+  buildMachineContract,
+  buildSoulReviewItems,
+  buildV2MutationUndoNote,
+  diagnoseFailure,
+  evaluateDiscoveryConsent,
+  formatDiscoveryDisclosure,
+  formatImpactPreview,
+  formatPlainDiagnostic,
+  formatSoulReviewItems,
+  getClipboardStatusWord,
+  getDoctorHealthWord,
+  getSoulStatusWord,
+  getV2ModeWord,
+  resolveSoulRuleChoice,
+  sanitizeMachinePayload,
+  scrubInternalJargon,
+} from "../ux/index.ts";
 
 export const TAB_CLI_VERSION = "0.1.0";
 
@@ -61,6 +81,8 @@ export interface CliIo {
   registry?: AdapterRegistry;
   clipboard?: ClipboardManager;
   spawnWorker?: SpawnHookWorkerFn;
+  /** Optional interactive yes/no confirmation prompt for opt-in consent flows. */
+  confirm?: (prompt: string) => Promise<boolean>;
 }
 
 const VALID_AGENTS = new Set<string>(AGENT_IDS);
@@ -133,7 +155,8 @@ function writeErr(io: CliIo, text: string): void {
 }
 
 function printJson(io: CliIo, value: unknown): void {
-  writeOut(io, `${JSON.stringify(value, null, 2)}\n`);
+  const sanitized = sanitizeMachinePayload(value);
+  writeOut(io, `${JSON.stringify(sanitized, null, 2)}\n`);
 }
 
 function resolveDefaultTabBinPath(io: CliIo): string {
@@ -144,7 +167,14 @@ function resolveDefaultTabBinPath(io: CliIo): string {
 async function cmdInit(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {
   const { values } = parseArgs({
     args,
-    options: { json: { type: "boolean", default: false } },
+    options: {
+      discover: { type: "boolean", default: false },
+      yes: { type: "boolean", short: "y", default: false },
+      "consent-scan": { type: "boolean", default: false },
+      "no-scan": { type: "boolean", default: false },
+      cwd: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
     allowPositionals: true,
   });
 
@@ -153,6 +183,7 @@ async function cmdInit(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
 
   const configExisted = existsSync(paths.configPath);
   const config = configExisted ? loadConfig(paths) : saveConfig(createDefaultConfig(), paths);
+  const cwd = resolve(values.cwd ?? io.cwd ?? process.cwd());
 
   const [{ openTabDatabase }, { SoulStore }] = await Promise.all([
     loadStorageModule(),
@@ -164,6 +195,49 @@ async function cmdInit(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
     soulStore.ensureInitialized();
     const schemaVersion = db.getSchemaVersion();
 
+    let discovery:
+      | {
+          requested: true;
+          consented: boolean;
+          source: string;
+          disclosure: ReturnType<typeof buildDiscoveryDisclosure>;
+          nextAction?: string;
+          adapters?: Awaited<ReturnType<AdapterRegistry["doctorAll"]>>;
+        }
+      | undefined;
+
+    if (values.discover || values["consent-scan"] || values["no-scan"]) {
+      const decision = await evaluateDiscoveryConsent({
+        operation: "init",
+        cwd,
+        env,
+        yes: Boolean(values.yes),
+        consentScan: Boolean(values["consent-scan"]),
+        declineScan: Boolean(values["no-scan"]),
+        confirm: io.confirm,
+      });
+
+      if (decision.granted) {
+        const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
+        const adapters = await registry.doctorAll(cwd);
+        discovery = {
+          requested: true,
+          consented: true,
+          source: decision.source,
+          disclosure: decision.disclosure,
+          adapters,
+        };
+      } else {
+        discovery = {
+          requested: true,
+          consented: false,
+          source: decision.source,
+          disclosure: decision.disclosure,
+          ...(decision.nextAction ? { nextAction: decision.nextAction } : {}),
+        };
+      }
+    }
+
     const summary = {
       initialized: true,
       tabHome: paths.home,
@@ -173,21 +247,36 @@ async function cmdInit(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
       schemaVersion,
       soulPath: paths.soulPath,
       v2Enabled: config.v2.enabled,
+      ...(discovery ? { discovery } : {}),
     };
 
     if (values.json) {
       printJson(io, summary);
     } else {
-      writeOut(
-        io,
-        [
-          `Initialized tab home: ${paths.home}`,
-          `  Config: ${paths.configPath} (V2 auto-continuation: ${config.v2.enabled ? "ENABLED" : "disabled"})`,
-          `  SQLite: ${paths.dbPath} (schema v${schemaVersion}, WAL + FTS5)`,
-          `  SOUL:   ${paths.soulPath}`,
-          "",
-        ].join("\n"),
-      );
+      const modeWord = getV2ModeWord(config.v2.enabled ? "enabled" : "disabled");
+      const lines = [
+        `Initialized tab home: ${paths.home}`,
+        `  Config: ${paths.configPath} (${modeWord.pill})`,
+        `  SQLite: ${paths.dbPath} (schema v${schemaVersion}, WAL + FTS5)`,
+        `  SOUL:   ${paths.soulPath}`,
+        "  Boundary: 100% local state (~/.tab, 0700/0600); 0 extra cloud LLM calls.",
+      ];
+      if (discovery) {
+        lines.push("", formatDiscoveryDisclosure(discovery.disclosure));
+        if (discovery.consented && discovery.adapters) {
+          lines.push("", "Discovered Local Coding Agents:");
+          for (const rep of discovery.adapters) {
+            const healthWord = getDoctorHealthWord(rep.overall);
+            lines.push(`  - ${rep.capabilities.displayName}: ${healthWord.pill} (${healthWord.end})`);
+          }
+        } else if (discovery.nextAction) {
+          lines.push("", `Next action: ${discovery.nextAction}`);
+        }
+      } else {
+        lines.push("  Next: run `tab init --discover` to inspect local coding agents with your consent.");
+      }
+      lines.push("");
+      writeOut(io, lines.join("\n"));
     }
     return 0;
   } finally {
@@ -200,6 +289,7 @@ async function cmdDoctor(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
     args,
     options: {
       cwd: { type: "string" },
+      verbose: { type: "boolean", short: "V", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -209,6 +299,7 @@ async function cmdDoctor(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
   const paths = resolveTabPaths(undefined, env);
   const config = loadConfig(paths);
   const registry = io.registry ?? createDefaultAdapterRegistry({ env, config });
+  const disclosure = buildDiscoveryDisclosure({ operation: "doctor", cwd, env });
 
   const adapters = await registry.doctorAll(cwd);
 
@@ -240,6 +331,13 @@ async function cmdDoctor(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
     sqlite: { ok: sqliteOk, dbPath: paths.dbPath, schemaVersion, ...(sqliteError ? { error: sqliteError } : {}) },
     clipboard,
     adapters,
+    disclosure,
+    contract: buildMachineContract({
+      permissionBoundary: "read_only",
+      override: "tab clip latest",
+      interrupt: 'tab v2 disarm --scope "*"',
+      rollback: "tab uninstall all",
+    }),
   };
 
   if (values.json) {
@@ -247,26 +345,48 @@ async function cmdDoctor(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
     return 0;
   }
 
+  const verbose = Boolean(values.verbose);
+  const modeWord = getV2ModeWord(config.v2.enabled ? "enabled" : "disabled");
   const lines: string[] = [
     `tab-intent doctor (v${TAB_CLI_VERSION})`,
-    `Home: ${paths.home} | SQLite+FTS5: ${sqliteOk ? `OK (v${schemaVersion})` : `FAIL (${sqliteError})`}`,
+    `Home: ${paths.home} | SQLite+FTS5: ${sqliteOk ? `ready (v${schemaVersion})` : `unavailable (${scrubInternalJargon(sqliteError ?? "")})`}`,
     `Clipboard: ${clipboard.backend}${clipboard.isRemoteSsh ? " (SSH fallback queue)" : clipboard.isHeadless ? " (headless fallback queue)" : ""}`,
-    `V2 Auto-Continuation: ${config.v2.enabled ? "ENABLED" : "disabled (V1 clipboard-only default)"}`,
+    `Mode: ${modeWord.pill} — ${modeWord.end}`,
+    "Boundary: read-only local inspection (0 cloud calls).",
     "",
-    "Host Coding-Agent Capability & Honest KV-Cache Matrix:",
+    verbose
+      ? "Host Coding-Agent Capability & Honest KV-Cache Matrix:"
+      : "Host Coding-Agent Health:",
   ];
 
   for (const rep of adapters) {
     const caps = rep.capabilities;
-    lines.push(
-      `- ${caps.displayName} (${rep.agent}): ${rep.overall.toUpperCase()} | binary=${rep.installStatus.binaryFound ? "found" : "missing"} | hooks=${rep.installStatus.installed ? "installed" : "not-installed"} | fork=${caps.supportsNativeFork} | standalone=${caps.supportsStandaloneBranchPrediction} | cacheMetrics=${caps.exposesCacheTokenMetrics}`,
-    );
-    for (const check of rep.checks) {
-      lines.push(`    [${check.status}] ${check.name}: ${check.message}`);
+    const healthWord = getDoctorHealthWord(rep.overall);
+    if (verbose) {
+      lines.push(
+        `- ${caps.displayName} (${rep.agent}): ${rep.overall.toUpperCase()} | binary=${rep.installStatus.binaryFound ? "found" : "missing"} | hooks=${rep.installStatus.installed ? "installed" : "not-installed"} | fork=${caps.supportsNativeFork} | standalone=${caps.supportsStandaloneBranchPrediction} | cacheMetrics=${caps.exposesCacheTokenMetrics}`,
+      );
+      for (const check of rep.checks) {
+        lines.push(`    [${check.status}] ${check.name}: ${check.message}`);
+      }
+      if (caps.knownCaveats.length > 0) {
+        lines.push(`    Caveat: ${caps.knownCaveats[0]}`);
+      }
+    } else {
+      const hooksLabel = rep.installStatus.installed ? "hooks installed" : "hooks not installed";
+      lines.push(
+        `- ${caps.displayName}: ${healthWord.pill} (${rep.installStatus.binaryFound ? hooksLabel : "CLI not found on PATH"})`,
+      );
+      const primaryIssue = rep.checks.find((c) => c.status !== "ok");
+      if (primaryIssue) {
+        const diag = diagnoseFailure(primaryIssue.message, `${rep.agent} ${primaryIssue.name}`);
+        lines.push(`    [${diag.boundaryLabel}] ${diag.summary}`);
+        lines.push(`    Next action: ${diag.nextAction}`);
+      }
     }
-    if (caps.knownCaveats.length > 0) {
-      lines.push(`    Caveat: ${caps.knownCaveats[0]}`);
-    }
+  }
+  if (!verbose) {
+    lines.push("", "Tip: run `tab doctor --verbose` for full capability matrix, raw checks, and caveats.");
   }
   lines.push("");
   writeOut(io, lines.join("\n"));
@@ -363,22 +483,38 @@ async function cmdInstallOrUninstall(
     }
   }
 
+  const impactPreview = buildInstallImpactPreview({
+    mode,
+    target,
+    scope,
+    dryRun,
+    plans,
+  });
+
   if (values.json) {
-    printJson(io, { mode, scope, dryRun, plans });
+    printJson(io, {
+      mode,
+      scope,
+      dryRun,
+      plans,
+      impactPreview,
+      contract: buildMachineContract({
+        permissionBoundary: dryRun ? "read_only" : "host_config_write",
+        override: `tab ${mode} ${target} --scope ${scope} --dry-run`,
+        interrupt: 'tab v2 disarm --scope "*"',
+        rollback: impactPreview.undoCommand,
+      }),
+    });
     return 0;
   }
 
-  const lines: string[] = [];
+  const lines: string[] = [formatImpactPreview(impactPreview)];
   for (const plan of plans) {
-    lines.push(`[${plan.agent}] ${mode}${dryRun ? " (dry-run)" : ""}:`);
-    for (const change of plan.changes) {
-      lines.push(`  - ${change.action}: ${change.filePath} (${change.description})`);
-    }
     for (const step of plan.manualSteps ?? []) {
-      lines.push(`  * note: ${step}`);
+      lines.push(`  * [${plan.agent}] note: ${step}`);
     }
     for (const warning of plan.warnings ?? []) {
-      lines.push(`  ! warning: ${warning}`);
+      lines.push(`  ! [${plan.agent}] warning: ${scrubInternalJargon(warning)}`);
     }
   }
   lines.push("");
@@ -545,11 +681,13 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
     args,
     options: {
       "dry-run": { type: "boolean", default: false },
+      choice: { type: "string" },
       reason: { type: "string" },
       limit: { type: "string" },
       fixtures: { type: "string" },
       "min-lift": { type: "string" },
       "max-bad-rate": { type: "string" },
+      verbose: { type: "boolean", short: "V", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -583,16 +721,98 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
 
     if (action === "rules") {
       const rules = soulStore.listRules();
+      const verbose = Boolean(values.verbose);
       if (values.json) {
         printJson(io, { count: rules.length, rules });
       } else if (rules.length === 0) {
         writeOut(io, "No managed SOUL.md rules yet.\n");
       } else {
         for (const r of rules) {
-          writeOut(io, `- [${r.id}] (${r.section}, ${r.status}, evidence=${r.evidenceCount}) ${r.appliesWhen} -> ${r.action}\n`);
+          const statusLabel = verbose ? r.status : getSoulStatusWord(r.status).pill;
+          writeOut(
+            io,
+            `- [${r.id}] (${r.section}, ${statusLabel}, evidence=${r.evidenceCount}) ${r.appliesWhen} -> ${r.action}\n`,
+          );
         }
       }
       return 0;
+    }
+
+    if (action === "review") {
+      const calibrator = new SoulCalibrator({ soulStore, historyStore, predictionStore });
+      const preview = calibrator.calibrateFromHistory({ dryRun: true });
+      const items = buildSoulReviewItems(soulStore.listRules(), preview.promotedRules);
+      if (values.json) {
+        printJson(io, {
+          count: items.length,
+          items,
+          contract: buildMachineContract({
+            permissionBoundary: "read_only",
+            override: "tab soul resolve <ruleId> --choice keep-old",
+            interrupt: "tab soul undo",
+            rollback: "tab soul undo",
+          }),
+        });
+      } else {
+        writeOut(io, formatSoulReviewItems(items));
+      }
+      return 0;
+    }
+
+    if (action === "resolve") {
+      const ruleId = positionals[1]?.trim();
+      const rawChoice = values.choice?.trim().toLowerCase().replace(/_/g, "-");
+      const choice: "keep_new" | "keep_old" | null =
+        rawChoice === "keep-new" ? "keep_new" : rawChoice === "keep-old" ? "keep_old" : null;
+      if (!ruleId || !choice) {
+        writeErr(
+          io,
+          "Usage: tab soul resolve <ruleId> --choice keep-new|keep-old [--reason <text>] [--json]\n",
+        );
+        return 1;
+      }
+      const calibrator = new SoulCalibrator({ soulStore, historyStore, predictionStore });
+      const preview = calibrator.calibrateFromHistory({ dryRun: true });
+      const matchedCandidate = preview.promotedRules.find((r) => r.rule?.id === ruleId)?.rule;
+      if (!matchedCandidate) {
+        if (values.json) {
+          printJson(io, {
+            ruleId,
+            choice,
+            applied: false,
+            error: "candidate_not_found",
+            message: `No pending SOUL rule candidate found for "${ruleId}". Run \`tab soul review\` to inspect pending candidates.`,
+          });
+        } else {
+          writeErr(
+            io,
+            `No pending SOUL rule candidate found for "${ruleId}". Run \`tab soul review\` to inspect pending candidates.\n`,
+          );
+        }
+        return 1;
+      }
+
+      const resolution = resolveSoulRuleChoice({
+        soulStore,
+        proposedRule: matchedCandidate,
+        choice,
+        reason: values.reason?.trim(),
+      });
+      if (values.json) {
+        printJson(io, {
+          ...resolution,
+          contract: buildMachineContract({
+            permissionBoundary: choice === "keep_new" ? "local_state_write" : "read_only",
+            override: `tab soul revert ${ruleId}`,
+            interrupt: "tab soul undo",
+            rollback: "tab soul undo",
+          }),
+        });
+      } else {
+        const undoNote = resolution.undoCommand ? ` Governed Undo: \`${resolution.undoCommand}\`.` : "";
+        writeOut(io, `${resolution.summary}${undoNote}\n`);
+      }
+      return resolution.applied ? 0 : 1;
     }
 
     if (action === "calibrate") {
@@ -600,12 +820,17 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
       const dryRun = Boolean(values["dry-run"]);
       const swept = dryRun ? [] : calibrator.sweepIdlePendingPredictions();
       const res = calibrator.calibrateFromHistory({ dryRun });
+      const promotedCount = res.promotedRules.filter((r) => r.applied).length;
       if (values.json) {
         printJson(io, { ...res, sweptUnobserved: swept.length });
       } else {
+        const undoHint =
+          !dryRun && promotedCount > 0
+            ? " Governed Undo: run `tab soul undo` to reverse or `tab soul rules` to inspect."
+            : "";
         writeOut(
           io,
-          `Scanned ${res.candidatesScanned} learning candidate(s); matched ${res.patternsMatched} pattern(s); promoted ${res.promotedRules.filter((r) => r.applied).length} global rule(s) and ${res.promotedProjectPreferences.length} project preference(s); swept ${swept.length} idle unobserved prediction(s).\n`,
+          `Scanned ${res.candidatesScanned} learning candidate(s); matched ${res.patternsMatched} pattern(s); promoted ${promotedCount} global rule(s) and ${res.promotedProjectPreferences.length} project preference(s); swept ${swept.length} idle unobserved prediction(s).${undoHint}\n`,
         );
       }
       return 0;
@@ -698,7 +923,7 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
 
     writeErr(
       io,
-      `Unknown soul subcommand "${action}". Expected: show, rules, calibrate, drift, revert, undo, history.\n`,
+      `Unknown soul subcommand "${action}". Expected: show, rules, review, resolve, calibrate, drift, revert, undo, history.\n`,
     );
     return 1;
   } finally {
@@ -833,9 +1058,10 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
         writeOut(io, "Suggestion queue is empty.\n");
       } else {
         for (const item of items) {
+          const clipLabel = getClipboardStatusWord(item.clipboardStatus).compactPill;
           writeOut(
             io,
-            `[${item.id.slice(0, 8)}] (${item.agent}/${item.kind}, conf=${item.confidence.toFixed(2)}, clip=${item.clipboardStatus}) ${item.text}\n`,
+            `[${item.id.slice(0, 8)}] (${item.agent}/${item.kind}, conf=${item.confidence.toFixed(2)}, ${clipLabel}) ${item.text}\n`,
           );
           if (item.alternates && item.alternates.length > 0) {
             for (let i = 0; i < item.alternates.length; i++) {
@@ -1002,7 +1228,9 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
         const altLabel = altIndex !== undefined ? ` alt #${altIndex}` : "";
         writeOut(io, `Copied suggestion [${item.id.slice(0, 8)}]${altLabel} via ${result.backend}.\n`);
       } else {
-        writeErr(io, `Clipboard copy skipped/failed (${result.status}): ${result.reason ?? "unavailable"}\n${textToCopy}\n`);
+        const clipWord = getClipboardStatusWord(result.status);
+        const detail = result.reason ? ` (${scrubInternalJargon(result.reason)})` : "";
+        writeErr(io, `${clipWord.end}${detail}\n${textToCopy}\n`);
       }
       return result.status === "written" ? 0 : 1;
     }
@@ -1094,6 +1322,7 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
     options: {
       agent: { type: "string" },
       cwd: { type: "string" },
+      verbose: { type: "boolean", short: "V", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -1158,6 +1387,21 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
       .sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))
       .map(([k, v]) => `${k}=${v}`)
       .join(", ");
+
+    if (!values.verbose) {
+      writeOut(
+        io,
+        [
+          `tab-intent metrics (agent=${agent ?? "all"}, project=${projectKey ?? "all"})`,
+          `  Predictions: ${metrics.totalPredictions} (observed: ${metrics.totalObserved})`,
+          `  Adoption:    ${(metrics.verbatimAdoptionRate * 100).toFixed(1)}% verbatim | ${(metrics.substantiveAgreementRate * 100).toFixed(1)}% substantive agreement`,
+          `  KV-Cache:    ${hitRateStr}`,
+          "  Tip: run `tab metrics --verbose` for full 7-metric breakdown, cache cause attribution, and edit insights.",
+          "",
+        ].join("\n"),
+      );
+      return 0;
+    }
 
     writeOut(
       io,
@@ -1629,6 +1873,7 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       reason: { type: "string" },
       all: { type: "boolean", default: false },
       "reset-breakers": { type: "boolean", default: false },
+      verbose: { type: "boolean", short: "V", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -1685,25 +1930,33 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       if (values.json) {
         printJson(io, status);
       } else {
+        const modeWord = getV2ModeWord(status.enabled ? "enabled" : "disabled");
         const configNote =
           configScopes.length > 0
             ? ` (${configScopes.length} config-pinned in config.json: ${configScopes.map((s) => s.scope).join(", ")})`
             : "";
-        const pauseLines = humanRequiredPauses.map(
-          (p) => `    - [${p.agent}/${p.sessionId}] ${p.reason} (${p.triggers.join(", ") || "uncertainty"})`,
+        const pauseLines = humanRequiredPauses.map((p) =>
+          values.verbose
+            ? `    - [${p.agent}/${p.sessionId}] ${p.reason} (${p.triggers.join(", ") || "uncertainty"})`
+            : `    - [${p.agent}/${p.sessionId}] ${scrubInternalJargon(p.reason)}`,
         );
-        writeOut(
-          io,
-          [
-            `V2 Auto-Continuation: ${status.enabled ? "ENABLED" : "DISABLED (default)"}`,
-            `  V1 Readiness: ${status.v1Readiness.ready ? "READY" : "NOT READY"} (samples=${status.v1Readiness.observedSamples}/${status.v1Readiness.requiredSamples}, adoption=${(observedAdoptionRate * 100).toFixed(1)}%/${(config.v2.minV1AdoptionRate * 100).toFixed(1)}%)`,
-            `  Caps: maxConsecutiveAutoTurns=${status.maxConsecutiveAutoTurns}, minContextRemainingRatio=${status.minContextRemainingRatio}`,
-            `  Active disarm scopes: ${status.disarmedScopes.length}${configNote}`,
-            `  Active HUMAN_REQUIRED pauses: ${humanRequiredPauses.length}`,
-            ...pauseLines,
-            "",
-          ].join("\n"),
-        );
+        const lines = [
+          `Mode: ${modeWord.pill} — ${modeWord.end}`,
+          `  V1 Readiness: ${status.v1Readiness.ready ? "ready" : "not ready yet"} (${status.v1Readiness.observedSamples}/${status.v1Readiness.requiredSamples} samples, ${(observedAdoptionRate * 100).toFixed(1)}%/${(config.v2.minV1AdoptionRate * 100).toFixed(1)}% adoption)`,
+          ...(values.verbose
+            ? [
+                `  Caps: maxConsecutiveAutoTurns=${status.maxConsecutiveAutoTurns}, minContextRemainingRatio=${status.minContextRemainingRatio}`,
+              ]
+            : []),
+          `  Active disarm scopes: ${status.disarmedScopes.length}${configNote}`,
+          `  Active human-decision pauses: ${humanRequiredPauses.length}`,
+          ...pauseLines,
+          ...(values.verbose
+            ? []
+            : ["  Tip: run `tab v2 status --verbose` for raw governance caps and pause triggers."]),
+          "",
+        ];
+        writeOut(io, lines.join("\n"));
       }
       return 0;
     }
@@ -1817,7 +2070,10 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       if (values.json) {
         printJson(io, res);
       } else {
-        writeOut(io, "V2 auto-continuation ENABLED (circuit breakers & disarm scopes remain active).\n");
+        writeOut(
+          io,
+          `V2 auto-continuation ENABLED (circuit breakers & disarm scopes remain active).\n${buildV2MutationUndoNote("enable")}\n`,
+        );
       }
       return 0;
     }
@@ -1831,7 +2087,10 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       if (values.json) {
         printJson(io, { enabled: false, syncedHooks });
       } else {
-        writeOut(io, "V2 auto-continuation DISABLED (back to V1 clipboard-only mode).\n");
+        writeOut(
+          io,
+          `V2 auto-continuation DISABLED (back to V1 clipboard-only mode).\n${buildV2MutationUndoNote("disable")}\n`,
+        );
       }
       return 0;
     }
@@ -1861,7 +2120,10 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
       if (values.json) {
         printJson(io, { disarmed: true, entry });
       } else {
-        writeOut(io, `Disarmed V2 automation for scope "${scope}" (${entry.reason}).\n`);
+        writeOut(
+          io,
+          `Disarmed V2 automation for scope "${scope}" (${entry.reason}).\n${buildV2MutationUndoNote("disarm", scope)}\n`,
+        );
       }
       return 0;
     }
@@ -2170,6 +2432,7 @@ async function cmdVerify(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
       "require-installed": { type: "boolean", default: false },
       strict: { type: "boolean", default: false },
       "timeout-ms": { type: "string" },
+      verbose: { type: "boolean", short: "V", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -2211,7 +2474,7 @@ async function cmdVerify(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
   if (values.json) {
     printJson(io, report);
   } else {
-    writeOut(io, formatLiveVerificationMarkdown(report));
+    writeOut(io, formatLiveVerificationMarkdown(report, { verbose: Boolean(values.verbose) }));
   }
   return report.passed ? 0 : 1;
 }
@@ -2380,7 +2643,9 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
         return 1;
     }
   } catch (err) {
-    writeErr(io, `Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    const verbose = rest.includes("--verbose") || rest.includes("-V");
+    const diag = diagnoseFailure(err, cmd);
+    writeErr(io, `${formatPlainDiagnostic(diag, { verbose })}\n`);
     return 1;
   }
 }

@@ -92,6 +92,7 @@ Options:
   --require-installed   Fail if any targeted agent CLI is not installed (default: skip cleanly)
   --strict              Fail on uninstalled binaries or unverified KV-Cache telemetry on native-fork adapters
   --timeout-ms <ms>     Per-probe branch prediction timeout in ms (default: 30000)
+  --verbose, -V         Show raw probe status codes and technical details
   --json                Emit machine-readable JSON report
   -h, --help            Show help for \`tab verify\`
 `;
@@ -126,23 +127,30 @@ Host Integrations:
 
 export const SUBCOMMAND_HELP: Readonly<Record<TabCliCommand, string>> = {
   init: `Usage:
-  tab init [--json]
+  tab init [--discover] [--yes|--consent-scan|--no-scan] [--cwd <dir>] [--json]
 
 Initialize ~/.tab/ config, SQLite+FTS5 database, and SOUL.md.
+Optionally discover local coding-agent tools with explicit opt-in consent and boundary disclosure.
 
 Options:
-  --json       Emit machine-readable JSON output
-  -h, --help   Show help for \`tab init\`
+  --discover      Inspect local host coding-agent tools & configs (requires explicit consent)
+  -y, --yes       Grant explicit non-interactive opt-in consent for local tool discovery
+  --consent-scan  Explicitly opt in to local tool discovery without prompting
+  --no-scan       Explicitly decline local tool discovery
+  --cwd <dir>     Workspace directory for local tool discovery (default: current directory)
+  --json          Emit machine-readable JSON output
+  -h, --help      Show help for \`tab init\`
 `,
   doctor: `Usage:
-  tab doctor [--cwd <dir>] [--json]
+  tab doctor [--cwd <dir>] [--verbose] [--json]
 
 Inspect all 4 host adapters, KV-Cache caveats, SQLite+FTS5 database, and clipboard backend.
 
 Options:
-  --cwd <dir>  Project directory to inspect (default: current working directory)
-  --json       Emit machine-readable JSON output
-  -h, --help   Show help for \`tab doctor\`
+  --cwd <dir>    Project directory to inspect (default: current working directory)
+  --verbose, -V  Show full capability matrix, raw check diagnostics, and upstream caveats
+  --json         Emit machine-readable JSON output
+  -h, --help     Show help for \`tab doctor\`
 `,
   install: `Usage:
   tab install <codex|pi|claude|antigravity|all> [options]
@@ -186,17 +194,19 @@ Options:
   -h, --help     Show help for \`tab ingest\`
 `,
   soul: `Usage:
-  tab soul [show|rules|calibrate|drift|revert <id>|undo|history] [options]
+  tab soul [show|rules|review|resolve <id> --choice keep-new|keep-old|calibrate|drift|revert <id>|undo|history] [options]
 
-Inspect, calibrate, drift-test, or revert global SOUL.md preferences.
+Inspect, review conflicts, calibrate, drift-test, or revert global SOUL.md preferences.
 
 Options:
   --dry-run             Preview calibration changes without mutating SOUL.md
+  --choice <choice>     Conflict resolution for \`resolve\`: keep-new or keep-old
   --reason <text>       Audit reason for \`revert\`
   --limit <n>           Maximum history entries to display
   --fixtures <path>     Custom JSON fixtures path for \`drift\` evaluation
   --min-lift <n>        Minimum lift threshold for \`drift\` evaluation
   --max-bad-rate <n>    Maximum bad-suggestion rate for \`drift\` evaluation
+  --verbose, -V         Show raw rule status keys and technical metadata
   --json                Emit machine-readable JSON output
   -h, --help            Show help for \`tab soul\`
 `,
@@ -215,13 +225,14 @@ Options:
   -h, --help     Show help for \`tab history\`
 `,
   metrics: `Usage:
-  tab metrics [--agent <id>] [--cwd <dir>] [--json]
+  tab metrics [--agent <id>] [--cwd <dir>] [--verbose] [--json]
 
 Show all 7 calibration metrics and honest KV-Cache telemetry breakdown.
 
 Options:
   --agent <id>   Filter metrics by agent (codex, pi, claude, antigravity)
   --cwd <dir>    Filter metrics by project directory
+  --verbose, -V  Show full 7-metric breakdown, cache cause attribution, and edit insights
   --json         Emit machine-readable JSON output
   -h, --help     Show help for \`tab metrics\`
 `,
@@ -277,6 +288,7 @@ Options:
   --reason <text>    Audit reason recorded with \`enable --force\` or \`disarm\`
   --all              Clear all disarm scopes (\`arm\`) or resume all paused sessions (\`resume\`)
   --reset-breakers   Reset session circuit breakers during \`resume\`
+  --verbose, -V      Show full governance caps, raw pause triggers, and scope details
   --json             Emit machine-readable JSON output
   -h, --help         Show help for \`tab v2\`
 `,
