@@ -1804,7 +1804,6 @@ async function cmdAccept(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
         const db = openTabDatabase(paths.dbPath);
         try {
           const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
-          soulStore.ensureInitialized();
           const pack = soulStore.renderRuntimePack().text;
           if (pack.trim().length > 0) {
             soulPack = pack;
@@ -1870,7 +1869,6 @@ async function cmdAccept(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
 
   // rawMode === "db"
   const paths = resolveTabPaths(undefined, env);
-  ensureTabHome(paths);
   const projectKey = values.cwd ? deriveProjectIdentity(values.cwd).projectKey : undefined;
   const agent = values.agent && isAgentId(values.agent) ? values.agent : undefined;
   if (values.agent && !agent) {
@@ -1880,28 +1878,32 @@ async function cmdAccept(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pro
   const limit = values.limit ? Math.max(1, Number.parseInt(values.limit, 10) || 50) : 50;
   const sessionId = values.session?.trim() || undefined;
 
-  const { openTabDatabase, PredictionStore } = await loadStorageModule();
-  const db = openTabDatabase(paths.dbPath);
-  try {
-    const predictionStore = new PredictionStore(db);
-    const records = predictionStore
-      .getRecentCacheTelemetry({ agent, projectKey, sessionId, limit })
-      .reverse();
-    const report = runCacheAcceptanceHarness({
-      mode: "live_telemetry",
-      telemetryPayloads: records,
-      thresholds,
-    });
-    if (values.json) {
-      printJson(io, report);
-    } else {
-      const md = formatCacheAcceptanceMarkdown(report);
-      writeOut(io, md.endsWith("\n") ? md : `${md}\n`);
+  let records: NonNullable<NonNullable<Parameters<typeof runCacheAcceptanceHarness>[0]>["telemetryPayloads"]> = [];
+  if (existsSync(paths.dbPath)) {
+    const { openTabDatabase, PredictionStore } = await loadStorageModule();
+    const db = openTabDatabase(paths.dbPath);
+    try {
+      const predictionStore = new PredictionStore(db);
+      records = predictionStore
+        .getRecentCacheTelemetry({ agent, projectKey, sessionId, limit })
+        .reverse();
+    } finally {
+      db.close();
     }
-    return report.passed ? 0 : 1;
-  } finally {
-    db.close();
   }
+
+  const report = runCacheAcceptanceHarness({
+    mode: "live_telemetry",
+    telemetryPayloads: records,
+    thresholds,
+  });
+  if (values.json) {
+    printJson(io, report);
+  } else {
+    const md = formatCacheAcceptanceMarkdown(report);
+    writeOut(io, md.endsWith("\n") ? md : `${md}\n`);
+  }
+  return report.passed ? 0 : 1;
 }
 
 async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise<number> {

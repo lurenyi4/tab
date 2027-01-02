@@ -1097,3 +1097,89 @@ describe("CR R1-6: cmdV2 arm hierarchical blocking-scope check", () => {
     assert.equal(armOtherAgentJson.armed, true);
   });
 });
+
+describe("CR R2-1: cmdAccept read-only disk-mutation guards (--mode db and --mode offline)", () => {
+  it("leaves $TAB_HOME non-existent before tab init for accept cache --mode db and --mode offline", async () => {
+    const baseDir = makeTempDir("tab-r2-accept-readonly-");
+    const tabHome = join(baseDir, "fresh-tab-home");
+    const repoDir = join(baseDir, "repo");
+    mkdirSync(repoDir, { recursive: true });
+
+    const env: NodeJS.ProcessEnv = { ...process.env, TAB_HOME: tabHome };
+    const registry = new AdapterRegistry();
+
+    const dbRes = await invokeCli(["accept", "cache", "--mode", "db", "--json"], {
+      env,
+      cwd: repoDir,
+      registry,
+    });
+    assert.equal(
+      existsSync(tabHome),
+      false,
+      "Read-only `tab accept cache --mode db` must not create $TAB_HOME or tab.db before tab init",
+    );
+    const dbJson = JSON.parse(dbRes.stdout) as { mode: string; passed: boolean };
+    assert.equal(dbJson.mode, "live_telemetry");
+
+    const offlineRes = await invokeCli(["accept", "cache", "--mode", "offline", "--json"], {
+      env,
+      cwd: repoDir,
+      registry,
+    });
+    assert.equal(offlineRes.code, 0, offlineRes.stderr);
+    assert.equal(
+      existsSync(tabHome),
+      false,
+      "Read-only `tab accept cache --mode offline` must not create $TAB_HOME before tab init",
+    );
+    const offlineJson = JSON.parse(offlineRes.stdout) as { mode: string; passed: boolean };
+    assert.equal(offlineJson.mode, "offline_deterministic");
+    assert.equal(offlineJson.passed, true);
+  });
+
+  it("leaves SOUL.md, soul-state.json, and soul_revisions untouched when accept cache --mode offline runs with tab.db present but SOUL.md missing", async () => {
+    const baseDir = makeTempDir("tab-r2-accept-offline-soul-");
+    const tabHome = join(baseDir, "tab-home");
+    const repoDir = join(baseDir, "repo");
+    mkdirSync(tabHome, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+
+    const env: NodeJS.ProcessEnv = { ...process.env, TAB_HOME: tabHome };
+    const paths = resolveTabPaths(undefined, env);
+    const setupDb = openTabDatabase(paths.dbPath);
+    setupDb.close();
+
+    assert.equal(existsSync(paths.soulPath), false);
+    const soulStatePath = join(paths.stateDir, "soul-state.json");
+    assert.equal(existsSync(soulStatePath), false);
+
+    const registry = new AdapterRegistry();
+    const offlineRes = await invokeCli(["accept", "cache", "--mode", "offline", "--json"], {
+      env,
+      cwd: repoDir,
+      registry,
+    });
+    assert.equal(offlineRes.code, 0, offlineRes.stderr);
+    assert.equal(
+      existsSync(paths.soulPath),
+      false,
+      "`tab accept cache --mode offline` must not create SOUL.md",
+    );
+    assert.equal(
+      existsSync(soulStatePath),
+      false,
+      "`tab accept cache --mode offline` must not create soul-state.json",
+    );
+
+    const checkDb = openTabDatabase(paths.dbPath);
+    try {
+      const revRow = checkDb.get<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM soul_revisions",
+      );
+      assert.equal(revRow?.count ?? 0, 0, "`tab accept cache --mode offline` must not insert soul_revisions");
+    } finally {
+      checkDb.close();
+    }
+  });
+});
+
