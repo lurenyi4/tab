@@ -162,6 +162,27 @@ export interface RuntimePackResult {
   includedManualNotes: boolean;
 }
 
+export interface DeclinedSoulCandidate {
+  ruleId: string;
+  evidenceFingerprint: string;
+  evidenceCount: number;
+  declinedAt: string;
+  reason?: string;
+}
+
+interface PersistedDeclinedState {
+  version: 1;
+  declined: Record<string, DeclinedSoulCandidate>;
+  updatedAt: string;
+}
+
+export function computeSoulEvidenceFingerprint(evidence: readonly EvidenceRef[]): string {
+  const keys = Array.from(
+    new Set(evidence.map((e) => `${e.agent}:${e.sessionId}#${e.messageIndex}`)),
+  ).sort();
+  return sha256(keys.join("|"));
+}
+
 interface PersistedSoulState {
   version: 1;
   revision: number;
@@ -675,6 +696,7 @@ export interface SoulStoreOptions {
 export class SoulStore {
   readonly soulPath: string;
   readonly statePath: string;
+  readonly declinedPath: string;
   private readonly db?: TabDatabase;
   private readonly fileRevisionsPath: string;
   private readonly lockPath: string;
@@ -686,6 +708,7 @@ export class SoulStore {
     this.soulPath = options.soulPath ?? defaultPaths.soulPath;
     const baseDir = dirname(this.soulPath);
     this.statePath = join(baseDir, "state", "soul-state.json");
+    this.declinedPath = join(baseDir, "state", "soul-declined.json");
     this.fileRevisionsPath = join(baseDir, "state", "soul-revisions.json");
     this.lockPath = join(baseDir, "state", "soul-state.lock");
     this.db = options.db;
@@ -1054,6 +1077,86 @@ export class SoulStore {
       ? this.reconstructRulesAsOf(options.asOfTimestamp)
       : this.readState().rules;
     return rules.find((r) => r.id === ruleId) ?? null;
+  }
+
+  private readDeclinedState(): PersistedDeclinedState {
+    if (!existsSync(this.declinedPath)) {
+      return {
+        version: 1,
+        declined: {},
+        updatedAt: new Date(0).toISOString(),
+      };
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(this.declinedPath, "utf8")) as PersistedDeclinedState;
+      if (
+        parsed &&
+        parsed.version === 1 &&
+        parsed.declined &&
+        typeof parsed.declined === "object" &&
+        !Array.isArray(parsed.declined)
+      ) {
+        return parsed;
+      }
+    } catch {
+      // Corrupt declined state falls back cleanly rather than blocking review/calibration
+    }
+    return {
+      version: 1,
+      declined: {},
+      updatedAt: new Date(0).toISOString(),
+    };
+  }
+
+  listDeclinedCandidates(): DeclinedSoulCandidate[] {
+    return Object.values(this.readDeclinedState().declined).sort((a, b) =>
+      a.ruleId.localeCompare(b.ruleId),
+    );
+  }
+
+  getDeclinedCandidate(ruleId: string): DeclinedSoulCandidate | null {
+    return this.readDeclinedState().declined[ruleId] ?? null;
+  }
+
+  isCandidateDeclined(ruleId: string, evidence: readonly EvidenceRef[]): boolean {
+    const entry = this.getDeclinedCandidate(ruleId);
+    if (!entry) return false;
+    return entry.evidenceFingerprint === computeSoulEvidenceFingerprint(evidence);
+  }
+
+  declineCandidate(
+    ruleId: string,
+    evidence: readonly EvidenceRef[],
+    reason?: string,
+  ): DeclinedSoulCandidate {
+    return this.withFileLock(() => {
+      const state = this.readDeclinedState();
+      const now = new Date().toISOString();
+      const entry: DeclinedSoulCandidate = {
+        ruleId,
+        evidenceFingerprint: computeSoulEvidenceFingerprint(evidence),
+        evidenceCount: evidence.length,
+        declinedAt: now,
+        ...(reason ? { reason } : {}),
+      };
+      state.declined[ruleId] = entry;
+      state.updatedAt = now;
+      writeFileAtomic(this.declinedPath, `${JSON.stringify(state, null, 2)}\n`, 0o600);
+      return entry;
+    });
+  }
+
+  clearDeclinedCandidate(ruleId: string): boolean {
+    return this.withFileLock(() => {
+      const state = this.readDeclinedState();
+      if (!(ruleId in state.declined)) {
+        return false;
+      }
+      delete state.declined[ruleId];
+      state.updatedAt = new Date().toISOString();
+      writeFileAtomic(this.declinedPath, `${JSON.stringify(state, null, 2)}\n`, 0o600);
+      return true;
+    });
   }
 
   /**

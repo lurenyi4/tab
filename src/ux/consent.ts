@@ -9,6 +9,7 @@
 
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { resolveTabPaths } from "../core/index.ts";
 
 export interface InspectedToolTarget {
@@ -109,7 +110,7 @@ export function buildDiscoveryDisclosure(options: {
     modelAndCostBoundary:
       "Local read-only inspection only (0 cloud LLM calls, $0 extra API cost). Runtime predictions reuse your active host session's model & KV-Cache prefix — never a separate hidden API key.",
     privacyBoundary:
-      `All state (config.json, SQLite+FTS5 index, SOUL.md) stays strictly local under ${tabPaths.home} (owner-only 0700/0600 permissions). Secrets and [noAI] segments are redacted before storage or JSON output.`,
+      `All state (config.json, SQLite+FTS5 index, SOUL.md) stays strictly local under ${tabPaths.home} (owner-only 0700/0600 permissions). Secrets are redacted before storage and output, and no-AI opt-out markers/fields are redacted from machine JSON output.`,
     fallbackOrder: [
       "1. Active local host session / native KV-Cache fork (zero separate cloud credentials)",
       "2. Local SQLite suggestion queue & guarded clipboard (V1 safe default)",
@@ -203,4 +204,38 @@ export function formatDiscoveryDisclosure(disclosure: DiscoveryDisclosure): stri
     lines.push(`    ${step}`);
   }
   return lines.join("\n");
+}
+
+export interface TtyConfirmOptions {
+  readonly input?: NodeJS.ReadableStream;
+  readonly output?: NodeJS.WritableStream;
+}
+
+/**
+ * Create a `node:readline/promises`-backed interactive yes/no confirmation
+ * prompt for TTY sessions. Accepts `y` or `yes` (case-insensitive) and fails
+ * closed to `false` on empty input, EOF, or read errors.
+ */
+export function createTtyConfirm(
+  options: TtyConfirmOptions = {},
+): (prompt: string) => Promise<boolean> {
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+  return async (prompt: string): Promise<boolean> => {
+    const rl = createInterface({ input, output });
+    const ac = new AbortController();
+    const onClose = (): void => {
+      ac.abort();
+    };
+    rl.once("close", onClose);
+    try {
+      const answer = await rl.question(prompt, { signal: ac.signal });
+      return /^(?:y|yes)$/i.test(answer.trim());
+    } catch {
+      return false;
+    } finally {
+      rl.off("close", onClose);
+      rl.close();
+    }
+  };
 }

@@ -253,6 +253,7 @@ export function resolveSoulRuleChoice(options: {
   const { soulStore, proposedRule, choice, reason } = options;
 
   if (choice === "keep_old") {
+    soulStore.declineCandidate(proposedRule.id, proposedRule.evidence, reason);
     return {
       ruleId: proposedRule.id,
       choice: "keep_old",
@@ -283,6 +284,8 @@ export function resolveSoulRuleChoice(options: {
       mutation,
     };
   }
+
+  soulStore.clearDeclinedCandidate(proposedRule.id);
 
   return {
     ruleId: proposedRule.id,

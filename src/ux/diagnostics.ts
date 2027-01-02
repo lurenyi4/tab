@@ -93,7 +93,13 @@ const NETWORK_RE =
   /\b(?:ECONNREFUSED|ETIMEDOUT|ENOTFOUND|ECONNRESET|EHOSTUNREACH|socket\s+hang\s+up|fetch\s+failed|network\s+error|timed?\s*out|502|503|504|bad\s+gateway|service\s+unavailable|proxy|connection\s+refused)\b/i;
 
 const VENDOR_MODEL_RE =
-  /\b(?:429|rate\s+limit|overloaded|model\s+(?:not\s+found|mismatch|identity)|provider\s+(?:error|mismatch)|context\s+(?:length|window)|json\s+contract|empty_response|abstain|anthropic|openai|gemini|quota\s+exceeded)\b/i;
+  /\b(?:429|rate\s+limit|overloaded|model\s+(?:not\s+found|mismatch|identity|error)|provider\s+(?:error|mismatch|unavailable)|(?:anthropic|openai|gemini)\s+(?:api|provider|model|error|rate\s+limit|overloaded|quota|service|endpoint)|context\s+(?:length|window)|json\s+contract|empty_response|abstain|quota\s+exceeded)\b/i;
+
+const LOCAL_CLIPBOARD_RE = /\b(?:clipboard|pbcopy|xclip|wl-copy|xsel)\b/i;
+const LOCAL_TAB_CONFIG_RE = /\bconfig\.json\b|\.tab\//i;
+const LOCAL_HOST_HOOK_RE = /\b(?:settings\.json|hooks\.json|statusLine|not-installed)\b|\bhook\b/i;
+const LOCAL_BINARY_MISSING_RE = /\bbinary\s+(?:not\s+found|missing)\b|\bnot\s+installed\b/i;
+const LOCAL_FS_ERROR_RE = /\b(?:ENOENT|EACCES|EPERM)\b/;
 
 /**
  * Deterministically attribute an error or diagnostic message to one of the
@@ -124,26 +130,30 @@ export function diagnoseFailure(rawError: unknown, contextHint?: string): PlainD
     boundary = "network_route";
     nextAction =
       "Check your network/proxy connection or local host daemon socket, then retry.";
+  } else if (LOCAL_CLIPBOARD_RE.test(probeText)) {
+    boundary = "local_cli_config";
+    nextAction =
+      "Use `tab clip latest` or `tab clip copy` to recover the queued suggestion locally.";
+  } else if (LOCAL_TAB_CONFIG_RE.test(probeText)) {
+    boundary = "local_cli_config";
+    nextAction =
+      "Check your local CLI installation and `~/.tab/config.json`, or run `tab doctor --verbose` for technical details.";
+  } else if (LOCAL_HOST_HOOK_RE.test(probeText)) {
+    boundary = "local_cli_config";
+    nextAction =
+      "Run `tab install <agent> --dry-run` to preview hook setup, then `tab install <agent>`.";
+  } else if (LOCAL_BINARY_MISSING_RE.test(probeText)) {
+    boundary = "local_cli_config";
+    nextAction =
+      "Install the host CLI on PATH or target an installed agent with `--agent <id>`.";
+  } else if (LOCAL_FS_ERROR_RE.test(probeText)) {
+    boundary = "local_cli_config";
+    nextAction =
+      "Check local file paths and permissions, or run `tab doctor --verbose` for technical details.";
   } else if (VENDOR_MODEL_RE.test(probeText)) {
     boundary = "vendor_model";
     nextAction =
       "Wait briefly or check your active host model/provider settings, then re-run `tab verify`.";
-  } else if (/clipboard|pbcopy|xclip|wl-copy|xsel/i.test(probeText)) {
-    boundary = "local_cli_config";
-    nextAction =
-      "Use `tab clip latest` or `tab clip copy` to recover the queued suggestion locally.";
-  } else if (/config\.json|\.tab\//i.test(probeText)) {
-    boundary = "local_cli_config";
-    nextAction =
-      "Check your local CLI installation and `~/.tab/config.json`, or run `tab doctor --verbose` for technical details.";
-  } else if (/binary\s+(?:not\s+found|missing)|not\s+installed|ENOENT/i.test(probeText)) {
-    boundary = "local_cli_config";
-    nextAction =
-      "Install the host CLI on PATH or target an installed agent with `--agent <id>`.";
-  } else if (/hook|settings\.json|not-installed|not\s+installed/i.test(probeText)) {
-    boundary = "local_cli_config";
-    nextAction =
-      "Run `tab install <agent> --dry-run` to preview hook setup, then `tab install <agent>`.";
   }
 
   return {
