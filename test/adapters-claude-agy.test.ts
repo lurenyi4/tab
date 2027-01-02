@@ -1374,7 +1374,7 @@ describe("AntigravityAdapter & ACP client", () => {
           output_tokens: 140,
           cache_read_tokens: 5_000,
         }),
-      ].join("\n"),
+      ].join("\n") + "\n",
       "utf8",
     );
 

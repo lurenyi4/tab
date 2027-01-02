@@ -286,10 +286,101 @@ const ACTION_CLASS_PATTERNS: ReadonlyArray<{ action: IntentActionClass; pattern:
   },
 ];
 
+const CLAUSE_DELIMITER_RE = /[,;.!?，。；！？\r\n]/;
+const CONTRAST_SPLIT_RE = /\b(?:but|however|instead|yet)\b|但是?|不过|而是|改为|换成/gi;
+const ENGLISH_CLAUSE_NEGATION_RE =
+  /(?:^|[\s(])(?:don'?t|do\s+not|never|no\s+need\s+to|stop|avoid|skip|without|instead\s+of|rather\s+than|shouldn'?t|should\s+not|won'?t|will\s+not|can'?t|cannot|not(?!-)(?!\s+only\b))\b/i;
+const CJK_CLAUSE_NEGATION_RE =
+  /(?:不是|不要再?|别再?|先别|先不要|不用|无需|不必|切勿|禁止|没必要|非)/;
+
+/**
+ * Returns true if the regex match in `text` at `matchIndex` is preceded within
+ * the same clause (bounded by punctuation or contrast conjunctions) by an
+ * English or Chinese negation marker (e.g. "don't run tests", "不要跑测试").
+ */
+export function isMatchInNegationContext(text: string, matchIndex: number): boolean {
+  if (matchIndex <= 0) return false;
+  const rawPrefix = text.slice(Math.max(0, matchIndex - 48), matchIndex);
+  let clauseStart = 0;
+  for (let i = rawPrefix.length - 1; i >= 0; i--) {
+    if (CLAUSE_DELIMITER_RE.test(rawPrefix[i]!)) {
+      clauseStart = i + 1;
+      break;
+    }
+  }
+  let clausePrefix = rawPrefix.slice(clauseStart);
+  CONTRAST_SPLIT_RE.lastIndex = 0;
+  let lastContrastEnd = -1;
+  let contrastMatch: RegExpExecArray | null;
+  while ((contrastMatch = CONTRAST_SPLIT_RE.exec(clausePrefix)) !== null) {
+    lastContrastEnd = contrastMatch.index + contrastMatch[0].length;
+  }
+  if (lastContrastEnd >= 0) {
+    clausePrefix = clausePrefix.slice(lastContrastEnd);
+  }
+  if (!clausePrefix.trim()) return false;
+  return (
+    ENGLISH_CLAUSE_NEGATION_RE.test(clausePrefix) ||
+    CJK_CLAUSE_NEGATION_RE.test(clausePrefix)
+  );
+}
+
+/**
+ * Returns true if `pattern` has at least one match in `text` outside a
+ * clause-local negation context.
+ */
+export function matchesPatternWithoutNegation(pattern: RegExp, text: string): boolean {
+  const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+  const re = new RegExp(pattern.source, flags);
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (!isMatchInNegationContext(text, m.index)) {
+      return true;
+    }
+    if (m[0].length === 0) {
+      re.lastIndex++;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true if `pattern` matches `text` at least once and EVERY match is in
+ * a clause-local negation context.
+ */
+export function hasOnlyNegatedPatternMatches(pattern: RegExp, text: string): boolean {
+  const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+  const re = new RegExp(pattern.source, flags);
+  let sawMatch = false;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    sawMatch = true;
+    if (!isMatchInNegationContext(text, m.index)) {
+      return false;
+    }
+    if (m[0].length === 0) {
+      re.lastIndex++;
+    }
+  }
+  return sawMatch;
+}
+
+const UNGUARDED_NEGATION_ACTIONS = new Set<IntentActionClass>([
+  "stop_or_pivot",
+  "answer_question",
+]);
+
+export function getActionClassPattern(action: IntentActionClass): RegExp | undefined {
+  return ACTION_CLASS_PATTERNS.find((entry) => entry.action === action)?.pattern;
+}
+
 export function classifyIntentAction(text: string): IntentActionClass[] {
   const found: IntentActionClass[] = [];
   for (const { action, pattern } of ACTION_CLASS_PATTERNS) {
-    if (pattern.test(text)) {
+    const matched = UNGUARDED_NEGATION_ACTIONS.has(action)
+      ? pattern.test(text)
+      : matchesPatternWithoutNegation(pattern, text);
+    if (matched) {
       found.push(action);
     }
   }

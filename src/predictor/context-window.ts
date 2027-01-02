@@ -80,6 +80,10 @@ export function lookupModelContextLimit(model?: string | null): number | undefin
   return undefined;
 }
 
+function isNominalMaxTokens(window?: ContextWindowUsage | null): boolean {
+  return window?.maxTokensNominal === true || window?.maxTokensSource === "nominal_fallback";
+}
+
 /**
  * Merge host hook `contextWindow` and transcript `contextWindow`, applying the
  * deterministic model-limit fallback for `maxTokens` ONLY when `usedTokens` is
@@ -100,14 +104,28 @@ export function mergeContextWindow(
   let maxTokensSource: ContextWindowMaxTokensSource | undefined;
   let maxTokensNominal: boolean | undefined;
 
-  if (isPositiveFinite(hostWindow?.maxTokens)) {
-    maxTokens = hostWindow.maxTokens;
-    maxTokensSource = hostWindow.maxTokensSource ?? "host";
-    maxTokensNominal = hostWindow.maxTokensNominal ?? false;
-  } else if (isPositiveFinite(transcriptWindow?.maxTokens)) {
-    maxTokens = transcriptWindow.maxTokens;
-    maxTokensSource = transcriptWindow.maxTokensSource ?? "transcript";
-    maxTokensNominal = transcriptWindow.maxTokensNominal ?? false;
+  const hostHasMax = isPositiveFinite(hostWindow?.maxTokens);
+  const hostNominal = isNominalMaxTokens(hostWindow);
+  const transcriptHasMax = isPositiveFinite(transcriptWindow?.maxTokens);
+  const transcriptNominal = isNominalMaxTokens(transcriptWindow);
+
+  // Real measured limits (host > transcript) ALWAYS outrank nominal fallbacks.
+  if (hostHasMax && !hostNominal) {
+    maxTokens = hostWindow!.maxTokens;
+    maxTokensSource = hostWindow!.maxTokensSource ?? "host";
+    maxTokensNominal = false;
+  } else if (transcriptHasMax && !transcriptNominal) {
+    maxTokens = transcriptWindow!.maxTokens;
+    maxTokensSource = transcriptWindow!.maxTokensSource ?? "transcript";
+    maxTokensNominal = false;
+  } else if (hostHasMax) {
+    maxTokens = hostWindow!.maxTokens;
+    maxTokensSource = hostWindow!.maxTokensSource ?? "nominal_fallback";
+    maxTokensNominal = true;
+  } else if (transcriptHasMax) {
+    maxTokens = transcriptWindow!.maxTokens;
+    maxTokensSource = transcriptWindow!.maxTokensSource ?? "nominal_fallback";
+    maxTokensNominal = true;
   } else if (usedTokens !== undefined) {
     const fallbackLimit = lookupModelContextLimit(model);
     if (fallbackLimit !== undefined) {
@@ -142,7 +160,7 @@ export function reconcilePostBranchContextWindow(
   const effectiveModel = response.model ?? fallbackModel;
 
   // Prefer explicit protocol contextWindow (e.g., ACP `usage_update` used/size)
-  const respWin = response.contextWindow;
+  const respWin: ContextWindowUsage | undefined = response.contextWindow;
   let usedTokens = isNonNegativeFinite(preBranchWindow?.usedTokens)
     ? preBranchWindow.usedTokens
     : isNonNegativeFinite(respWin?.usedTokens)
@@ -168,19 +186,33 @@ export function reconcilePostBranchContextWindow(
     }
   }
 
-  // Host-reported maxTokens > response.contextWindow.maxTokens > model-limit fallback
+  // Real measured maxTokens (pre-branch host/transcript > response) ALWAYS outrank
+  // nominal_fallback (`maxTokensNominal: true`), followed by nominal fallback.
   let maxTokens: number | undefined;
   let maxTokensSource: ContextWindowMaxTokensSource | undefined;
   let maxTokensNominal: boolean | undefined;
 
-  if (isPositiveFinite(preBranchWindow?.maxTokens)) {
-    maxTokens = preBranchWindow.maxTokens;
-    maxTokensSource = preBranchWindow.maxTokensSource ?? "host";
-    maxTokensNominal = preBranchWindow.maxTokensNominal ?? false;
-  } else if (isPositiveFinite(respWin?.maxTokens)) {
-    maxTokens = respWin.maxTokens;
-    maxTokensSource = "response";
+  const preHasMax = isPositiveFinite(preBranchWindow?.maxTokens);
+  const preNominal = isNominalMaxTokens(preBranchWindow);
+  const respHasMax = isPositiveFinite(respWin?.maxTokens);
+  const respNominal = isNominalMaxTokens(respWin);
+
+  if (preHasMax && !preNominal) {
+    maxTokens = preBranchWindow!.maxTokens;
+    maxTokensSource = preBranchWindow!.maxTokensSource ?? "host";
     maxTokensNominal = false;
+  } else if (respHasMax && !respNominal) {
+    maxTokens = respWin!.maxTokens;
+    maxTokensSource = respWin!.maxTokensSource ?? "response";
+    maxTokensNominal = false;
+  } else if (preHasMax) {
+    maxTokens = preBranchWindow!.maxTokens;
+    maxTokensSource = preBranchWindow!.maxTokensSource ?? "nominal_fallback";
+    maxTokensNominal = true;
+  } else if (respHasMax) {
+    maxTokens = respWin!.maxTokens;
+    maxTokensSource = respWin!.maxTokensSource ?? "nominal_fallback";
+    maxTokensNominal = true;
   } else if (usedTokens !== undefined) {
     const fallbackLimit = lookupModelContextLimit(effectiveModel);
     if (fallbackLimit !== undefined) {

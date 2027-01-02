@@ -30,7 +30,15 @@ import type {
   PredictionStore,
   ProjectPreferenceRecord,
 } from "../storage/prediction-store.ts";
-import { compareFeedback, type FeedbackComparisonResult } from "./feedback.ts";
+import {
+  compareFeedback,
+  getActionClassPattern,
+  hasOnlyNegatedPatternMatches,
+  isMatchInNegationContext,
+  matchesPatternWithoutNegation,
+  type FeedbackComparisonResult,
+} from "./feedback.ts";
+export { isMatchInNegationContext };
 import {
   validateSoulRuleIsolation,
   type ProposeSoulRuleInput,
@@ -180,37 +188,8 @@ export interface DeterministicSignalTemplate {
   editInsightPrefix?: string;
   /** Matches raw human_direct or human_edited_suggestion text. */
   textPattern: RegExp;
-}
-
-const ENGLISH_PRECEDING_NEGATION_RE =
-  /(?:^|[\s(])(?:don'?t|do\s+not|never|not|no\s+need\s+to|stop|avoid|skip|without|instead\s+of|rather\s+than|shouldn'?t|should\s+not|won'?t|will\s+not|can'?t|cannot)\s*(?:auto[-\s]*)?$/i;
-
-const CJK_PRECEDING_NEGATION_RE =
-  /(?:不是|不要再?|别再?|不用|无需|不必|切勿|禁止|没必要|非)\s*(?:自动)?$/;
-
-const CLAUSE_DELIMITER_RE = /[,;.!?，。；！？\r\n]/;
-
-/**
- * Returns true if the regex match in `text` is immediately preceded (within the
- * same clause) by an English or Chinese negation marker, so negated instructions
- * (e.g. "don't run unit tests first", "不要先跑单测") are never learned as positive rules.
- */
-export function isMatchInNegationContext(text: string, matchIndex: number): boolean {
-  if (matchIndex <= 0) return false;
-  const rawPrefix = text.slice(Math.max(0, matchIndex - 32), matchIndex);
-  let clauseStart = 0;
-  for (let i = rawPrefix.length - 1; i >= 0; i--) {
-    if (CLAUSE_DELIMITER_RE.test(rawPrefix[i]!)) {
-      clauseStart = i + 1;
-      break;
-    }
-  }
-  const clausePrefix = rawPrefix.slice(clauseStart);
-  if (!clausePrefix.trim()) return false;
-  return (
-    ENGLISH_PRECEDING_NEGATION_RE.test(clausePrefix) ||
-    CJK_PRECEDING_NEGATION_RE.test(clausePrefix)
-  );
+  /** Broader target-action pattern checked for clause-local negation when promoting via `editInsight`. */
+  negationCheckPattern?: RegExp;
 }
 
 /**
@@ -220,42 +199,20 @@ export function matchesTemplateWithoutNegation(
   tpl: Pick<DeterministicSignalTemplate, "textPattern">,
   text: string,
 ): boolean {
-  const flags = tpl.textPattern.flags.includes("g")
-    ? tpl.textPattern.flags
-    : `${tpl.textPattern.flags}g`;
-  const re = new RegExp(tpl.textPattern.source, flags);
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    if (!isMatchInNegationContext(text, m.index)) {
-      return true;
-    }
-    if (m[0].length === 0) {
-      re.lastIndex++;
-    }
-  }
-  return false;
+  return matchesPatternWithoutNegation(tpl.textPattern, text);
 }
 
-function hasAnyNegatedTemplateMatch(
-  tpl: Pick<DeterministicSignalTemplate, "textPattern">,
+function isEditInsightNegated(
+  tpl: Pick<DeterministicSignalTemplate, "textPattern" | "negationCheckPattern">,
   text: string,
 ): boolean {
-  const flags = tpl.textPattern.flags.includes("g")
-    ? tpl.textPattern.flags
-    : `${tpl.textPattern.flags}g`;
-  const re = new RegExp(tpl.textPattern.source, flags);
-  let sawMatch = false;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    sawMatch = true;
-    if (!isMatchInNegationContext(text, m.index)) {
-      return false;
-    }
-    if (m[0].length === 0) {
-      re.lastIndex++;
-    }
+  if (hasOnlyNegatedPatternMatches(tpl.textPattern, text)) {
+    return true;
   }
-  return sawMatch;
+  if (tpl.negationCheckPattern && hasOnlyNegatedPatternMatches(tpl.negationCheckPattern, text)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -277,6 +234,7 @@ export const SIGNAL_TEMPLATES: readonly DeterministicSignalTemplate[] = [
     editInsightPrefix: "added_verification:",
     textPattern:
       /\b(?:run|add|check)\b.{0,30}\b(?:unit\s+tests?|tests?|typecheck|lint)\b.{0,30}\b(?:first|before|after)\b|\balways\s+(?:run\s+)?tests?\b|先跑(?:单测|测试)|补(?:单测|测试)|跑完(?:单测|测试)再/i,
+    negationCheckPattern: getActionClassPattern("run_tests"),
   },
   {
     id: "rule_check_callers_impact",
@@ -288,6 +246,7 @@ export const SIGNAL_TEMPLATES: readonly DeterministicSignalTemplate[] = [
     editInsightPrefix: "added_impact_check:",
     textPattern:
       /\b(?:check|verify|update|inspect|trace)\b.{0,30}\b(?:all\s+)?(?:callers?|references?|consumers?|usages?|downstream)\b|检查(?:所有)?调用方|排查调用处|看看还有哪些引用/i,
+    negationCheckPattern: getActionClassPattern("check_callers_or_impact"),
   },
   {
     id: "rule_keep_changes_minimal",
@@ -941,7 +900,7 @@ export class SoulCalibrator {
       for (const tpl of SIGNAL_TEMPLATES) {
         const insightMatch =
           Boolean(tpl.editInsightPrefix && cal.editInsight?.startsWith(tpl.editInsightPrefix));
-        if (insightMatch && !hasAnyNegatedTemplateMatch(tpl, cal.actualUserText)) {
+        if (insightMatch && !isEditInsightNegated(tpl, cal.actualUserText)) {
           matchedTemplate = true;
           queueTemplateCandidate(
             tpl.id,

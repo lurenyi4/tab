@@ -761,8 +761,8 @@ export async function runPiInProcessBranchPrediction(
       rawText: null,
       toolCallBlocked: false,
       stale: true,
-      model: model.id,
-      provider: model.provider,
+      configuredModel: model.id,
+      configuredProvider: model.provider,
       cacheMetrics: buildPiCacheMetrics(
         undefined,
         Math.round(performance.now() - started),
@@ -841,8 +841,12 @@ export async function runPiInProcessBranchPrediction(
         rawText: null,
         toolCallBlocked: false,
         stale: true,
-        model: assistantMsg.responseModel ?? assistantMsg.model ?? model.id,
-        provider: assistantMsg.provider ?? model.provider,
+        ...(assistantMsg.responseModel ?? assistantMsg.model
+          ? { model: assistantMsg.responseModel ?? assistantMsg.model }
+          : {}),
+        ...(assistantMsg.provider ? { provider: assistantMsg.provider } : {}),
+        configuredModel: model.id,
+        configuredProvider: model.provider,
         responseId: assistantMsg.responseId,
         cacheMetrics: buildPiCacheMetrics(
           assistantMsg.usage,
