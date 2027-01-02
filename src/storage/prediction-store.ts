@@ -367,7 +367,9 @@ export class PredictionStore {
         this.history.recordGeneratedDigest(safeSuggestion, digestKind, {
           predictionId: safeRecord.id,
           agent: safeRecord.agent,
+          projectKey: safeRecord.projectKey,
           sessionId: safeRecord.sessionId,
+          turnId: safeRecord.turnId,
         });
       }
       if (safeAlternates) {
@@ -375,7 +377,9 @@ export class PredictionStore {
           this.history.recordGeneratedDigest(alt.text, "alternate", {
             predictionId: safeRecord.id,
             agent: safeRecord.agent,
+            projectKey: safeRecord.projectKey,
             sessionId: safeRecord.sessionId,
+            turnId: safeRecord.turnId,
           });
         }
       }
@@ -765,6 +769,8 @@ export class PredictionStore {
 
     const observedAll = calibrations.filter((c) => c.classification !== "unobserved");
     const observedSuggested = observedAll.filter((c) => c.predictedDecision === "SUGGEST");
+    const observedAbstained = observedAll.filter((c) => c.predictedDecision === "ABSTAIN");
+    const observedHumanRequired = observedAll.filter((c) => c.predictedDecision === "HUMAN_REQUIRED");
 
     let verbatimCount = 0;
     let editDistanceSum = 0;
@@ -821,6 +827,9 @@ export class PredictionStore {
       totalAbstained,
       totalHumanRequired,
       totalObserved: observedAll.length,
+      observedSuggestedCount: observedSuggested.length,
+      observedAbstainedCount: observedAbstained.length,
+      observedHumanRequiredCount: observedHumanRequired.length,
       verbatimAdoptionRate: denom > 0 ? verbatimCount / denom : 0,
       avgEditDistance: editDistanceCount > 0 ? editDistanceSum / editDistanceCount : 0,
       substantiveAgreementRate: denom > 0 ? substantiveCount / denom : 0,
@@ -1840,5 +1849,95 @@ export class PredictionStore {
         updatedAt: r.updated_at,
       };
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // Rolling Prediction Token & Cost Usage Ledger (pre-invocation budget guard)
+  // -------------------------------------------------------------------------
+
+  recordPredictionUsage(entry: {
+    predictionId: string;
+    agent: AgentId;
+    sessionId: string;
+    projectKey: string;
+    inputTokens?: number | null;
+    cachedInputTokens?: number | null;
+    cacheCreationInputTokens?: number | null;
+    outputTokens?: number | null;
+    extraCostUsd?: number | null;
+    createdAt?: string;
+  }): void {
+    const cleanCount = (v: number | null | undefined): number =>
+      typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+    const inputTokens = cleanCount(entry.inputTokens);
+    const cachedInputTokens = cleanCount(entry.cachedInputTokens);
+    const cacheCreationInputTokens = cleanCount(entry.cacheCreationInputTokens);
+    const outputTokens = cleanCount(entry.outputTokens);
+    const totalTokens = inputTokens + cachedInputTokens + cacheCreationInputTokens + outputTokens;
+    const extraCostUsd =
+      typeof entry.extraCostUsd === "number" &&
+      Number.isFinite(entry.extraCostUsd) &&
+      entry.extraCostUsd > 0
+        ? entry.extraCostUsd
+        : 0;
+    if (totalTokens === 0 && extraCostUsd === 0) {
+      return;
+    }
+    const createdAt = entry.createdAt ?? new Date().toISOString();
+    this.db.run(
+      `INSERT OR REPLACE INTO prediction_usage_ledger (
+        prediction_id, agent, session_id, project_key,
+        input_tokens, cached_input_tokens, cache_creation_input_tokens,
+        output_tokens, total_tokens, extra_cost_usd, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        entry.predictionId,
+        entry.agent,
+        entry.sessionId,
+        entry.projectKey,
+        inputTokens,
+        cachedInputTokens,
+        cacheCreationInputTokens,
+        outputTokens,
+        totalTokens,
+        extraCostUsd,
+        createdAt,
+      ],
+    );
+  }
+
+  getRollingPredictionUsage(options: {
+    sinceTimestamp: string;
+    agent?: AgentId;
+    projectKey?: string;
+  }): { totalTokens: number; totalCostUsd: number; invocationCount: number } {
+    const where: string[] = ["created_at >= ?"];
+    const params: Array<string | number> = [options.sinceTimestamp];
+    if (options.agent) {
+      where.push("agent = ?");
+      params.push(options.agent);
+    }
+    if (options.projectKey) {
+      where.push("project_key = ?");
+      params.push(options.projectKey);
+    }
+    const row = this.db.get<{
+      total_tokens: number | null;
+      total_cost_usd: number | null;
+      invocation_count: number | null;
+    }>(
+      `SELECT
+         COALESCE(SUM(total_tokens), 0) AS total_tokens,
+         COALESCE(SUM(extra_cost_usd), 0) AS total_cost_usd,
+         COUNT(*) AS invocation_count
+       FROM prediction_usage_ledger
+       WHERE ${where.join(" AND ")}`,
+      params,
+    );
+    return {
+      totalTokens: Number(row?.total_tokens ?? 0),
+      totalCostUsd: Number(row?.total_cost_usd ?? 0),
+      invocationCount: Number(row?.invocation_count ?? 0),
+    };
   }
 }

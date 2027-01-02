@@ -14,12 +14,15 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { stat as statFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   collectObjectiveProjectState,
   createDefaultConfig,
   deriveProjectIdentity,
   isHumanAuthoredProvenance,
+  loadConfig,
   redactSecrets,
   resolveTabPaths,
   sanitizeCacheMetrics,
@@ -260,6 +263,57 @@ function makeUnverifiedCacheMetrics(reason: string): CacheMetrics {
   };
 }
 
+function computeTurnStateHash(params: {
+  visibleTurns: readonly VisibleTurn[];
+  lastAssistantMessage?: string | null;
+  cwd: string;
+  includeWorkspaceStat: boolean;
+}): string | null {
+  const parts: string[] = [];
+  const recentTurns = params.visibleTurns.slice(-4);
+  for (const turn of recentTurns) {
+    const cleanText = redactSecrets(turn.text).trim();
+    if (!cleanText) continue;
+    parts.push(`${turn.role}:${turn.turnIndex}:${sha256(cleanText).slice(0, 16)}`);
+  }
+  if (params.lastAssistantMessage?.trim()) {
+    parts.push(`assistant:${sha256(redactSecrets(params.lastAssistantMessage.trim())).slice(0, 16)}`);
+  }
+
+  if (params.includeWorkspaceStat && params.cwd && existsSync(params.cwd)) {
+    try {
+      const entries = readdirSync(params.cwd)
+        .filter(
+          (name) =>
+            name !== ".git" &&
+            name !== "node_modules" &&
+            name !== ".tab" &&
+            name !== "dist" &&
+            !name.startsWith(".DS_Store"),
+        )
+        .sort()
+        .slice(0, 64);
+      const statLines: string[] = [];
+      for (const name of entries) {
+        try {
+          const st = statSync(join(params.cwd, name));
+          statLines.push(`${name}:${st.isDirectory() ? "d" : "f"}:${st.size}:${Math.floor(st.mtimeMs)}`);
+        } catch {
+          // Ignore transient entry errors
+        }
+      }
+      if (statLines.length > 0) {
+        parts.push(`ws:${sha256(statLines.join("\n")).slice(0, 16)}`);
+      }
+    } catch {
+      // Ignore unreadable cwd
+    }
+  }
+
+  if (parts.length === 0) return null;
+  return sha256(parts.join("|"));
+}
+
 function buildSearchQueryFromContext(
   turns: readonly VisibleTurn[],
   fallbackAssistant?: string | null,
@@ -295,6 +349,7 @@ export class TabOrchestrator {
   readonly paths: TabPaths;
 
   private config: TabConfig;
+  private inMemoryConfigDiskHash: string | null = null;
   private readonly env: NodeJS.ProcessEnv;
   private readonly now: () => Date;
   private readonly activeSlots = new Map<string, SessionSlot>();
@@ -344,6 +399,13 @@ export class TabOrchestrator {
   setConfig(config: TabConfig): void {
     this.config = config;
     this.clipboard.updateConfig(config.clipboard);
+    try {
+      this.inMemoryConfigDiskHash = existsSync(this.paths.configPath)
+        ? sha256(readFileSync(this.paths.configPath, "utf8"))
+        : null;
+    } catch {
+      this.inMemoryConfigDiskHash = null;
+    }
   }
 
   /**
@@ -499,8 +561,13 @@ export class TabOrchestrator {
       const fingerprintBefore = snapshotBefore ?? options.sessionFingerprint ?? null;
 
       // 2. Parse transcript (if present), ingest visible turns, and run continuous next-turn calibration
+      const digestScope = {
+        agent: session.agent,
+        projectKey: session.projectKey,
+        sessionId: session.sessionId,
+      };
       const isV2InjectedText = (text: string): boolean => {
-        const match = this.historyStore.lookupGeneratedDigest(text);
+        const match = this.historyStore.lookupGeneratedDigest(text, digestScope);
         return match.matched && match.kind === "v2_injected";
       };
       const tagV2InjectedTurns = (turns: readonly VisibleTurn[]): VisibleTurn[] =>
@@ -518,16 +585,56 @@ export class TabOrchestrator {
 
       if (session.transcriptPath && existsSync(session.transcriptPath)) {
         try {
-          const parsedTranscript = await adapter.parseTranscript(session.transcriptPath);
-          if (parsedTranscript.model && !session.model) session.model = parsedTranscript.model;
-          if (parsedTranscript.provider && !session.provider) {
-            session.provider = parsedTranscript.provider;
-          }
-          if (parsedTranscript.contextWindow) {
-            transcriptContextWindow = parsedTranscript.contextWindow;
+          const transcriptStat = await statFile(session.transcriptPath);
+          const existingCursor = this.historyStore.getTranscriptCursor(
+            session.agent,
+            session.sessionId,
+          );
+          const samePath = existingCursor?.transcriptPath === session.transcriptPath;
+          const fileTruncated =
+            existingCursor !== null &&
+            (!samePath || transcriptStat.size < existingCursor.byteOffset);
+          const fileUnchanged =
+            existingCursor !== null &&
+            samePath &&
+            !fileTruncated &&
+            existingCursor.lastTurnCount > 0 &&
+            transcriptStat.size === existingCursor.fileSize &&
+            transcriptStat.size === existingCursor.byteOffset;
+
+          if (fileTruncated) {
+            this.historyStore.deleteTranscriptCursor(session.agent, session.sessionId);
           }
 
-          const taggedTurns = tagV2InjectedTurns(parsedTranscript.turns);
+          let taggedTurns: VisibleTurn[];
+          if (fileUnchanged) {
+            const cachedMessages = this.historyStore.listSessionMessages(
+              session.agent,
+              session.sessionId,
+              { limit: Math.max(this.config.prediction.visibleTurnsLimit * 2, 32) },
+            );
+            taggedTurns = cachedMessages.map((msg) => ({
+              turnIndex: msg.messageIndex,
+              messageIndex: msg.messageIndex,
+              recordId: msg.sourceMessageId,
+              role: msg.role,
+              text: msg.text,
+              provenance: msg.provenance,
+              timestamp: msg.timestamp,
+              projectKey: msg.projectKey,
+              projectRoot: msg.projectRoot,
+            }));
+          } else {
+            const parsedTranscript = await adapter.parseTranscript(session.transcriptPath);
+            if (parsedTranscript.model && !session.model) session.model = parsedTranscript.model;
+            if (parsedTranscript.provider && !session.provider) {
+              session.provider = parsedTranscript.provider;
+            }
+            if (parsedTranscript.contextWindow) {
+              transcriptContextWindow = parsedTranscript.contextWindow;
+            }
+            taggedTurns = tagV2InjectedTurns(parsedTranscript.turns);
+          }
           if (taggedTurns.length > 0 && visibleTurns.length === 0) {
             visibleTurns = taggedTurns;
           }
@@ -539,6 +646,7 @@ export class TabOrchestrator {
             .find((t) => t.role === "user");
 
           if (
+            !fileUnchanged &&
             latestUserTurn &&
             latestUserTurn.provenance !== "ai_auto_injected" &&
             isHumanAuthoredProvenance(latestUserTurn.provenance)
@@ -599,7 +707,20 @@ export class TabOrchestrator {
             }
           }
 
-          this.historyStore.ingestVisibleTurns(session, taggedTurns);
+          if (!fileUnchanged) {
+            this.historyStore.ingestVisibleTurns(session, taggedTurns);
+            const lastTurn = taggedTurns[taggedTurns.length - 1];
+            this.historyStore.setTranscriptCursor({
+              agent: session.agent,
+              sessionId: session.sessionId,
+              transcriptPath: session.transcriptPath,
+              fileSize: transcriptStat.size,
+              byteOffset: transcriptStat.size,
+              lastRecordId: lastTurn?.recordId ?? null,
+              lastTurnCount: taggedTurns.length,
+              updatedAt: this.now().toISOString(),
+            });
+          }
         } catch {
           // Non-fatal: continue with hook-provided fields if transcript is temporarily mid-flush.
         }
@@ -782,6 +903,36 @@ export class TabOrchestrator {
         suffix.volatilePrefixViolations.length === 0 && prefixHashConsistent;
       this.sessionPrefixHashes.set(slotKey, suffix.cacheablePrefixHash);
 
+      // 4b. Pre-invocation rolling token & cost budget guard (enforced across all 4 hosts)
+      const budgetWindowMs = this.config.prediction.budgetWindowMs ?? 3_600_000;
+      const maxTokensPerWindow = this.config.prediction.maxPredictionTokensPerWindow ?? 500_000;
+      const maxCostUsdPerWindow = this.config.prediction.maxPredictionCostUsdPerWindow ?? 5.0;
+      if (maxTokensPerWindow > 0 || maxCostUsdPerWindow > 0) {
+        const sinceTimestamp = new Date(this.now().getTime() - budgetWindowMs).toISOString();
+        const rollingUsage = this.predictionStore.getRollingPredictionUsage({ sinceTimestamp });
+        const tokenBudgetExceeded =
+          maxTokensPerWindow > 0 && rollingUsage.totalTokens >= maxTokensPerWindow;
+        const costBudgetExceeded =
+          maxCostUsdPerWindow > 0 && rollingUsage.totalCostUsd >= maxCostUsdPerWindow;
+        if (tokenBudgetExceeded || costBudgetExceeded) {
+          return {
+            outcomeStatus: "skipped",
+            deliveryStatus: "abstained",
+            skipReason: "prediction_budget_exceeded",
+            session,
+            prediction: null,
+            record: null,
+            queueItem: null,
+            clipboardResult: null,
+            v2Decision: null,
+            stopHookDecision: { mode: "v1_observe" },
+            calibrationOutcome,
+            cacheMetrics: null,
+            stale: false,
+          };
+        }
+      }
+
       // 5. Execute Form A ephemeral branch prediction on host's active model/provider/auth
       let response: BranchPredictionResponse;
       try {
@@ -830,6 +981,19 @@ export class TabOrchestrator {
       const effectiveCacheMetrics: CacheMetrics = sanitizeCacheMetrics({
         ...response.cacheMetrics,
         prefixConsistent: response.cacheMetrics.prefixConsistent && clientPrefixConsistent,
+      });
+      // Record actual host token/cost usage in the rolling budget ledger (even if discarded stale).
+      this.predictionStore.recordPredictionUsage({
+        predictionId,
+        agent: session.agent,
+        sessionId: session.sessionId,
+        projectKey: session.projectKey,
+        inputTokens: effectiveCacheMetrics.inputTokens,
+        cachedInputTokens: effectiveCacheMetrics.cachedInputTokens,
+        cacheCreationInputTokens: effectiveCacheMetrics.cacheCreationInputTokens,
+        outputTokens: effectiveCacheMetrics.outputTokens,
+        extraCostUsd: effectiveCacheMetrics.extraCostUsd,
+        createdAt,
       });
       const responseWithPrefixMetrics: BranchPredictionResponse = {
         ...response,
@@ -949,6 +1113,14 @@ export class TabOrchestrator {
         ) {
           const metrics = this.predictionStore.computeEvaluationMetrics();
           const turnId = session.turnId ?? fingerprintBefore ?? predictionId;
+          const turnStateHash = !objectiveProjectState?.isGitRepo
+            ? computeTurnStateHash({
+                visibleTurns,
+                lastAssistantMessage: options.lastAssistantMessage,
+                cwd: session.cwd,
+                includeWorkspaceStat: true,
+              })
+            : null;
           v2Decision = this.v2Gate.evaluateInjection({
             config: this.config,
             agent: session.agent,
@@ -969,17 +1141,106 @@ export class TabOrchestrator {
             hasPendingQuestion: options.hasPendingQuestion,
             contextWindow: effectiveContextWindow,
             objectiveProjectState,
+            turnStateHash: turnStateHash ?? undefined,
             visibleTurns,
             lastAssistantMessage: options.lastAssistantMessage,
             pendingDialog: options.pendingDialog,
           });
         }
 
+        // Late-binding pre-commit re-check: re-verify config, disarm scopes, abort/lease,
+        // and session fingerprint immediately before committing `v2_injected`.
+        if (v2Decision?.allowed) {
+          let commitDenial: { reason: V2GateDecision["reason"]; detail: string } | null = null;
+          if (controller.signal.aborted || !isLatestSlot()) {
+            commitDenial = {
+              reason: "session_mutated",
+              detail: "Late-binding V2 commit re-check failed: session slot aborted or superseded.",
+            };
+          } else if (existsSync(this.paths.configPath)) {
+            let shouldReloadDiskConfig = true;
+            if (this.inMemoryConfigDiskHash !== null) {
+              try {
+                const currentDiskHash = sha256(readFileSync(this.paths.configPath, "utf8"));
+                if (currentDiskHash === this.inMemoryConfigDiskHash) {
+                  shouldReloadDiskConfig = false;
+                }
+              } catch {
+                shouldReloadDiskConfig = true;
+              }
+            }
+            if (shouldReloadDiskConfig) {
+              try {
+                const freshConfig = loadConfig(this.paths);
+                if (
+                  freshConfig.v2.configValidationErrors &&
+                  freshConfig.v2.configValidationErrors.length > 0
+                ) {
+                  commitDenial = {
+                    reason: "config_validation_error",
+                    detail: `Late-binding config validation error: ${freshConfig.v2.configValidationErrors.join("; ")}`,
+                  };
+                } else if (!freshConfig.enabled || !freshConfig.v2.enabled) {
+                  commitDenial = {
+                    reason: "v2_disabled",
+                    detail: "Late-binding V2 commit re-check failed: V2 was disabled on disk.",
+                  };
+                } else {
+                  const freshDisarm = this.v2Gate.isDisarmed(
+                    {
+                      agent: session.agent,
+                      sessionId: session.sessionId,
+                      projectKey: session.projectKey,
+                      projectRoot: session.projectRoot,
+                    },
+                    freshConfig.v2.disarmedScopes,
+                    options.extraDisarmedScopes,
+                  );
+                  if (freshDisarm.disarmed) {
+                    commitDenial = {
+                      reason: "scope_disarmed",
+                      detail: `Late-binding V2 commit re-check failed: scope '${freshDisarm.matchedScope ?? "*"}' was disarmed.`,
+                    };
+                  }
+                }
+              } catch (err) {
+                commitDenial = {
+                  reason: "config_validation_error",
+                  detail: `Late-binding config reload failed closed: ${err instanceof Error ? err.message : String(err)}`,
+                };
+              }
+            }
+          }
+
+          if (!commitDenial && fingerprintBefore !== null) {
+            const commitFingerprint = await adapter
+              .snapshotSessionFingerprint(session)
+              .catch(() => null);
+            if (commitFingerprint !== null && commitFingerprint !== fingerprintBefore) {
+              commitDenial = {
+                reason: "session_mutated",
+                detail: "Late-binding V2 commit re-check failed: session fingerprint mutated before injection.",
+              };
+            }
+          }
+
+          if (commitDenial) {
+            v2Decision = {
+              allowed: false,
+              reason: commitDenial.reason as Exclude<V2GateDecision["reason"], "allowed">,
+              detail: commitDenial.detail,
+              failOpenToHostStop: true,
+            };
+          }
+        }
+
         if (v2Decision?.allowed) {
           this.historyStore.recordGeneratedDigest(v2Decision.payload.text, "v2_injected", {
             predictionId,
             agent: session.agent,
+            projectKey: session.projectKey,
             sessionId: session.sessionId,
+            turnId: v2Decision.payload.metadata.turnId,
           });
           deliveryStatus = "v2_injected";
           outcomeStatus = "v2_injected";
@@ -1402,6 +1663,36 @@ export function createPiRuntimeDeps(
       });
 
       if (result.v2Decision?.allowed) {
+        // Late-binding re-check immediately before returning approval to Pi `agent_before_settle`.
+        if (handle.mutationController.signal.aborted) {
+          return { approved: false, reason: "session_mutated", evaluated: true };
+        }
+        const currentLeafId = ctx.sessionManager.getLeafId();
+        if (handle.baseLeafId !== null && currentLeafId !== handle.baseLeafId) {
+          return { approved: false, reason: "session_mutated", evaluated: true };
+        }
+        if (existsSync(orchestrator.paths.configPath)) {
+          try {
+            const freshCfg = loadConfig(orchestrator.paths);
+            if (!freshCfg.enabled || !freshCfg.v2.enabled) {
+              return { approved: false, reason: "v2_disabled", evaluated: true };
+            }
+            const freshDisarm = orchestrator.v2Gate.isDisarmed(
+              {
+                agent: "pi",
+                sessionId: stopEvent.sessionId,
+                projectKey: identity.projectKey,
+                projectRoot: identity.projectRoot,
+              },
+              freshCfg.v2.disarmedScopes,
+            );
+            if (freshDisarm.disarmed) {
+              return { approved: false, reason: "scope_disarmed", evaluated: true };
+            }
+          } catch {
+            return { approved: false, reason: "config_validation_error", evaluated: true };
+          }
+        }
         return {
           approved: true,
           prompt: result.v2Decision.payload.text,

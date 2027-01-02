@@ -1365,6 +1365,44 @@ export default function tabPiExtension(
       if (!decision.approved || !decision.prompt || !decision.prompt.trim()) {
         return undefined;
       }
+      // Late-binding pre-commit re-check immediately before returning continuation entries.
+      if (mutationController.signal.aborted) {
+        return undefined;
+      }
+      const currentLeafId = ctx.sessionManager.getLeafId();
+      if (handle.baseLeafId !== null && currentLeafId !== handle.baseLeafId) {
+        return undefined;
+      }
+      if (typeof ctx.isIdle === "function" && !ctx.isIdle()) {
+        return undefined;
+      }
+      try {
+        const env = runtimeDeps.env ?? process.env;
+        const { existsSync } = await import("node:fs");
+        const { deriveProjectIdentity, loadConfig, resolveTabPaths } = await import(
+          "../../core/index.ts"
+        );
+        const paths = resolveTabPaths(undefined, env);
+        if (existsSync(paths.configPath)) {
+          const freshCfg = loadConfig(paths);
+          if (!freshCfg.enabled || !freshCfg.v2.enabled) {
+            return undefined;
+          }
+          const { evaluateDisarmScopes } = await import("../../governance/index.ts");
+          const identity = deriveProjectIdentity(ctx.cwd || ctx.sessionManager.getCwd());
+          const disarmCheck = evaluateDisarmScopes(freshCfg.v2.disarmedScopes, {
+            agent: "pi",
+            sessionId: ctx.sessionManager.getSessionId(),
+            projectKey: identity.projectKey,
+            projectRoot: identity.projectRoot,
+          });
+          if (disarmCheck.disarmed) {
+            return undefined;
+          }
+        }
+      } catch {
+        return undefined;
+      }
       const existingEntries = Array.isArray(rawEvent.entries) ? rawEvent.entries : [];
       return {
         entries: [

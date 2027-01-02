@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -371,6 +371,7 @@ describe("P1 regression (1e3a57c1): Pi V2 fallback preserves statusline and Alt+
   it("skips V1 UI publishing and Alt+Y arming when V2 approves auto-continuation", async () => {
     const tabHome = makeTempDir("tab-pi-v2-approved-home-");
     const repoDir = makeTempDir("tab-pi-v2-approved-repo-");
+    writeFileSync(join(repoDir, "README.md"), "# pi v2 approved workspace\n", "utf8");
     const env = { ...process.env, TAB_HOME: tabHome };
     const paths = resolveTabPaths(undefined, env);
     const db = openTabDatabase(paths.dbPath);

@@ -607,7 +607,11 @@ describe("P1.1: live-runner / tab verify standalone mode for synthetic sessionId
     };
 
     const registry = new AdapterRegistry([mockAdapter]);
-    const verifyReport = await runLiveVerification({ agents: ["claude"], registry });
+    const verifyReport = await runLiveVerification({
+      agents: ["claude"],
+      registry,
+      hostToolGuardProof: () => ({ verified: true, summary: "Mock host PreToolUse blocked tool call" }),
+    });
     assert.equal(verifyReport.passed, true);
     assert.equal(standaloneFlags.length, 2, "Expected Probe 1 and Probe 3 to invoke adapter");
     assert.ok(standaloneFlags.every((f) => f.standalone === true), "All verify probes must set standalone: true");

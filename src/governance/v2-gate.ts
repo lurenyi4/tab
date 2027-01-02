@@ -51,6 +51,7 @@ export const DEFAULT_AUTO_INJECTABLE_KINDS: ReadonlyArray<SuggestionKind> = Obje
 
 export type V2DenialReason =
   | "v2_disabled"
+  | "config_validation_error"
   | "agent_not_allowed"
   | "project_not_allowed"
   | "v1_calibration_insufficient"
@@ -68,14 +69,18 @@ export type V2DenialReason =
   | "low_confidence"
   | "safety_gate_triggered"
   | "kind_not_auto_injectable"
+  | "context_budget_unknown"
   | "context_budget_low"
   | "max_consecutive_auto_turns"
   | "duplicate_suggestion_circuit_breaker"
   | "no_progress_circuit_breaker"
+  | "progress_unknown_fail_closed"
   | "duplicate_turn_admission"
   | "human_required_uncertainty_pause"
   | "human_required_paused"
   | "gate_error_fail_open";
+
+export type ProgressEvaluationState = "progressed" | "stalled" | "unknown";
 
 export interface HumanRequiredPauseRecord {
   agent: AgentId;
@@ -259,8 +264,9 @@ export function buildSessionGateKey(agent: AgentId, sessionId: string): string {
 }
 
 /**
- * Compute a deterministic progress fingerprint from repo state and/or turn hash
- * for no-progress / stagnation circuit breaking.
+ * Compute a deterministic progress fingerprint from repo state (including redacted
+ * worktree diff/untracked content digest) and/or turn/workspace state hash for
+ * tri-state progress / stagnation circuit breaking.
  */
 export function computeProgressFingerprint(params: {
   repoStateHash?: string;
@@ -271,10 +277,10 @@ export function computeProgressFingerprint(params: {
 
   if (params.repoStateHash) {
     parts.push(`repo:${params.repoStateHash}`);
-  } else if (params.objectiveProjectState) {
+  } else if (params.objectiveProjectState && params.objectiveProjectState.isGitRepo) {
     const st = params.objectiveProjectState;
     parts.push(
-      `git:${st.branch ?? ""}:${st.headCommitHash ?? ""}:${st.stagedCount}:${st.unstagedCount}:${st.untrackedCount}:${st.stagedFiles.join(",")}:${st.unstagedFiles.join(",")}:${st.untrackedFiles.join(",")}`,
+      `git:${st.branch ?? ""}:${st.headCommitHash ?? ""}:${st.stagedCount}:${st.unstagedCount}:${st.untrackedCount}:${st.stagedFiles.join(",")}:${st.unstagedFiles.join(",")}:${st.untrackedFiles.join(",")}:${st.worktreeContentHash ?? ""}`,
     );
   }
 
@@ -284,6 +290,21 @@ export function computeProgressFingerprint(params: {
 
   if (parts.length === 0) return null;
   return sha256(parts.join("|"));
+}
+
+/**
+ * Tri-state progress evaluation:
+ * - `"unknown"`: neither git state nor non-git turn/workspace digest is available (fail closed for V2)
+ * - `"stalled"`: fingerprint matches the previous auto-injected turn's fingerprint
+ * - `"progressed"`: first baseline fingerprint or fingerprint changed since previous turn
+ */
+export function evaluateProgressState(
+  currentFingerprint: string | null,
+  lastFingerprint: string | null,
+): ProgressEvaluationState {
+  if (currentFingerprint === null) return "unknown";
+  if (lastFingerprint !== null && currentFingerprint === lastFingerprint) return "stalled";
+  return "progressed";
 }
 
 function isPathInsideOrEqual(childPath: string, parentPath: string): boolean {
@@ -522,7 +543,8 @@ function isProjectAllowed(
   projectKey: string,
   projectRoot?: string,
 ): boolean {
-  if (!v2.allowedProjects || v2.allowedProjects.length === 0) return true;
+  if (v2.allowedProjects === undefined) return true;
+  if (v2.allowedProjects.length === 0) return false;
   const normRoot = projectRoot ? resolve(projectRoot) : null;
   for (const allowed of v2.allowedProjects) {
     const trimmed = allowed.trim();
@@ -757,13 +779,19 @@ export class V2GovernanceGate {
         request.config.prediction?.confidenceThreshold ??
         DEFAULT_PREDICTION_CONFIG.confidenceThreshold;
 
-      // 1. Strictly disabled by default
+      // 1. Strictly disabled by default & fail closed on config validation errors
+      if (v2.configValidationErrors && v2.configValidationErrors.length > 0) {
+        return deny(
+          "config_validation_error",
+          `V2 config validation failed (failing closed): ${v2.configValidationErrors.join("; ")}`,
+        );
+      }
       if (v2.enabled !== true) {
         return deny("v2_disabled", "V2 auto-continuation is disabled by default (v2.enabled !== true).");
       }
 
-      // 2. Optional agent / project allowlists
-      if (v2.allowedAgents && v2.allowedAgents.length > 0 && !v2.allowedAgents.includes(request.agent)) {
+      // 2. Optional agent / project allowlists (explicit [] fails closed as allow-none)
+      if (v2.allowedAgents !== undefined && !v2.allowedAgents.includes(request.agent)) {
         return deny("agent_not_allowed", `Agent "${request.agent}" is not in v2.allowedAgents.`);
       }
 
@@ -815,10 +843,12 @@ export class V2GovernanceGate {
 
       if (!hasValidOverride) {
         const metrics = request.evaluationMetrics;
-        if (!metrics || metrics.totalObserved < v2.minV1CalibrationSamples) {
+        const observedSuggestedCount =
+          metrics?.observedSuggestedCount ?? metrics?.totalObserved ?? 0;
+        if (!metrics || observedSuggestedCount < v2.minV1CalibrationSamples) {
           return deny(
             "v1_calibration_insufficient",
-            `Observed V1 calibration samples (${metrics?.totalObserved ?? 0}) below required minimum (${v2.minV1CalibrationSamples}).`,
+            `Observed V1 SUGGEST calibration samples (${observedSuggestedCount}) below required minimum (${v2.minV1CalibrationSamples}).`,
           );
         }
 
@@ -971,9 +1001,15 @@ export class V2GovernanceGate {
         });
       }
 
-      // 7. Context budget floor
+      // 7. Context budget floor (fail closed when context usage is unknown for V2)
       const remainingRatio = resolveContextRemainingRatio(request);
-      if (remainingRatio !== undefined && remainingRatio < v2.minContextRemainingRatio) {
+      if (remainingRatio === undefined) {
+        return deny(
+          "context_budget_unknown",
+          "Context window remaining ratio is unknown; failing closed for V2 auto-continuation.",
+        );
+      }
+      if (remainingRatio < v2.minContextRemainingRatio) {
         return deny(
           "context_budget_low",
           `Remaining context ratio (${remainingRatio.toFixed(3)}) below floor (${v2.minContextRemainingRatio}).`,
@@ -1031,11 +1067,19 @@ export class V2GovernanceGate {
           };
         }
 
-        if (
-          progressFingerprint !== null &&
-          sessionState.lastProgressFingerprint !== null &&
-          progressFingerprint === sessionState.lastProgressFingerprint
-        ) {
+        const progressState = evaluateProgressState(
+          progressFingerprint,
+          sessionState.lastProgressFingerprint,
+        );
+        if (progressState === "unknown") {
+          return {
+            denied: deny(
+              "progress_unknown_fail_closed",
+              "Progress state is unknown (no git state or turn/workspace digest available); failing closed for V2 auto-continuation.",
+            ),
+          };
+        }
+        if (progressState === "stalled") {
           return {
             denied: deny(
               "no_progress_circuit_breaker",

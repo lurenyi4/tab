@@ -17,10 +17,11 @@
  *   (excluding `thinking` and `toolCall` blocks and `pending`/`error`/`aborted` replies).
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import type { VisibleTurn } from "../../core/index.ts";
+import type { ProjectIdentity, VisibleTurn } from "../../core/index.ts";
 import { deriveProjectIdentity, scanJsonlHeadLines } from "../../core/index.ts";
 import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
 
@@ -168,7 +169,7 @@ export async function parsePiTranscript(
 
   let rawContent: string;
   try {
-    rawContent = readFileSync(transcriptPath, "utf8");
+    rawContent = await readFile(transcriptPath, "utf8");
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     warnings.push(`Failed to read Pi session file: ${msg}`);
@@ -291,13 +292,36 @@ export async function parsePiTranscript(
   let lastAssistantReply: string | null = null;
   let lastStoppedAssistantReply: string | null = null;
   let latestUsedTokens: number | undefined;
+  const projectCache = new Map<string, ProjectIdentity>();
+  const resolveTurnProject = (
+    turnCwd: string | undefined,
+  ): Pick<VisibleTurn, "cwd" | "projectKey" | "projectRoot" | "projectUnattributed"> => {
+    if (!turnCwd) return { projectUnattributed: true };
+    let identity = projectCache.get(turnCwd);
+    if (!identity) {
+      identity = deriveProjectIdentity(turnCwd);
+      projectCache.set(turnCwd, identity);
+    }
+    return {
+      cwd: identity.cwd,
+      projectKey: identity.projectKey,
+      projectRoot: identity.projectRoot,
+    };
+  };
+  let activeCwd = cwd;
 
   for (const entry of selectedEntries) {
+    if (typeof entry.raw.cwd === "string" && entry.raw.cwd.trim()) {
+      activeCwd = entry.raw.cwd.trim();
+    }
     // Strictly ignore `custom_message`, `custom`, `usage`, `label`, `session_info`,
     // `compaction`, `branch_summary`, `context_edit`, `model_change`, `thinking_level_change`.
     if (entry.type !== "message" || !isRecord(entry.raw.message)) continue;
     const msg = entry.raw.message;
     const role = msg.role;
+    const entryCwd =
+      typeof msg.cwd === "string" && msg.cwd.trim() ? msg.cwd.trim() : activeCwd;
+    const turnProject = resolveTurnProject(entryCwd);
 
     // Check context_edit override for this entry ID
     let effectiveContent: unknown = msg.content;
@@ -322,6 +346,7 @@ export async function parsePiTranscript(
         text,
         provenance: "human_direct",
         timestamp: entry.timestamp,
+        ...turnProject,
       });
       continue;
     }
@@ -362,6 +387,7 @@ export async function parsePiTranscript(
         text,
         provenance: "system_synthetic",
         timestamp: entry.timestamp,
+        ...turnProject,
       });
       lastAssistantReply = text;
       if (stopReason === "stop" || stopReason === undefined) {

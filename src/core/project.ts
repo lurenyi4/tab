@@ -14,7 +14,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { sha256 } from "./security.ts";
+import { redactSecrets, sha256 } from "./security.ts";
 import type { ObjectiveProjectState } from "./types.ts";
 
 export interface ProjectIdentity {
@@ -311,6 +311,36 @@ export function collectObjectiveProjectState(
     unstagedAll.length > maxFilesPerGroup ||
     untrackedAll.length > maxFilesPerGroup;
 
+  // Compute redacted worktree content digest (staged diff + unstaged diff + untracked file content digests)
+  // so repeated in-place edits to the same file register as real progress in V2 circuit breakers.
+  const digestParts: string[] = [];
+  const stagedDiff = runGit(identity.cwd, ["diff", "--cached", "--no-ext-diff", "--no-textconv"], timeoutMs);
+  if (stagedDiff !== null) {
+    digestParts.push(`staged:${sha256(redactSecrets(stagedDiff))}`);
+  }
+  const unstagedDiff = runGit(identity.cwd, ["diff", "--no-ext-diff", "--no-textconv"], timeoutMs);
+  if (unstagedDiff !== null) {
+    digestParts.push(`unstaged:${sha256(redactSecrets(unstagedDiff))}`);
+  }
+  const untrackedSorted = [...untrackedAll].sort().slice(0, maxFilesPerGroup);
+  for (const relPath of untrackedSorted) {
+    const fullPath = join(identity.projectRoot, relPath);
+    try {
+      const st = statSync(fullPath);
+      if (st.isFile()) {
+        if (st.size <= 64 * 1024) {
+          const content = readFileSync(fullPath, "utf8");
+          digestParts.push(`untracked:${relPath}:${sha256(redactSecrets(content))}`);
+        } else {
+          digestParts.push(`untracked:${relPath}:size=${st.size}:mtime=${Math.floor(st.mtimeMs)}`);
+        }
+      }
+    } catch {
+      digestParts.push(`untracked:${relPath}:unreadable`);
+    }
+  }
+  const worktreeContentHash = digestParts.length > 0 ? sha256(digestParts.join("\n")) : null;
+
   return {
     cwd: identity.cwd,
     projectKey: identity.projectKey,
@@ -327,6 +357,7 @@ export function collectObjectiveProjectState(
     unstagedFiles: unstagedAll.slice(0, maxFilesPerGroup),
     untrackedFiles: untrackedAll.slice(0, maxFilesPerGroup),
     filesTruncated,
+    worktreeContentHash,
     collectedAt,
   };
 }

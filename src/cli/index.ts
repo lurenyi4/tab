@@ -1597,17 +1597,22 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
 
     if (action === "status") {
       const humanRequiredPauses = predictionStore.listHumanRequiredPauses();
+      const observedSuggestedSamples =
+        metrics.observedSuggestedCount ?? metrics.totalObserved;
       const status = {
         enabled: config.v2.enabled,
         maxConsecutiveAutoTurns: config.v2.maxConsecutiveAutoTurns,
         minContextRemainingRatio: config.v2.minContextRemainingRatio,
         v1Readiness: {
-          observedSamples: metrics.totalObserved,
+          observedSamples: observedSuggestedSamples,
+          totalObserved: metrics.totalObserved,
+          observedAbstained: metrics.observedAbstainedCount ?? 0,
+          observedHumanRequired: metrics.observedHumanRequiredCount ?? 0,
           requiredSamples: config.v2.minV1CalibrationSamples,
           observedAdoptionRate,
           requiredAdoptionRate: config.v2.minV1AdoptionRate,
           ready:
-            metrics.totalObserved >= config.v2.minV1CalibrationSamples &&
+            observedSuggestedSamples >= config.v2.minV1CalibrationSamples &&
             observedAdoptionRate >= config.v2.minV1AdoptionRate,
         },
         disarmedScopes: effectiveDisarmedScopes,
@@ -1703,11 +1708,13 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         return 1;
       }
 
-      const samplesReady = metrics.totalObserved >= config.v2.minV1CalibrationSamples;
+      const observedSuggestedSamples =
+        metrics.observedSuggestedCount ?? metrics.totalObserved;
+      const samplesReady = observedSuggestedSamples >= config.v2.minV1CalibrationSamples;
       const adoptionReady = observedAdoptionRate >= config.v2.minV1AdoptionRate;
 
       if ((!samplesReady || !adoptionReady) && !values.force) {
-        const msg = `Refusing to enable V2: V1 reliability gate not met (samples=${metrics.totalObserved}/${config.v2.minV1CalibrationSamples}, adoption=${observedAdoptionRate.toFixed(3)}/${config.v2.minV1AdoptionRate}). Pass --force --reason "..." to override explicitly.`;
+        const msg = `Refusing to enable V2: V1 reliability gate not met (suggestedSamples=${observedSuggestedSamples}/${config.v2.minV1CalibrationSamples}, adoption=${observedAdoptionRate.toFixed(3)}/${config.v2.minV1AdoptionRate}). Pass --force --reason "..." to override explicitly.`;
         if (values.json) {
           printJson(io, { enabled: false, error: "v1_reliability_gate_unmet", message: msg });
         } else {

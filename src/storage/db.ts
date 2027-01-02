@@ -416,6 +416,77 @@ const MIGRATIONS: readonly Migration[] = [
       FROM project_preferences;
     `,
   },
+  {
+    version: 5,
+    name: "scoped_generated_digests_usage_ledger_and_transcript_cursors",
+    sql: `
+      CREATE TABLE IF NOT EXISTS generated_digests_v2 (
+        digest TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('suggestion', 'alternate', 'v2_injected')),
+        prediction_id TEXT,
+        agent TEXT NOT NULL DEFAULT '',
+        project_key TEXT NOT NULL DEFAULT '',
+        session_id TEXT NOT NULL DEFAULT '',
+        turn_id TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (digest, agent, project_key, session_id)
+      );
+
+      INSERT OR IGNORE INTO generated_digests_v2 (
+        digest, kind, prediction_id, agent, project_key, session_id, turn_id, created_at
+      )
+      SELECT
+        digest,
+        kind,
+        prediction_id,
+        COALESCE(agent, ''),
+        '',
+        COALESCE(session_id, ''),
+        NULL,
+        created_at
+      FROM generated_digests;
+
+      DROP TABLE generated_digests;
+      ALTER TABLE generated_digests_v2 RENAME TO generated_digests;
+
+      CREATE INDEX IF NOT EXISTS idx_generated_digests_created
+        ON generated_digests(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_generated_digests_scope
+        ON generated_digests(agent, project_key, session_id, digest);
+
+      CREATE TABLE IF NOT EXISTS prediction_usage_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        prediction_id TEXT NOT NULL UNIQUE,
+        agent TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        project_key TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_creation_input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        extra_cost_usd REAL NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_prediction_usage_ledger_ts
+        ON prediction_usage_ledger(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_prediction_usage_ledger_agent_ts
+        ON prediction_usage_ledger(agent, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS transcript_cursors (
+        agent TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        transcript_path TEXT NOT NULL,
+        file_size INTEGER NOT NULL,
+        byte_offset INTEGER NOT NULL,
+        last_record_id TEXT,
+        last_turn_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (agent, session_id)
+      );
+    `,
+  },
 ];
 
 export class TabDatabase {

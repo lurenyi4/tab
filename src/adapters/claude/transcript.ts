@@ -26,6 +26,7 @@ import {
   scanJsonlHeadLines,
   scanJsonlTailRecords,
   sha256,
+  type ProjectIdentity,
   type VisibleTurn,
 } from "../../core/index.ts";
 import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
@@ -397,12 +398,32 @@ export function parseClaudeTranscriptContent(
   const allVisibleTurns: Array<{ turn: VisibleTurn; recordOrderIndex: number; replyId?: string }> =
     [];
   const seenPromptIds = new Set<string>();
+  const projectCache = new Map<string, ProjectIdentity>();
+  const resolveTurnProject = (
+    turnCwd: string | undefined,
+  ): Pick<VisibleTurn, "cwd" | "projectKey" | "projectRoot" | "projectUnattributed"> => {
+    if (!turnCwd) return { projectUnattributed: true };
+    let identity = projectCache.get(turnCwd);
+    if (!identity) {
+      identity = deriveProjectIdentity(turnCwd);
+      projectCache.set(turnCwd, identity);
+    }
+    return {
+      cwd: identity.cwd,
+      projectKey: identity.projectKey,
+      projectRoot: identity.projectRoot,
+    };
+  };
+  let runningCwd: string | undefined;
 
   for (let i = 0; i < dedupOrder.length; i++) {
     const entry = dedupOrder[i]!;
     const rec = entry.record;
     const timestamp = asNonEmptyString(rec.timestamp);
     const recUuid = asNonEmptyString(rec.uuid);
+    const recCwd = asNonEmptyString(rec.cwd);
+    if (recCwd) runningCwd = recCwd;
+    const turnProject = resolveTurnProject(recCwd ?? runningCwd);
 
     if (rec.type === "user") {
       if (rec.isMeta === true || rec.isSidechain === true) continue;
@@ -430,6 +451,7 @@ export function parseClaudeTranscriptContent(
           text,
           provenance: "human_direct",
           ...(timestamp ? { timestamp } : {}),
+          ...turnProject,
         },
       });
       continue;
@@ -484,6 +506,7 @@ export function parseClaudeTranscriptContent(
           provenance: "unknown",
           ...(timestamp ? { timestamp } : {}),
           ...(toolSummaries.length > 0 ? { toolSummaries } : {}),
+          ...turnProject,
         },
       });
     }

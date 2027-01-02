@@ -8,6 +8,9 @@
 export const AGENT_IDS = ["claude", "codex", "antigravity", "pi"] as const;
 export type AgentId = (typeof AGENT_IDS)[number];
 
+/** Sentinel project key for turns whose working directory/project could not be attributed unambiguously. */
+export const UNATTRIBUTED_PROJECT_KEY = "__unattributed__" as const;
+
 /**
  * Origin provenance of a recorded user-side turn.
  *
@@ -162,6 +165,14 @@ export interface VisibleTurn {
   toolSummaries?: string[];
   /** True when `text` was deterministically truncated with an explicit marker. */
   truncated?: boolean;
+  /** Per-turn working directory captured from the transcript record when present. */
+  cwd?: string;
+  /** Per-turn canonical project key derived from per-turn `cwd`. */
+  projectKey?: string;
+  /** Per-turn canonical project root derived from per-turn `cwd`. */
+  projectRoot?: string;
+  /** True when per-turn working directory/project was missing or ambiguous in the transcript. */
+  projectUnattributed?: boolean;
 }
 
 /**
@@ -185,6 +196,8 @@ export interface ObjectiveProjectState {
   untrackedFiles: string[];
   /** True if any file list exceeded the configured per-group cap. */
   filesTruncated: boolean;
+  /** Redacted SHA-256 digest of staged/unstaged git diffs and untracked file contents. */
+  worktreeContentHash?: string | null;
   collectedAt: string;
 }
 
@@ -322,6 +335,12 @@ export interface EvaluationMetrics {
   totalAbstained: number;
   totalHumanRequired: number;
   totalObserved: number;
+  /** Number of observed SUGGEST predictions with actual next-turn feedback (gating cohort). */
+  observedSuggestedCount?: number;
+  /** Number of observed ABSTAIN predictions with actual next-turn feedback. */
+  observedAbstainedCount?: number;
+  /** Number of observed HUMAN_REQUIRED predictions with actual next-turn feedback. */
+  observedHumanRequiredCount?: number;
   /** Metric 1: Fraction of observed SUGGEST predictions adopted verbatim. */
   verbatimAdoptionRate: number;
   /** Metric 2: Mean normalized edit distance (0..1) across observed SUGGEST predictions. */
@@ -419,6 +438,8 @@ export interface V2GovernanceConfig {
     acknowledged: true;
     reason: string;
   } | null;
+  /** Non-empty list of config validation errors; forces V2 fail-closed disabled when present. */
+  configValidationErrors?: string[];
 }
 
 export interface ClipboardConfig {
@@ -451,6 +472,12 @@ export interface PredictionConfig {
   historyTopK: number;
   /** Maximum deterministic visible recent turns included in the appended context. Default 6. */
   visibleTurnsLimit: number;
+  /** Rolling time window in ms for prediction token/cost budget enforcement. Default 3_600_000 (1 hour). */
+  budgetWindowMs?: number;
+  /** Maximum total prediction tokens allowed within `budgetWindowMs` before skipping branch invocations. Default 500_000. */
+  maxPredictionTokensPerWindow?: number;
+  /** Maximum total prediction USD cost allowed within `budgetWindowMs` before skipping branch invocations. Default 5.0. */
+  maxPredictionCostUsdPerWindow?: number;
 }
 
 export interface TabConfig {

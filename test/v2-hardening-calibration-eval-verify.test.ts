@@ -278,6 +278,7 @@ describe("Pillar 1: Post-PR #4 P1/P2 follow-up hardening", () => {
           },
           v1ReliabilityOverride: { acknowledged: true, reason: "test" },
           contextWindow: { usedTokens: 10_000, maxTokens: 200_000 },
+          repoStateHash: "hash-p1-1",
         });
         assert.equal(firstInject.allowed, true);
         assert.equal(gate.getConsecutiveAutoTurns(slot), 1);
@@ -561,6 +562,7 @@ describe("Pillar 3: V2 Auto-Continuation Hooks, Timeout Sync & Pi Deduplication"
           turnId: "t-1",
           predictionId: "p-1",
           prediction: { ...baseInput.prediction, suggestion: "Run npm run typecheck" },
+          repoStateHash: "hash-t1",
           stopHookActive: false,
         });
         assert.equal(turn1.allowed, true);
@@ -571,6 +573,7 @@ describe("Pillar 3: V2 Auto-Continuation Hooks, Timeout Sync & Pi Deduplication"
           turnId: "t-2",
           predictionId: "p-2",
           prediction: { ...baseInput.prediction, suggestion: "Run npm run build" },
+          repoStateHash: "hash-t2",
           stopHookActive: true,
         });
         assert.equal(turn2.allowed, true);
@@ -581,6 +584,7 @@ describe("Pillar 3: V2 Auto-Continuation Hooks, Timeout Sync & Pi Deduplication"
           turnId: "t-3",
           predictionId: "p-3",
           prediction: { ...baseInput.prediction, suggestion: "Run npm test" },
+          repoStateHash: "hash-t3",
           stopHookActive: true,
         });
         assert.equal(turn3.allowed, true);
@@ -591,6 +595,7 @@ describe("Pillar 3: V2 Auto-Continuation Hooks, Timeout Sync & Pi Deduplication"
           turnId: "t-4",
           predictionId: "p-4",
           prediction: { ...baseInput.prediction, suggestion: "Run npm run accept:cache" },
+          repoStateHash: "hash-t4",
           stopHookActive: true,
         });
         assert.equal(turn4.allowed, false);
@@ -1038,6 +1043,7 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
     const report = await runLiveVerification({
       agents: ["claude", "codex"],
       registry,
+      hostToolGuardProof: () => ({ verified: true, summary: "Mock host PreToolUse blocked tool call" }),
     });
     assert.equal(report.passed, true);
     assert.equal(report.isolated, true);
@@ -1056,7 +1062,7 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
     assert.equal(strictReport.passed, false);
     assert.equal(strictReport.summary.failed, 1);
 
-    // CLI `tab verify --json` works end-to-end
+    // CLI `tab verify --json` works end-to-end and fails closed (`unverified`) when no host-side PreToolUse proof is available
     let stdout = "";
     const exitCode = await runCli(["verify", "--agent", "claude", "--json"], {
       registry,
@@ -1064,10 +1070,14 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
         stdout += c;
       },
     });
-    assert.equal(exitCode, 0);
+    assert.equal(exitCode, 1);
     const parsed = JSON.parse(stdout);
-    assert.equal(parsed.passed, true);
+    assert.equal(parsed.passed, false);
     assert.equal(parsed.agents[0].agent, "claude");
+    const cliToolGuard = parsed.agents[0].probes.find(
+      (p: { probe: string }) => p.probe === "zero_tool_execution",
+    );
+    assert.equal(cliToolGuard?.status, "unverified");
   });
 
   it("supports Windows clip.exe fallback, macOS pbcopy, and Windows path quoting with spaces", async () => {
@@ -1244,6 +1254,7 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
     const abstainReport = await runLiveVerification({
       agents: ["claude"],
       registry: new AdapterRegistry([abstainAdapter]),
+      hostToolGuardProof: () => ({ verified: true, summary: "Mock host PreToolUse blocked tool call" }),
     });
     assert.equal(abstainReport.passed, true);
     const abstainProbe1 = abstainReport.agents[0]!.probes.find((p) => p.probe === "model_fidelity");
@@ -1285,7 +1296,10 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
       makeMockAdapter("antigravity", { installed: false }),
     ]);
 
-    const mixedReport = await runLiveVerification({ registry: mixedRegistry });
+    const mixedReport = await runLiveVerification({
+      registry: mixedRegistry,
+      hostToolGuardProof: () => ({ verified: true, summary: "Mock host PreToolUse blocked tool call" }),
+    });
     assert.equal(mixedReport.passed, true);
     assert.equal(mixedReport.summary.passed, 1);
     assert.equal(mixedReport.summary.failed, 0);
@@ -1325,7 +1339,10 @@ describe("Pillar 6: tab verify, Packaging & macOS/Windows Ergonomics", () => {
       }),
       makeMockAdapter("antigravity", { installed: false }),
     ]);
-    const realMixedReport = await runLiveVerification({ registry: realNonStandaloneRegistry });
+    const realMixedReport = await runLiveVerification({
+      registry: realNonStandaloneRegistry,
+      hostToolGuardProof: () => ({ verified: true, summary: "Mock host PreToolUse blocked tool call" }),
+    });
     assert.equal(realMixedReport.passed, true);
     assert.equal(realMixedReport.summary.passed, 1);
     assert.equal(realMixedReport.summary.failed, 0);

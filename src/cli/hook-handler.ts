@@ -15,7 +15,7 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -322,7 +322,46 @@ export async function handleStopHookCommand(
       const result = await orchestrator.handleStopEvent(stopEvent, {
         syncV2: effectiveSyncV2,
       });
-      const formatted = adapter.formatStopHookOutput?.(result.stopHookDecision) ?? {
+      let finalStopHookDecision = result.stopHookDecision;
+      if (finalStopHookDecision.mode === "v2_inject" && result.session) {
+        let invalidated = false;
+        if (existsSync(paths.configPath)) {
+          try {
+            const freshConfig = loadConfig(paths);
+            if (!freshConfig.enabled || !freshConfig.v2.enabled) {
+              invalidated = true;
+            } else {
+              const disarmCheck = orchestrator.v2Gate.isDisarmed(
+                {
+                  agent: result.session.agent,
+                  sessionId: result.session.sessionId,
+                  projectKey: result.session.projectKey,
+                  projectRoot: result.session.projectRoot,
+                },
+                freshConfig.v2.disarmedScopes,
+              );
+              if (disarmCheck.disarmed) {
+                invalidated = true;
+              }
+            }
+          } catch {
+            invalidated = true;
+          }
+        }
+        const expectedFp = result.record?.baseFingerprint ?? stopEvent.sessionFingerprint ?? null;
+        if (!invalidated && expectedFp) {
+          const freshFp = await adapter
+            .snapshotSessionFingerprint(result.session)
+            .catch(() => null);
+          if (freshFp !== null && freshFp !== expectedFp) {
+            invalidated = true;
+          }
+        }
+        if (invalidated) {
+          finalStopHookDecision = { mode: "v1_observe" };
+        }
+      }
+      const formatted = adapter.formatStopHookOutput?.(finalStopHookDecision) ?? {
         exitCode: 0,
         stdout: "{}",
       };
