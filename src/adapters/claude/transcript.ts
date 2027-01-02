@@ -18,7 +18,6 @@
  */
 
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import {
@@ -603,19 +602,11 @@ export async function parseClaudeTranscript(
 ): Promise<ClaudeTranscriptParseResult> {
   const absPath = resolve(transcriptPath);
   const fallbackSessionId = basename(absPath, ".jsonl");
-  if (options.fromByteOffset !== undefined && options.fromByteOffset > 0) {
-    const slice = await readJsonlFromByteOffset(absPath, options.fromByteOffset);
-    const parsed = parseClaudeTranscriptContent(slice.content, fallbackSessionId, options);
-    return {
-      ...parsed,
-      nextByteOffset: slice.nextByteOffset,
-    };
-  }
-  const content = await readFile(absPath, "utf8");
-  const parsed = parseClaudeTranscriptContent(content, fallbackSessionId, options);
+  const slice = await readJsonlFromByteOffset(absPath, options.fromByteOffset ?? 0);
+  const parsed = parseClaudeTranscriptContent(slice.content, fallbackSessionId, options);
   return {
     ...parsed,
-    nextByteOffset: Buffer.byteLength(content, "utf8"),
+    nextByteOffset: slice.nextByteOffset,
   };
 }
 

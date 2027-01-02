@@ -30,7 +30,15 @@ import type {
   PredictionStore,
   ProjectPreferenceRecord,
 } from "../storage/prediction-store.ts";
-import { compareFeedback, type FeedbackComparisonResult } from "./feedback.ts";
+import {
+  compareFeedback,
+  getActionClassPattern,
+  hasOnlyNegatedPatternMatches,
+  isMatchInNegationContext,
+  matchesPatternWithoutNegation,
+  type FeedbackComparisonResult,
+} from "./feedback.ts";
+export { isMatchInNegationContext };
 import {
   validateSoulRuleIsolation,
   type ProposeSoulRuleInput,
@@ -180,6 +188,31 @@ export interface DeterministicSignalTemplate {
   editInsightPrefix?: string;
   /** Matches raw human_direct or human_edited_suggestion text. */
   textPattern: RegExp;
+  /** Broader target-action pattern checked for clause-local negation when promoting via `editInsight`. */
+  negationCheckPattern?: RegExp;
+}
+
+/**
+ * Test whether `tpl.textPattern` matches `text` in a non-negated context.
+ */
+export function matchesTemplateWithoutNegation(
+  tpl: Pick<DeterministicSignalTemplate, "textPattern">,
+  text: string,
+): boolean {
+  return matchesPatternWithoutNegation(tpl.textPattern, text);
+}
+
+function isEditInsightNegated(
+  tpl: Pick<DeterministicSignalTemplate, "textPattern" | "negationCheckPattern">,
+  text: string,
+): boolean {
+  if (hasOnlyNegatedPatternMatches(tpl.textPattern, text)) {
+    return true;
+  }
+  if (tpl.negationCheckPattern && hasOnlyNegatedPatternMatches(tpl.negationCheckPattern, text)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -201,6 +234,7 @@ export const SIGNAL_TEMPLATES: readonly DeterministicSignalTemplate[] = [
     editInsightPrefix: "added_verification:",
     textPattern:
       /\b(?:run|add|check)\b.{0,30}\b(?:unit\s+tests?|tests?|typecheck|lint)\b.{0,30}\b(?:first|before|after)\b|\balways\s+(?:run\s+)?tests?\b|先跑(?:单测|测试)|补(?:单测|测试)|跑完(?:单测|测试)再/i,
+    negationCheckPattern: getActionClassPattern("run_tests"),
   },
   {
     id: "rule_check_callers_impact",
@@ -212,6 +246,7 @@ export const SIGNAL_TEMPLATES: readonly DeterministicSignalTemplate[] = [
     editInsightPrefix: "added_impact_check:",
     textPattern:
       /\b(?:check|verify|update|inspect|trace)\b.{0,30}\b(?:all\s+)?(?:callers?|references?|consumers?|usages?|downstream)\b|检查(?:所有)?调用方|排查调用处|看看还有哪些引用/i,
+    negationCheckPattern: getActionClassPattern("check_callers_or_impact"),
   },
   {
     id: "rule_keep_changes_minimal",
@@ -388,6 +423,7 @@ export class SoulCalibrator {
       input.agent,
       input.sessionId,
       timestamp,
+      { projectKey: input.projectKey },
     );
 
     let comparison: FeedbackComparisonResult | null = null;
@@ -509,8 +545,14 @@ export class SoulCalibrator {
     agent: AgentId,
     sessionId: string,
     recordedAt = new Date().toISOString(),
+    projectKey?: string,
   ): CalibrationRecord | null {
-    const pending = this.predictionStore.findPendingPredictionForNextTurn(agent, sessionId);
+    const pending = this.predictionStore.findPendingPredictionForNextTurn(
+      agent,
+      sessionId,
+      undefined,
+      projectKey ? { projectKey } : {},
+    );
     if (!pending) return null;
     return this.recordUnobservedForPrediction(pending, recordedAt);
   }
@@ -816,7 +858,7 @@ export class SoulCalibrator {
 
     for (const msg of eligibleMessages) {
       for (const tpl of SIGNAL_TEMPLATES) {
-        if (tpl.textPattern.test(msg.text)) {
+        if (matchesTemplateWithoutNegation(tpl, msg.text)) {
           queueTemplateCandidate(
             tpl.id,
             {
@@ -858,7 +900,7 @@ export class SoulCalibrator {
       for (const tpl of SIGNAL_TEMPLATES) {
         const insightMatch =
           Boolean(tpl.editInsightPrefix && cal.editInsight?.startsWith(tpl.editInsightPrefix));
-        if (insightMatch) {
+        if (insightMatch && !isEditInsightNegated(tpl, cal.actualUserText)) {
           matchedTemplate = true;
           queueTemplateCandidate(
             tpl.id,

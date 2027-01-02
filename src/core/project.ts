@@ -279,19 +279,40 @@ export function collectObjectiveProjectState(
 
   const head = recentCommits[0] ?? null;
 
-  // Status porcelain v1
-  const statusRaw = runGit(identity.cwd, ["status", "--porcelain=v1", "-uall"], timeoutMs);
+  const worktreeRootRaw = runGit(
+    identity.cwd,
+    ["rev-parse", "--show-toplevel"],
+    timeoutMs,
+  )?.trim();
+  const worktreeRoot = worktreeRootRaw ? safeRealpath(worktreeRootRaw) : identity.cwd;
+
+  // Status porcelain v1 (NUL-delimited with quotepath disabled so non-ASCII & spaced paths are exact)
+  const statusRaw = runGit(
+    identity.cwd,
+    ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
+    timeoutMs,
+  );
   const stagedAll: string[] = [];
   const unstagedAll: string[] = [];
   const untrackedAll: string[] = [];
 
   if (statusRaw) {
-    for (const line of statusRaw.split(/\r?\n/)) {
-      if (line.length < 4) continue;
-      const indexCode = line[0] ?? " ";
-      const workTreeCode = line[1] ?? " ";
-      const filePath = line.slice(3).trim();
+    const entries = statusRaw.split("\0");
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i] ?? "";
+      if (entry.length < 4) continue;
+      const indexCode = entry[0] ?? " ";
+      const workTreeCode = entry[1] ?? " ";
+      const filePath = entry.slice(3);
       if (!filePath) continue;
+      if (
+        indexCode === "R" ||
+        indexCode === "C" ||
+        workTreeCode === "R" ||
+        workTreeCode === "C"
+      ) {
+        i++; // Skip the original path token emitted by `-z` for renames/copies.
+      }
 
       if (indexCode === "?" && workTreeCode === "?") {
         untrackedAll.push(filePath);
@@ -324,7 +345,7 @@ export function collectObjectiveProjectState(
   }
   const untrackedSorted = [...untrackedAll].sort().slice(0, maxFilesPerGroup);
   for (const relPath of untrackedSorted) {
-    const fullPath = join(identity.projectRoot, relPath);
+    const fullPath = join(worktreeRoot, relPath);
     try {
       const st = statSync(fullPath);
       if (st.isFile()) {

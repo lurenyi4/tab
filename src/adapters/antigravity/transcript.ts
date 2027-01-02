@@ -451,16 +451,9 @@ export async function parseAntigravityTranscript(
 ): Promise<AntigravityTranscriptParseResult> {
   const resolvedFile = resolveAntigravityTranscriptFile(transcriptPath);
   const sessionId = inferConversationIdFromTranscriptPath(resolvedFile);
-  let content: string;
-  let nextByteOffset: number;
-  if (options.fromByteOffset !== undefined && options.fromByteOffset > 0) {
-    const slice = await readJsonlFromByteOffset(resolvedFile, options.fromByteOffset);
-    content = slice.content;
-    nextByteOffset = slice.nextByteOffset;
-  } else {
-    content = await readFile(resolvedFile, "utf8");
-    nextByteOffset = Buffer.byteLength(content, "utf8");
-  }
+  const slice = await readJsonlFromByteOffset(resolvedFile, options.fromByteOffset ?? 0);
+  const content = slice.content;
+  const nextByteOffset = slice.nextByteOffset;
   const result = parseAntigravityTranscriptContent(content, sessionId, options);
   result.nextByteOffset = nextByteOffset;
 

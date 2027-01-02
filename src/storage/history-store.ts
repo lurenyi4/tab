@@ -726,14 +726,24 @@ export class HistoryStore {
     return rows.map(mapMessageRow);
   }
 
-  /** Return the most recently ingested user message for a specific `(agent, sessionId)`. */
-  getLatestSessionUserMessage(agent: AgentId, sessionId: string): StoredMessage | null {
+  /** Return the most recently ingested user message for a specific `(agent, sessionId[, projectKey])`. */
+  getLatestSessionUserMessage(
+    agent: AgentId,
+    sessionId: string,
+    projectKey?: string,
+  ): StoredMessage | null {
+    const where = ["agent = ?", "session_id = ?", "role = 'user'"];
+    const params: Array<string | number> = [agent, sessionId];
+    if (projectKey) {
+      where.push("project_key = ?");
+      params.push(projectKey);
+    }
     const row = this.db.get<RawMessageRow>(
       `SELECT * FROM messages
-       WHERE agent = ? AND session_id = ? AND role = 'user'
+       WHERE ${where.join(" AND ")}
        ORDER BY id DESC
        LIMIT 1`,
-      [agent, sessionId],
+      params,
     );
     return row ? mapMessageRow(row) : null;
   }
@@ -747,21 +757,65 @@ export class HistoryStore {
     return new Set(rows.map((r) => r.source_message_id));
   }
 
-  /** Retrieve recent stored turns for a session in chronological order. */
+  /** Return the highest stored `message_index` for `(agent, sessionId)`, or `-1` if none exist. */
+  getMaxSessionMessageIndex(agent: AgentId, sessionId: string): number {
+    const row = this.db.get<{ max_idx: number | null }>(
+      `SELECT MAX(message_index) AS max_idx FROM messages WHERE agent = ? AND session_id = ?`,
+      [agent, sessionId],
+    );
+    return row?.max_idx !== null && row?.max_idx !== undefined ? Number(row.max_idx) : -1;
+  }
+
+  /**
+   * Prune pre-compaction or pre-branch-switch rows for `(agent, sessionId)` whose
+   * `source_message_id` is no longer present in the retained active transcript slice.
+   */
+  pruneSessionMessagesNotIn(
+    agent: AgentId,
+    sessionId: string,
+    retainedSourceMessageIds: ReadonlySet<string>,
+  ): number {
+    if (retainedSourceMessageIds.size === 0) {
+      const res = this.db.run(
+        `DELETE FROM messages WHERE agent = ? AND session_id = ?`,
+        [agent, sessionId],
+      );
+      return res.changes;
+    }
+    const ids = [...retainedSourceMessageIds];
+    const placeholders = ids.map(() => "?").join(", ");
+    const res = this.db.run(
+      `DELETE FROM messages
+       WHERE agent = ?
+         AND session_id = ?
+         AND source_message_id NOT IN (${placeholders})`,
+      [agent, sessionId, ...ids],
+    );
+    return res.changes;
+  }
+
+  /** Retrieve recent stored turns for a session in chronological order (optionally scoped to a project). */
   listSessionMessages(
     agent: AgentId,
     sessionId: string,
-    options: { limit?: number } = {},
+    options: { limit?: number; projectKey?: string } = {},
   ): StoredMessage[] {
     const limit = Math.max(1, Math.min(200, options.limit ?? 24));
+    const where = ["agent = ?", "session_id = ?"];
+    const params: Array<string | number> = [agent, sessionId];
+    if (options.projectKey) {
+      where.push("project_key = ?");
+      params.push(options.projectKey);
+    }
+    params.push(limit);
     const rows = this.db.all<RawMessageRow>(
       `SELECT * FROM (
          SELECT * FROM messages
-         WHERE agent = ? AND session_id = ?
+         WHERE ${where.join(" AND ")}
          ORDER BY message_index DESC, id DESC
          LIMIT ?
        ) ORDER BY message_index ASC, id ASC`,
-      [agent, sessionId, limit],
+      params,
     );
     return rows.map(mapMessageRow);
   }

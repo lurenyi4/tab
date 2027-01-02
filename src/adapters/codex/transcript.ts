@@ -211,13 +211,10 @@ export async function parseCodexTranscript(
           warnings,
         };
       }
-    } else if (options.fromByteOffset !== undefined && options.fromByteOffset > 0) {
-      const slice = await readJsonlFromByteOffset(transcriptPath, options.fromByteOffset);
+    } else {
+      const slice = await readJsonlFromByteOffset(transcriptPath, options.fromByteOffset ?? 0);
       rawContent = slice.content;
       nextByteOffset = slice.nextByteOffset;
-    } else {
-      rawContent = await readFile(transcriptPath, "utf8");
-      nextByteOffset = Buffer.byteLength(rawContent, "utf8");
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

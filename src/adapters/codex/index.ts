@@ -470,8 +470,8 @@ export class CodexAdapter implements AgentAdapter {
         rawText: null,
         toolCallBlocked: false,
         stale: false,
-        model: session.model,
-        provider: session.provider,
+        ...(session.model ? { configuredModel: session.model } : {}),
+        ...(session.provider ? { configuredProvider: session.provider } : {}),
         cacheMetrics: buildUnverifiedCodexCacheMetrics(
           Math.round(performance.now() - started),
           "codex_standalone_unsupported",
@@ -488,8 +488,8 @@ export class CodexAdapter implements AgentAdapter {
         rawText: null,
         toolCallBlocked: false,
         stale: false,
-        model: session.model,
-        provider: session.provider,
+        ...(session.model ? { configuredModel: session.model } : {}),
+        ...(session.provider ? { configuredProvider: session.provider } : {}),
         cacheMetrics: buildUnverifiedCodexCacheMetrics(
           Math.round(performance.now() - started),
           "codex_missing_expected_turn_id",
@@ -515,8 +515,8 @@ export class CodexAdapter implements AgentAdapter {
           rawText: null,
           toolCallBlocked: false,
           stale: false,
-          model: session.model,
-          provider: session.provider,
+          ...(session.model ? { configuredModel: session.model } : {}),
+          ...(session.provider ? { configuredProvider: session.provider } : {}),
           cacheMetrics: buildUnverifiedCodexCacheMetrics(
             latencyMs,
             "codex_embedded_writer_lock",
@@ -528,8 +528,8 @@ export class CodexAdapter implements AgentAdapter {
         rawText: null,
         toolCallBlocked: false,
         stale: false,
-        model: session.model,
-        provider: session.provider,
+        ...(session.model ? { configuredModel: session.model } : {}),
+        ...(session.provider ? { configuredProvider: session.provider } : {}),
         cacheMetrics: buildUnverifiedCodexCacheMetrics(
           latencyMs,
           "codex_daemon_unavailable",

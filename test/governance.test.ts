@@ -30,6 +30,7 @@ function makeHealthyMetrics(overrides: Partial<EvaluationMetrics> = {}): Evaluat
     totalHumanRequired: 1,
     totalObserved: 24,
     verbatimAdoptionRate: 0.55,
+    adoptionRate: 0.78,
     avgEditDistance: 0.14,
     substantiveAgreementRate: 0.78,
     unnecessaryContinuationRate: 0.04,
@@ -127,6 +128,7 @@ describe("governance/v2-gate: V2 opt-in auto-hook injection governance", () => {
         evaluationMetrics: makeHealthyMetrics({
           totalObserved: 25,
           verbatimAdoptionRate: 0.4,
+          adoptionRate: 0.55,
           substantiveAgreementRate: 0.55,
         }),
       }),

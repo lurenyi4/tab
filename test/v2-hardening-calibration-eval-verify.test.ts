@@ -329,7 +329,12 @@ describe("Pillar 2: Context-Budget Guard & Dual-Source Context Telemetry", () =>
 
     // Applies model limit fallback ONLY when usedTokens is known and maxTokens is absent
     const usedWithModelFallback = mergeContextWindow(undefined, { usedTokens: 50_000 }, "claude-sonnet-4-5");
-    assert.deepEqual(usedWithModelFallback, { usedTokens: 50_000, maxTokens: 200_000 });
+    assert.deepEqual(usedWithModelFallback, {
+      usedTokens: 50_000,
+      maxTokens: 200_000,
+      maxTokensSource: "nominal_fallback",
+      maxTokensNominal: true,
+    });
 
     // Host beats transcript; transcript backfills missing usedTokens
     const merged = mergeContextWindow(
@@ -337,7 +342,12 @@ describe("Pillar 2: Context-Budget Guard & Dual-Source Context Telemetry", () =>
       { usedTokens: 165_000, maxTokens: 128_000 },
       "claude-sonnet-4-5",
     );
-    assert.deepEqual(merged, { usedTokens: 165_000, maxTokens: 200_000 });
+    assert.deepEqual(merged, {
+      usedTokens: 165_000,
+      maxTokens: 200_000,
+      maxTokensSource: "host",
+      maxTokensNominal: false,
+    });
 
     // Post-branch reconciliation fills missing pre-branch usedTokens from ACP/branch response
     const reconciled = reconcilePostBranchContextWindow(
@@ -358,7 +368,12 @@ describe("Pillar 2: Context-Budget Guard & Dual-Source Context Telemetry", () =>
         },
       },
     );
-    assert.deepEqual(reconciled, { usedTokens: 192_000, maxTokens: 200_000 });
+    assert.deepEqual(reconciled, {
+      usedTokens: 192_000,
+      maxTokens: 200_000,
+      maxTokensSource: "host",
+      maxTokensNominal: false,
+    });
   });
 
   it("extracts real contextWindow telemetry across Claude, Antigravity, Codex, and Pi adapters + transcripts", async () => {

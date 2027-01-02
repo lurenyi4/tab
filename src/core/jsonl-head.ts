@@ -84,11 +84,27 @@ export async function readJsonlFromByteOffset(
     }
 
     const combined = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalRead);
+    // Truncate at the last complete `\n` (0x0a) byte boundary so an in-progress/partial
+    // JSONL line at EOF never advances the byte cursor past it and drops the line on flush.
+    const lastNewlineIdx = combined.lastIndexOf(0x0a);
+    if (lastNewlineIdx === -1) {
+      return {
+        content: "",
+        startOffset,
+        nextByteOffset: startOffset,
+        bytesRead: 0,
+        fileSize,
+        truncatedFallback,
+      };
+    }
+    const completeBytes = lastNewlineIdx + 1;
+    const completeSlice =
+      completeBytes === totalRead ? combined : combined.subarray(0, completeBytes);
     return {
-      content: combined.toString("utf8"),
+      content: completeSlice.toString("utf8"),
       startOffset,
-      nextByteOffset: startOffset + totalRead,
-      bytesRead: totalRead,
+      nextByteOffset: startOffset + completeBytes,
+      bytesRead: completeBytes,
       fileSize,
       truncatedFallback,
     };

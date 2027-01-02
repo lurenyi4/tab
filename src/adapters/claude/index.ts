@@ -152,6 +152,10 @@ function modelsMatch(expected: string, actual: string): boolean {
   return normalizeModelIdentifier(expected) === normalizeModelIdentifier(actual);
 }
 
+function providersMatch(expected: string, actual: string): boolean {
+  return expected.trim().toLowerCase() === actual.trim().toLowerCase();
+}
+
 /**
  * Safely terminate a child process tree across POSIX (`-pid` process group)
  * and Windows (`taskkill /t /f`), falling back to direct `child.kill()`.
@@ -426,6 +430,7 @@ export function parseClaudeHeadlessJsonOutput(
   stdout: string,
   expectedModel: string | undefined,
   latencyMs: number,
+  expectedProvider?: string,
 ): ParsedClaudeHeadlessOutput {
   const obj = extractResultObjectFromStdout(stdout);
   if (!obj) {
@@ -454,9 +459,14 @@ export function parseClaudeHeadlessJsonOutput(
       reportedModel = firstModelKey;
       if (isRecord(firstModelVal)) {
         reportedProvider = asNonEmptyString(firstModelVal.provider);
-        // If multiple models appear, prefer one matching expectedModel if present.
+        // If multiple models appear, prefer one matching expectedModel (and expectedProvider if given).
         if (expectedModel && entries.length > 1) {
-          const matched = entries.find(([k]) => modelsMatch(expectedModel, k));
+          const matched = entries.find(([k, v]) => {
+            if (!modelsMatch(expectedModel, k)) return false;
+            if (!expectedProvider || !isRecord(v)) return true;
+            const p = asNonEmptyString(v.provider);
+            return !p || providersMatch(expectedProvider, p);
+          });
           if (matched) {
             reportedModel = matched[0];
             if (isRecord(matched[1])) {
@@ -525,20 +535,40 @@ export function parseClaudeHeadlessJsonOutput(
     );
   }
 
-  // Active-model fidelity check: NEVER silently accept a switched model.
-  if (expectedModel && reportedModel && !modelsMatch(expectedModel, reportedModel)) {
+  // Active-model & active-provider fidelity check: NEVER silently accept a switched model or provider.
+  const modelMismatch = Boolean(
+    expectedModel && reportedModel && !modelsMatch(expectedModel, reportedModel),
+  );
+  const providerMismatch = Boolean(
+    expectedProvider && reportedProvider && !providersMatch(expectedProvider, reportedProvider),
+  );
+  if (modelMismatch || providerMismatch) {
+    const mismatchParts: string[] = [];
+    if (modelMismatch) {
+      mismatchParts.push(`expected model ${expectedModel}, branch ran ${reportedModel}`);
+    }
+    if (providerMismatch) {
+      mismatchParts.push(`expected provider ${expectedProvider}, branch ran ${reportedProvider}`);
+    }
+    const detail = mismatchParts.join("; ");
+    const errorPrefix =
+      modelMismatch && providerMismatch
+        ? "Active model/provider mismatch"
+        : modelMismatch
+          ? "Active model mismatch"
+          : "Active provider mismatch";
     return {
       rawText: null,
       toolCallBlocked: false,
-      model: reportedModel,
+      ...(reportedModel ? { model: reportedModel } : {}),
       ...(reportedProvider ? { provider: reportedProvider } : {}),
       ...(responseId ? { responseId } : {}),
       cacheMetrics: {
         ...cacheMetrics,
         prefixConsistent: false,
-        reason: `Model mismatch: expected ${expectedModel}, branch ran ${reportedModel}.`,
+        reason: `${errorPrefix}: ${detail}.`,
       },
-      error: `Active model mismatch: parent session uses ${expectedModel}, but fork ran ${reportedModel}.`,
+      error: `${errorPrefix}: ${detail}.`,
     };
   }
 
@@ -1038,7 +1068,8 @@ export class ClaudeAdapter implements AgentAdapter {
         rawText: null,
         toolCallBlocked: false,
         stale: false,
-        ...(request.session.model ? { model: request.session.model } : {}),
+        ...(request.session.model ? { configuredModel: request.session.model } : {}),
+        ...(request.session.provider ? { configuredProvider: request.session.provider } : {}),
         cacheMetrics: makeUnverifiedCacheMetrics(
           Date.now() - startedAt,
           constraintProof.reason,
@@ -1125,7 +1156,12 @@ export class ClaudeAdapter implements AgentAdapter {
       }
     }
 
-    const parsed = parseClaudeHeadlessJsonOutput(runResult.stdout, request.session.model, latencyMs);
+    const parsed = parseClaudeHeadlessJsonOutput(
+      runResult.stdout,
+      request.session.model,
+      latencyMs,
+      request.session.provider,
+    );
 
     // If CLI exited non-zero and we didn't get a structured error message, include stderr.
     if (runResult.exitCode !== 0 && !parsed.rawText) {

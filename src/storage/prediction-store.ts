@@ -450,16 +450,22 @@ export class PredictionStore {
     agent: AgentId,
     sessionId: string,
     turnTimestamp?: string,
-    options: { clockSkewGraceMs?: number } = {},
+    options: { clockSkewGraceMs?: number; projectKey?: string } = {},
   ): PredictionRecord | null {
     const where: string[] = [
       "p.agent = ?",
       "p.session_id = ?",
       "p.stale = 0",
       "p.delivery_status != 'v2_injected'",
+      "NOT (p.decision = 'SUGGEST' AND p.delivery_status = 'abstained')",
       "NOT EXISTS (SELECT 1 FROM calibration_records c WHERE c.prediction_id = p.id)",
     ];
     const params: Array<string | number> = [agent, sessionId];
+
+    if (options.projectKey) {
+      where.push("p.project_key = ?");
+      params.push(options.projectKey);
+    }
 
     if (turnTimestamp) {
       const graceMs = Math.max(
@@ -501,6 +507,7 @@ export class PredictionStore {
     const where: string[] = [
       "p.stale = 0",
       "p.delivery_status != 'v2_injected'",
+      "NOT (p.decision = 'SUGGEST' AND p.delivery_status = 'abstained')",
       "p.created_at <= ?",
       "NOT EXISTS (SELECT 1 FROM calibration_records c WHERE c.prediction_id = p.id)",
     ];
@@ -797,6 +804,7 @@ export class PredictionStore {
     const observedHumanRequired = observedAll.filter((c) => c.predictedDecision === "HUMAN_REQUIRED");
 
     let verbatimCount = 0;
+    let adoptedCount = 0;
     let editDistanceSum = 0;
     let editDistanceCount = 0;
     let substantiveCount = 0;
@@ -809,7 +817,12 @@ export class PredictionStore {
     >();
 
     for (const c of observedSuggested) {
-      if (c.classification === "adopted_verbatim") verbatimCount++;
+      if (c.classification === "adopted_verbatim") {
+        verbatimCount++;
+        adoptedCount++;
+      } else if (c.classification === "adopted_edited" && c.substantiveAgreement !== false) {
+        adoptedCount++;
+      }
       if (typeof c.editDistance === "number" && Number.isFinite(c.editDistance)) {
         editDistanceSum += c.editDistance;
         editDistanceCount++;
@@ -855,6 +868,7 @@ export class PredictionStore {
       observedAbstainedCount: observedAbstained.length,
       observedHumanRequiredCount: observedHumanRequired.length,
       verbatimAdoptionRate: denom > 0 ? verbatimCount / denom : 0,
+      adoptionRate: denom > 0 ? adoptedCount / denom : 0,
       avgEditDistance: editDistanceCount > 0 ? editDistanceSum / editDistanceCount : 0,
       substantiveAgreementRate: denom > 0 ? substantiveCount / denom : 0,
       unnecessaryContinuationRate: denom > 0 ? unnecessaryCount / denom : 0,
@@ -1913,9 +1927,14 @@ export class PredictionStore {
     const extraCostUsd =
       typeof entry.extraCostUsd === "number" &&
       Number.isFinite(entry.extraCostUsd) &&
-      entry.extraCostUsd > 0
+      entry.extraCostUsd >= 0
         ? entry.extraCostUsd
-        : 0;
+        : estimateConservativeUsageCostUsd({
+            inputTokens,
+            cachedInputTokens,
+            cacheCreationInputTokens,
+            outputTokens,
+          });
     if (totalTokens === 0 && extraCostUsd === 0) {
       return;
     }
@@ -1976,4 +1995,35 @@ export class PredictionStore {
       invocationCount: Number(row?.invocation_count ?? 0),
     };
   }
+}
+
+/**
+ * Conservative USD cost rates per token when a host/provider omits `extraCostUsd`.
+ * Prevents silent dollar-budget bypass on hosts that only report token counters.
+ */
+export const CONSERVATIVE_COST_USD_PER_TOKEN = {
+  input: 3.0 / 1_000_000,
+  cacheCreation: 3.75 / 1_000_000,
+  cachedInput: 0.3 / 1_000_000,
+  output: 15.0 / 1_000_000,
+} as const;
+
+export function estimateConservativeUsageCostUsd(tokens: {
+  inputTokens?: number | null;
+  cachedInputTokens?: number | null;
+  cacheCreationInputTokens?: number | null;
+  outputTokens?: number | null;
+}): number {
+  const clean = (v: number | null | undefined): number =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+  const input = clean(tokens.inputTokens);
+  const cached = clean(tokens.cachedInputTokens);
+  const cacheCreate = clean(tokens.cacheCreationInputTokens);
+  const output = clean(tokens.outputTokens);
+  const raw =
+    input * CONSERVATIVE_COST_USD_PER_TOKEN.input +
+    cacheCreate * CONSERVATIVE_COST_USD_PER_TOKEN.cacheCreation +
+    cached * CONSERVATIVE_COST_USD_PER_TOKEN.cachedInput +
+    output * CONSERVATIVE_COST_USD_PER_TOKEN.output;
+  return Number(raw.toFixed(8));
 }

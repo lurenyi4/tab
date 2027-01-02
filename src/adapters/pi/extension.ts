@@ -761,8 +761,8 @@ export async function runPiInProcessBranchPrediction(
       rawText: null,
       toolCallBlocked: false,
       stale: true,
-      model: model.id,
-      provider: model.provider,
+      configuredModel: model.id,
+      configuredProvider: model.provider,
       cacheMetrics: buildPiCacheMetrics(
         undefined,
         Math.round(performance.now() - started),
@@ -841,8 +841,12 @@ export async function runPiInProcessBranchPrediction(
         rawText: null,
         toolCallBlocked: false,
         stale: true,
-        model: assistantMsg.responseModel ?? assistantMsg.model ?? model.id,
-        provider: assistantMsg.provider ?? model.provider,
+        ...(assistantMsg.responseModel ?? assistantMsg.model
+          ? { model: assistantMsg.responseModel ?? assistantMsg.model }
+          : {}),
+        ...(assistantMsg.provider ? { provider: assistantMsg.provider } : {}),
+        configuredModel: model.id,
+        configuredProvider: model.provider,
         responseId: assistantMsg.responseId,
         cacheMetrics: buildPiCacheMetrics(
           assistantMsg.usage,
@@ -878,8 +882,10 @@ export async function runPiInProcessBranchPrediction(
         rawText: null,
         toolCallBlocked: false,
         stale: false,
-        model: reportedModel ?? model.id,
-        provider: reportedProvider ?? model.provider,
+        ...(reportedModel ? { model: reportedModel } : {}),
+        ...(reportedProvider ? { provider: reportedProvider } : {}),
+        configuredModel: model.id,
+        configuredProvider: model.provider,
         responseId: assistantMsg.responseId,
         cacheMetrics: buildPiCacheMetrics(
           assistantMsg.usage,
@@ -906,8 +912,12 @@ export async function runPiInProcessBranchPrediction(
         rawText: null,
         toolCallBlocked: true,
         stale: false,
-        model: assistantMsg.responseModel ?? assistantMsg.model ?? model.id,
-        provider: assistantMsg.provider ?? model.provider,
+        ...(assistantMsg.responseModel ?? assistantMsg.model
+          ? { model: assistantMsg.responseModel ?? assistantMsg.model }
+          : {}),
+        ...(assistantMsg.provider ? { provider: assistantMsg.provider } : {}),
+        configuredModel: model.id,
+        configuredProvider: model.provider,
         responseId: assistantMsg.responseId,
         cacheMetrics: buildPiCacheMetrics(
           assistantMsg.usage,
@@ -1012,27 +1022,119 @@ export async function runPiInProcessBranchPrediction(
 // Loadable Pi Extension Factory (default export for `tab-intent/pi-extension`)
 // ---------------------------------------------------------------------------
 
-/** Extract the most recent real `role: "user"` text from Pi session messages (ignoring `custom` V2 messages). */
-export function extractLatestRealUserText(messages: readonly PiAgentMessage[] | null): string | null {
+export interface PiLatestRealUserMessage {
+  text: string;
+  messageIndex: number;
+  sourceMessageId: string;
+}
+
+export interface PiExtractedToolOutcome {
+  tool: string;
+  status: "passed" | "failed" | "partial" | "timeout" | "skipped" | "unknown";
+  detail?: string;
+}
+
+/**
+ * Extract the most recent real `role: "user"` message along with a stable
+ * message index and identifier (ignoring `custom` / `custom_message` V2 turns).
+ */
+export function extractLatestRealUserMessage(
+  messages: readonly PiAgentMessage[] | null,
+): PiLatestRealUserMessage | null {
   if (!messages) return null;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (!msg || msg.role !== "user") continue;
-    if (typeof msg.content === "string") {
-      const trimmed = msg.content.trim();
-      if (trimmed.length > 0) return trimmed;
-      continue;
+    if (!msg) continue;
+    // If a trailing V2 auto-injected custom turn (`tab-intent-v2`) is encountered
+    // before any real `role: "user"` message, stop immediately and return null so
+    // index shifts or cwd switches on auto-continued leaves never re-ingest an older
+    // human prompt and reset V2 guards.
+    if (msg.role === "custom" && msg.customType === "tab-intent-v2") {
+      return null;
     }
-    if (Array.isArray(msg.content)) {
-      const text = msg.content
+    if (msg.role !== "user") continue;
+    let text = "";
+    if (typeof msg.content === "string") {
+      text = msg.content.trim();
+    } else if (Array.isArray(msg.content)) {
+      text = msg.content
         .filter((b): b is PiTextContent => b.type === "text" && typeof b.text === "string")
         .map((b) => b.text)
         .join("")
         .trim();
-      if (text.length > 0) return text;
+    }
+    if (text.length > 0) {
+      const tsPart = Number.isFinite(msg.timestamp) ? String(msg.timestamp) : "no-ts";
+      return {
+        text,
+        messageIndex: i,
+        sourceMessageId: `pi-user:${i}:${tsPart}`,
+      };
     }
   }
   return null;
+}
+
+/** Extract the most recent real `role: "user"` text from Pi session messages (ignoring `custom` V2 messages). */
+export function extractLatestRealUserText(messages: readonly PiAgentMessage[] | null): string | null {
+  return extractLatestRealUserMessage(messages)?.text ?? null;
+}
+
+/**
+ * Extract structured tool outcomes from Pi `toolResult` / `bashExecution` messages
+ * since the most recent user/custom prompt turn.
+ */
+export function extractPiToolOutcomes(
+  messages: readonly PiAgentMessage[] | null,
+): PiExtractedToolOutcome[] {
+  if (!messages || messages.length === 0) return [];
+  let startIndex = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const role = messages[i]?.role;
+    if (role === "user" || role === "custom") {
+      startIndex = i + 1;
+      break;
+    }
+  }
+  const outcomes: PiExtractedToolOutcome[] = [];
+  for (let i = startIndex; i < messages.length; i++) {
+    const msg = messages[i];
+    if (!msg) continue;
+    if (msg.role === "toolResult") {
+      const text = Array.isArray(msg.content)
+        ? msg.content
+            .filter((b): b is PiTextContent => b.type === "text" && typeof b.text === "string")
+            .map((b) => b.text)
+            .join(" ")
+            .trim()
+        : "";
+      let status: PiExtractedToolOutcome["status"] = msg.isError ? "failed" : "passed";
+      if (/\btimed?\s*out\b|超时/i.test(text)) {
+        status = "timeout";
+      } else if (/\bpartial(?:ly)?\b|interrupted|部分/i.test(text)) {
+        status = "partial";
+      }
+      outcomes.push({
+        tool: msg.toolName || "tool",
+        status,
+        ...(text ? { detail: text.slice(0, 140) } : {}),
+      });
+    } else if (msg.role === "bashExecution") {
+      const status: PiExtractedToolOutcome["status"] = msg.cancelled
+        ? "partial"
+        : msg.exitCode === 0
+          ? "passed"
+          : msg.exitCode !== undefined
+            ? "failed"
+            : "unknown";
+      outcomes.push({
+        tool: "bash",
+        status,
+        ...(msg.command ? { detail: msg.command.slice(0, 140) } : {}),
+      });
+    }
+  }
+  return outcomes;
 }
 
 interface DefaultPiTabRuntime {
@@ -1368,6 +1470,16 @@ export default function tabPiExtension(
       setLatestSuggestion,
     };
 
+    const envForPreCheck = runtimeDeps.env ?? process.env;
+    let configExistedBeforeGate = false;
+    try {
+      const { existsSync } = await import("node:fs");
+      const { resolveTabPaths } = await import("../../core/index.ts");
+      configExistedBeforeGate = existsSync(resolveTabPaths(undefined, envForPreCheck).configPath);
+    } catch {
+      configExistedBeforeGate = false;
+    }
+
     try {
       const decision = await activeV2Gate(rawEvent, ctx, handle);
       if (mutationController.signal.aborted) {
@@ -1424,6 +1536,8 @@ export default function tabPiExtension(
           if (disarmCheck.disarmed) {
             return await cancelWithRollback("scope_disarmed");
           }
+        } else if (!runtimeDeps.v2Gate || configExistedBeforeGate) {
+          return await cancelWithRollback("v2_disabled");
         }
       } catch {
         return await cancelWithRollback("config_validation_error");
@@ -1486,16 +1600,16 @@ export default function tabPiExtension(
     const snapshotMessages = capturedContextMessages
       ? structuredClone(capturedContextMessages)
       : null;
-    let lastUserInput = extractLatestRealUserText(snapshotMessages);
-    if (lastUserInput === null) {
+    let effectiveMessages: readonly PiAgentMessage[] | null = snapshotMessages;
+    if (effectiveMessages === null || effectiveMessages.length === 0) {
       try {
-        lastUserInput = extractLatestRealUserText(
-          ctx.sessionManager.buildSessionProjection().messages,
-        );
+        effectiveMessages = ctx.sessionManager.buildSessionProjection().messages;
       } catch {
-        lastUserInput = null;
+        effectiveMessages = snapshotMessages;
       }
     }
+    const latestUserMessage = extractLatestRealUserMessage(effectiveMessages);
+    const toolOutcomes = extractPiToolOutcomes(effectiveMessages);
     const contextWindow = extractPiContextWindow(ctx.model, lastAssistantMessage);
 
     const stopEvent: StopEventContext = {
@@ -1510,7 +1624,10 @@ export default function tabPiExtension(
       lastAssistantMessage: lastAssistantMessage
         ? extractPiAssistantText(lastAssistantMessage) || null
         : null,
-      lastUserInput,
+      lastUserInput: latestUserMessage?.text ?? null,
+      lastUserMessageId: latestUserMessage?.sourceMessageId ?? null,
+      ...(latestUserMessage ? { lastUserMessageIndex: latestUserMessage.messageIndex } : {}),
+      ...(toolOutcomes.length > 0 ? { toolOutcomes } : {}),
       stopHookActive: false,
       isSubagent: false,
       hasBackgroundWork: false,

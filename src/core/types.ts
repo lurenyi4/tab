@@ -129,6 +129,8 @@ export interface PredictionResult {
   /** Active provider actually executed on the forked branch, if reported. */
   provider?: string;
   cacheMetrics: CacheMetrics;
+  /** Optional parser/validator warnings (e.g., defaulted missing/unknown kind). */
+  parseWarnings?: string[];
   /** Optional bounded, redacted raw text from the model for debugging. */
   rawResponse?: string;
 }
@@ -343,6 +345,8 @@ export interface EvaluationMetrics {
   observedHumanRequiredCount?: number;
   /** Metric 1: Fraction of observed SUGGEST predictions adopted verbatim. */
   verbatimAdoptionRate: number;
+  /** Fraction of observed SUGGEST predictions actually adopted (verbatim or verified edited). */
+  adoptionRate?: number;
   /** Metric 2: Mean normalized edit distance (0..1) across observed SUGGEST predictions. */
   avgEditDistance: number;
   /** Metric 3: Fraction of observed SUGGEST predictions with substantive intent agreement. */

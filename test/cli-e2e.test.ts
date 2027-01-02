@@ -146,7 +146,7 @@ function makeTestClipboard(): { manager: ClipboardManager; written: string[] } {
     })(),
   };
   return {
-    manager: new ClipboardManager({ deps, config: { mode: "guard", allowRemoteSsh: false, osc52: false } }),
+    manager: new ClipboardManager({ deps, config: { mode: "always", allowRemoteSsh: false, osc52: false } }),
     written,
   };
 }

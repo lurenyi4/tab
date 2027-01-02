@@ -594,6 +594,9 @@ describe("P1 fixes: replay preference revisions, repeated hook prompts, Pi clipb
           deps: mockDeps,
           db,
         });
+        // Establish initial tab clipboard ownership so guard mode permits subsequent writes
+        await clipboard.writeManual("seed-ownership");
+        writes.length = 0;
         const mockAdapter = makeMockAdapter({
           cwd: dir,
           getRawText: () =>
