@@ -64,6 +64,16 @@ export interface StopEventContext {
   lastAssistantMessage?: string | null;
   /** Latest user input if supplied directly by the host. */
   lastUserInput?: string | null;
+  /** Stable host-native identifier for `lastUserInput` (prevents re-registering old human input across auto-continued leaves). */
+  lastUserMessageId?: string | null;
+  /** Stable host-native message index for `lastUserInput` when available. */
+  lastUserMessageIndex?: number;
+  /** Structured tool outcomes from the prior turn when exposed by the host. */
+  toolOutcomes?: ReadonlyArray<{
+    tool: string;
+    status: "passed" | "failed" | "partial" | "timeout" | "skipped" | "unknown";
+    detail?: string;
+  }>;
   /** True when the host indicates this stop came from a prior Stop-hook continuation. */
   stopHookActive: boolean;
   /** True when fired inside a subagent/sidechain rather than the root conversation thread. */

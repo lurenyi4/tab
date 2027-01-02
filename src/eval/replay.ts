@@ -305,11 +305,12 @@ export function extractReplaySamplesFromHistory(
     if (page.length < REPLAY_HISTORY_PAGE_SIZE) break;
   }
 
-  // Group by `(agent, sessionId)` and sort chronologically
+  // Group by `(agent, sessionId, projectKey)` and sort chronologically so cross-project
+  // cwd switches within the same host session never mix prior turns across projects.
   const bySession = new Map<string, StoredMessage[]>();
   for (const msg of rawMessages) {
     if (options.agent && msg.agent !== options.agent) continue;
-    const key = `${msg.agent}\0${msg.sessionId}`;
+    const key = `${msg.agent}\0${msg.sessionId}\0${msg.projectKey}`;
     const list = bySession.get(key) ?? [];
     list.push(msg);
     bySession.set(key, list);
@@ -378,6 +379,8 @@ export function extractReplaySamplesFromHistory(
         text: pm.text,
         provenance: pm.provenance,
         timestamp: pm.timestamp,
+        projectKey: pm.projectKey,
+        projectRoot: pm.projectRoot,
       });
     }
     samples.push({

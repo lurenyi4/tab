@@ -52,9 +52,10 @@ import {
 } from "../adapters/types.ts";
 import type { AdapterRegistry } from "../adapters/registry.ts";
 import {
-  extractLatestRealUserText,
+  extractLatestRealUserMessage,
   extractPiAssistantText,
   extractPiContextWindow,
+  extractPiToolOutcomes,
   type PiAgentBeforeSettleEvent,
   type PiExtensionContext,
   type PiLivePredictionHandle,
@@ -78,6 +79,7 @@ import {
 import {
   V2GovernanceGate,
   buildSessionGateKey,
+  type ToolOutcomeSummary,
   type V1ReliabilityOverride,
   type V2GateDecision,
   type V2StatePersistence,
@@ -126,6 +128,12 @@ export interface PredictSessionOptions {
   lastAssistantMessage?: string | null;
   /** Latest user input supplied directly by host hook. */
   lastUserInput?: string | null;
+  /** Stable host-native identifier for `lastUserInput`. */
+  lastUserMessageId?: string | null;
+  /** Stable host-native message index for `lastUserInput`. */
+  lastUserMessageIndex?: number;
+  /** Structured tool outcomes from the prior turn when exposed by the host. */
+  toolOutcomes?: readonly ToolOutcomeSummary[];
   /** Pre-known session fingerprint from host event. */
   sessionFingerprint?: string;
   /** Context window occupancy from host (used by dialogue scaling & V2 budget floor). */
@@ -343,6 +351,53 @@ function buildSearchQueryFromContext(
   return parts.join(" ").slice(0, 400).trim();
 }
 
+/**
+ * Deterministically extract structured `ToolOutcomeSummary[]` from the latest
+ * assistant turn's `toolSummaries` so `V2GovernanceGate` can detect contradictory,
+ * partial, or timed-out tool executions without extra LLM calls.
+ */
+function extractToolOutcomesFromVisibleTurns(
+  visibleTurns: readonly VisibleTurn[],
+): ToolOutcomeSummary[] {
+  let latestAssistant: VisibleTurn | null = null;
+  for (let i = visibleTurns.length - 1; i >= 0; i--) {
+    const turn = visibleTurns[i];
+    if (turn?.role === "assistant") {
+      latestAssistant = turn;
+      break;
+    }
+  }
+  const summaries = latestAssistant?.toolSummaries;
+  if (!summaries || summaries.length === 0) return [];
+
+  const outcomes: ToolOutcomeSummary[] = [];
+  for (const raw of summaries) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const toolName = trimmed.split(/\s+/)[0] ?? "tool";
+    let status: ToolOutcomeSummary["status"] | null = null;
+    if (/\b(?:timed?\s*out|timeout)\b|超时/i.test(trimmed)) {
+      status = "timeout";
+    } else if (/\b(?:partial(?:ly)?|interrupted)\b|部分/i.test(trimmed)) {
+      status = "partial";
+    } else if (/\b(?:skipped)\b|跳过/i.test(trimmed)) {
+      status = "skipped";
+    } else if (/\b(?:failed|error|exit\s+code\s+[1-9]\d*)\b|失败|报错/i.test(trimmed)) {
+      status = "failed";
+    } else if (/\b(?:passed|succeeded|ok|exit\s+code\s+0)\b|通过/i.test(trimmed)) {
+      status = "passed";
+    }
+    if (status) {
+      outcomes.push({
+        tool: toolName,
+        status,
+        detail: trimmed.slice(0, 140),
+      });
+    }
+  }
+  return outcomes;
+}
+
 export class TabOrchestrator {
   readonly registry: AdapterRegistry;
   readonly db: TabDatabase;
@@ -356,6 +411,7 @@ export class TabOrchestrator {
 
   private config: TabConfig;
   private inMemoryConfigDiskHash: string | null = null;
+  private hadDiskConfig: boolean;
   private readonly env: NodeJS.ProcessEnv;
   private readonly now: () => Date;
   private readonly activeSlots = new Map<string, SessionSlot>();
@@ -368,6 +424,7 @@ export class TabOrchestrator {
     this.env = options.env ?? process.env;
     this.paths = options.paths ?? resolveTabPaths(undefined, this.env);
     this.config = options.config ?? createDefaultConfig();
+    this.hadDiskConfig = !options.config || existsSync(this.paths.configPath);
     this.now = options.now ?? (() => new Date());
 
     this.historyStore = options.historyStore ?? new HistoryStore(this.db);
@@ -406,12 +463,25 @@ export class TabOrchestrator {
     this.config = config;
     this.clipboard.updateConfig(config.clipboard);
     try {
-      this.inMemoryConfigDiskHash = existsSync(this.paths.configPath)
-        ? sha256(readFileSync(this.paths.configPath, "utf8"))
-        : null;
+      if (existsSync(this.paths.configPath)) {
+        this.hadDiskConfig = true;
+        this.inMemoryConfigDiskHash = sha256(readFileSync(this.paths.configPath, "utf8"));
+      } else {
+        this.inMemoryConfigDiskHash = null;
+      }
     } catch {
       this.inMemoryConfigDiskHash = null;
     }
+  }
+
+  /**
+   * Returns true when V2 pre-commit / commit-boundary checks must require
+   * `paths.configPath` to exist on disk (failing closed if deleted).
+   * Purely in-memory orchestrators constructed with an explicit `config` and
+   * no on-disk `config.json` return false.
+   */
+  requiresDiskConfigForV2(): boolean {
+    return this.hadDiskConfig;
   }
 
   /**
@@ -491,6 +561,9 @@ export class TabOrchestrator {
       stopHookActive: event.stopHookActive,
       hasBackgroundWork: event.hasBackgroundWork,
       isSubagent: event.isSubagent,
+      lastUserMessageId: event.lastUserMessageId,
+      lastUserMessageIndex: event.lastUserMessageIndex,
+      toolOutcomes: event.toolOutcomes,
     });
   }
 
@@ -642,6 +715,7 @@ export class TabOrchestrator {
             this.historyStore
               .listSessionMessages(session.agent, session.sessionId, {
                 limit: Math.max(this.config.prediction.visibleTurnsLimit * 2, 32),
+                projectKey: session.projectKey,
               })
               .map((msg) => ({
                 turnIndex: msg.messageIndex,
@@ -743,11 +817,6 @@ export class TabOrchestrator {
             latestUserTurn.provenance !== "ai_auto_injected" &&
             isHumanAuthoredProvenance(latestUserTurn.provenance)
           ) {
-            const pendingPred = this.predictionStore.findPendingPredictionForNextTurn(
-              session.agent,
-              session.sessionId,
-              latestUserTurn.timestamp,
-            );
             const msgIndex = latestUserTurn.messageIndex ?? latestUserTurn.turnIndex;
             const sourceMessageId =
               latestUserTurn.recordId ??
@@ -758,6 +827,12 @@ export class TabOrchestrator {
             const latestUserProjectRoot = latestUserTurn.projectUnattributed
               ? ""
               : (latestUserTurn.projectRoot ?? latestUserTurn.cwd ?? session.projectRoot);
+            const pendingPred = this.predictionStore.findPendingPredictionForNextTurn(
+              session.agent,
+              session.sessionId,
+              latestUserTurn.timestamp,
+              { projectKey: latestUserProjectKey },
+            );
 
             if (pendingPred) {
               calibrationOutcome = this.calibrator.observeNextUserTurn({
@@ -844,25 +919,41 @@ export class TabOrchestrator {
         // Handle hosts that supply lastUserInput directly without a flushed transcript file.
         if (!isV2InjectedText(options.lastUserInput)) {
           const trimmedInput = options.lastUserInput.trim();
-          const activeHumanPause = this.v2Gate.getHumanRequiredPause(slotKey);
-          const latestSessionUserMsg = activeHumanPause
-            ? this.historyStore.getLatestSessionUserMessage(session.agent, session.sessionId)
-            : null;
-          const isStalePausedRepeat =
-            Boolean(activeHumanPause) &&
-            latestSessionUserMsg !== null &&
-            latestSessionUserMsg.text.trim() === trimmedInput;
+          const explicitMessageId = options.lastUserMessageId?.trim() || null;
+          const latestSessionUserMsg = this.historyStore.getLatestSessionUserMessage(
+            session.agent,
+            session.sessionId,
+            session.projectKey,
+          );
+          const turnDiscriminator = session.turnId?.trim()
+            ? `turn:${session.turnId.trim()}`
+            : fingerprintBefore || options.lastAssistantMessage?.trim()
+              ? `fp:${sha256(`${fingerprintBefore ?? ""}\0${options.lastAssistantMessage?.trim() ?? ""}`).slice(0, 16)}`
+              : `seq:${predictionSequence}`;
+          const sourceMessageId =
+            explicitMessageId ??
+            `hook-user:${turnDiscriminator}:${sha256(trimmedInput).slice(0, 16)}`;
 
-          if (!isStalePausedRepeat) {
-            const turnDiscriminator = session.turnId?.trim()
-              ? `turn:${session.turnId.trim()}`
-              : fingerprintBefore || options.lastAssistantMessage?.trim()
-                ? `fp:${sha256(`${fingerprintBefore ?? ""}\0${options.lastAssistantMessage?.trim() ?? ""}`).slice(0, 16)}`
-                : `seq:${predictionSequence}`;
-            const sourceMessageId = `hook-user:${turnDiscriminator}:${sha256(trimmedInput).slice(0, 16)}`;
+          // Unconditionally query the latest stored user message so re-reporting an old
+          // human prompt across auto-continued leaves (e.g., Pi without a session file)
+          // never resets V2 3-turn/repeat/stall guards, while preserving webhook retry
+          // idempotency and genuine repeated human prompts on fresh non-auto turns.
+          const activeHumanPause = this.v2Gate.getHumanRequiredPause(slotKey);
+          const consecutiveAutoTurns = this.v2Gate.getConsecutiveAutoTurns(slotKey);
+          const isDuplicateUserTurn =
+            latestSessionUserMsg !== null &&
+            (explicitMessageId !== null
+              ? latestSessionUserMsg.sourceMessageId === explicitMessageId
+              : latestSessionUserMsg.text.trim() === trimmedInput &&
+                (Boolean(activeHumanPause) || consecutiveAutoTurns > 0));
+
+          if (!isDuplicateUserTurn) {
+            const msgIndex = options.lastUserMessageIndex ?? visibleTurns.length;
             const pendingPred = this.predictionStore.findPendingPredictionForNextTurn(
               session.agent,
               session.sessionId,
+              undefined,
+              { projectKey: session.projectKey },
             );
             if (pendingPred) {
               calibrationOutcome = this.calibrator.observeNextUserTurn({
@@ -871,7 +962,7 @@ export class TabOrchestrator {
                 projectKey: session.projectKey,
                 projectRoot: session.projectRoot,
                 sourceMessageId,
-                messageIndex: visibleTurns.length,
+                messageIndex: msgIndex,
                 text: trimmedInput,
                 timestamp: this.now().toISOString(),
               });
@@ -889,7 +980,7 @@ export class TabOrchestrator {
                 projectKey: session.projectKey,
                 projectRoot: session.projectRoot,
                 sourceMessageId,
-                messageIndex: visibleTurns.length,
+                messageIndex: msgIndex,
                 role: "user",
                 text: trimmedInput,
                 provenance: "human_direct",
@@ -995,14 +1086,19 @@ export class TabOrchestrator {
         : null;
 
       // 4. Build KV-Cache-friendly Form A suffix
-      // Pass `visibleTurns` directly so native-fork branches apply COMPACT_NATIVE_BRANCH_DIALOGUE_TOKENS (768).
+      // Filter visibleTurns to the active project so cross-project cwd switches within the
+      // same host session never leak another project's dialogue into the prediction suffix.
+      const sameProjectVisibleTurns = visibleTurns.filter(
+        (t) => !t.projectKey || t.projectKey === session.projectKey,
+      );
+      // Pass `sameProjectVisibleTurns` directly so native-fork branches apply COMPACT_NATIVE_BRANCH_DIALOGUE_TOKENS (768).
       const suffix = buildPredictionSuffix({
         soulPack: soulPackResult.text || null,
         soulMaxTokens: this.config.prediction.soulMaxTokens,
         projectPreferences,
         projectHistorySnippets,
         projectKey: session.projectKey,
-        visibleTurns,
+        visibleTurns: sameProjectVisibleTurns,
         visibleTurnsLimit: this.config.prediction.visibleTurnsLimit,
         remainingContextTokens,
         nativeBranchHasFullContext:
@@ -1138,8 +1234,8 @@ export class TabOrchestrator {
             : "Discarded stale prediction: superseded or aborted mid-flight.",
           humanRequiredReason: null,
           safetyGateTriggered: null,
-          model: staleParsed.model ?? session.model,
-          provider: staleParsed.provider ?? session.provider,
+          model: staleParsed.model,
+          provider: staleParsed.provider,
           cacheMetrics: effectiveCacheMetrics,
           stale: true,
           deliveryStatus: "stale",
@@ -1242,6 +1338,7 @@ export class TabOrchestrator {
               detail: "Late-binding V2 pre-commit re-check failed: session slot aborted or superseded.",
             };
           } else if (existsSync(this.paths.configPath)) {
+            this.hadDiskConfig = true;
             let shouldReloadDiskConfig = true;
             if (this.inMemoryConfigDiskHash !== null) {
               try {
@@ -1296,6 +1393,11 @@ export class TabOrchestrator {
                 };
               }
             }
+          } else if (this.requiresDiskConfigForV2()) {
+            preCommitDenial = {
+              reason: "v2_disabled",
+              detail: "Late-binding V2 pre-commit re-check failed: config.json is missing on disk.",
+            };
           }
 
           if (!preCommitDenial && fingerprintBefore !== null) {
@@ -1331,6 +1433,11 @@ export class TabOrchestrator {
                   includeWorkspaceStat: true,
                 })
               : null;
+            const derivedToolOutcomes = extractToolOutcomesFromVisibleTurns(sameProjectVisibleTurns);
+            const combinedToolOutcomes: ToolOutcomeSummary[] = [
+              ...(options.toolOutcomes ?? []),
+              ...derivedToolOutcomes,
+            ];
             v2Decision = this.v2Gate.evaluateInjection({
               config: effectiveV2Config,
               agent: session.agent,
@@ -1352,9 +1459,10 @@ export class TabOrchestrator {
               contextWindow: effectiveContextWindow,
               objectiveProjectState,
               turnStateHash: turnStateHash ?? undefined,
-              visibleTurns,
+              visibleTurns: sameProjectVisibleTurns,
               lastAssistantMessage: options.lastAssistantMessage,
               pendingDialog: options.pendingDialog,
+              ...(combinedToolOutcomes.length > 0 ? { toolOutcomes: combinedToolOutcomes } : {}),
             });
           }
         }
@@ -1525,8 +1633,8 @@ export class TabOrchestrator {
         category: parsed.category,
         humanRequiredReason: effectiveHumanRequiredReason,
         safetyGateTriggered: parsed.safetyGateTriggered ?? null,
-        model: parsed.model ?? session.model,
-        provider: parsed.provider ?? session.provider,
+        model: parsed.model,
+        provider: parsed.provider,
         cacheMetrics: parsed.cacheMetrics,
         stale: deliveryStatus === "stale",
         deliveryStatus,
@@ -1660,6 +1768,49 @@ export class TabOrchestrator {
     if (result.record) {
       result.record.deliveryStatus = nextDeliveryStatus;
       result.record.stale = isMutated;
+
+      // Update/revert the persisted statusline snapshot so canceled continuations
+      // never remain displayed as `v2_injected` / "auto-sent".
+      try {
+        const updatedAt = this.now().toISOString();
+        const rollbackSequence = this.predictionStore.nextPredictionSequence();
+        recordStatuslineSnapshot(this.paths, {
+          predictionId: result.record.id,
+          predictionSequence: rollbackSequence,
+          agent: result.session.agent,
+          sessionId: result.session.sessionId,
+          projectKey: result.session.projectKey,
+          projectRoot: result.session.projectRoot,
+          cwd: result.session.cwd,
+          decision: "ABSTAIN",
+          deliveryStatus: nextDeliveryStatus,
+          suggestion: null,
+          kind: null,
+          confidence: result.record.confidence,
+          model: result.record.model,
+          provider: result.record.provider,
+          cacheMetrics: {
+            status: result.record.cacheMetrics.status,
+            hitRate: result.record.cacheMetrics.hitRate,
+            inputTokens: result.record.cacheMetrics.inputTokens,
+            cachedInputTokens: result.record.cacheMetrics.cachedInputTokens,
+            cacheCreationInputTokens: result.record.cacheMetrics.cacheCreationInputTokens,
+            outputTokens: result.record.cacheMetrics.outputTokens,
+            latencyMs: result.record.cacheMetrics.latencyMs,
+            prefixConsistent: result.record.cacheMetrics.prefixConsistent,
+          },
+          clipboard: {
+            written: false,
+            status: "skipped_disabled",
+            reason: redactSecrets(`Rolled back uncommitted v2_injected turn (${reason}).`),
+          },
+          stale: isMutated,
+          createdAt: result.record.createdAt,
+          updatedAt,
+        });
+      } catch {
+        // Best-effort statusline revert on rollback
+      }
     }
   }
 
@@ -1806,16 +1957,17 @@ export function createPiRuntimeDeps(
       const cwd = ctx.cwd || ctx.sessionManager.getCwd();
       const identity = deriveProjectIdentity(cwd);
       const contextWindow = extractPiContextWindow(ctx.model, handle.lastAssistantMessage);
-      let lastUserInput = extractLatestRealUserText(handle.capturedContextMessages);
-      if (lastUserInput === null) {
+      let latestUserMessage = extractLatestRealUserMessage(handle.capturedContextMessages);
+      if (latestUserMessage === null) {
         try {
-          lastUserInput = extractLatestRealUserText(
+          latestUserMessage = extractLatestRealUserMessage(
             ctx.sessionManager.buildSessionProjection().messages,
           );
         } catch {
-          lastUserInput = null;
+          latestUserMessage = null;
         }
       }
+      const toolOutcomes = extractPiToolOutcomes(handle.capturedContextMessages);
       const stopEvent: StopEventContext = {
         agent: "pi",
         sessionId: ctx.sessionManager.getSessionId(),
@@ -1828,7 +1980,10 @@ export function createPiRuntimeDeps(
         lastAssistantMessage: handle.lastAssistantMessage
           ? extractPiAssistantText(handle.lastAssistantMessage) || null
           : null,
-        lastUserInput,
+        lastUserInput: latestUserMessage?.text ?? null,
+        lastUserMessageId: latestUserMessage?.sourceMessageId ?? null,
+        ...(latestUserMessage ? { lastUserMessageIndex: latestUserMessage.messageIndex } : {}),
+        ...(toolOutcomes.length > 0 ? { toolOutcomes } : {}),
         stopHookActive: false,
         isSubagent: false,
         hasBackgroundWork: false,
@@ -1849,6 +2004,7 @@ export function createPiRuntimeDeps(
         // Late-binding re-check immediately before returning approval to Pi `agent_before_settle`.
         const cancelPiV2 = (reason: string) => {
           orchestrator.rollbackUncommittedV2Injection(result, reason);
+          void publishPiUiResult(result, stopEvent, handle).catch(() => {});
           return { approved: false, reason, evaluated: true } as const;
         };
         if (handle.mutationController.signal.aborted) {
@@ -1879,6 +2035,8 @@ export function createPiRuntimeDeps(
           } catch {
             return cancelPiV2("config_validation_error");
           }
+        } else if (orchestrator.requiresDiskConfigForV2()) {
+          return cancelPiV2("v2_disabled");
         }
         return {
           approved: true,
@@ -1889,6 +2047,7 @@ export function createPiRuntimeDeps(
               result,
               reason ?? "cancelled_at_pi_commit_boundary",
             );
+            void publishPiUiResult(result, stopEvent, handle).catch(() => {});
           },
         };
       }

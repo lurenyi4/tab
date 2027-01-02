@@ -347,6 +347,8 @@ export async function handleStopHookCommand(
           } catch {
             invalidationReason = "config_validation_error";
           }
+        } else if (!options.orchestrator || orchestrator.requiresDiskConfigForV2()) {
+          invalidationReason = "v2_disabled";
         }
         const expectedFp = result.record?.baseFingerprint ?? stopEvent.sessionFingerprint ?? null;
         if (!invalidationReason && expectedFp) {

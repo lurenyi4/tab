@@ -1002,6 +1002,14 @@ export function isCodexTurnNotYetIdleError(error: unknown): boolean {
   return TURN_NOT_YET_IDLE_PATTERN.test(message);
 }
 
+function normalizeCodexIdentity(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+function codexIdentitiesMatch(expected: string, actual: string): boolean {
+  return normalizeCodexIdentity(expected) === normalizeCodexIdentity(actual);
+}
+
 /**
  * Convert a `thread/sample` call (or thrown RPC error) into the canonical
  * `BranchPredictionResponse`.
@@ -1012,6 +1020,41 @@ export function mapCodexSampleToBranchResponse(
   sessionModel?: string,
   sessionProvider?: string,
 ): BranchPredictionResponse {
+  // Active-model & active-provider fidelity check: fail closed on mismatch.
+  const modelMismatch =
+    Boolean(sessionModel && sample.model && !codexIdentitiesMatch(sessionModel, sample.model));
+  const providerMismatch =
+    Boolean(
+      sessionProvider &&
+        sample.provider &&
+        !codexIdentitiesMatch(sessionProvider, sample.provider),
+    );
+  if (modelMismatch || providerMismatch) {
+    const mismatchParts: string[] = [];
+    if (modelMismatch) {
+      mismatchParts.push(`expected model ${sessionModel}, got ${sample.model}`);
+    }
+    if (providerMismatch) {
+      mismatchParts.push(`expected provider ${sessionProvider}, got ${sample.provider}`);
+    }
+    const reason = `Active model/provider mismatch: ${mismatchParts.join("; ")}.`;
+    return {
+      rawText: null,
+      toolCallBlocked: false,
+      stale: false,
+      ...(sample.model ? { model: sample.model } : {}),
+      ...(sample.provider ? { provider: sample.provider } : {}),
+      ...(sessionModel ? { configuredModel: sessionModel } : {}),
+      ...(sessionProvider ? { configuredProvider: sessionProvider } : {}),
+      responseId: sample.responseId || undefined,
+      cacheMetrics: {
+        ...buildCodexCacheMetrics(sample, latencyMs, reason),
+        prefixConsistent: false,
+      },
+      error: reason,
+    };
+  }
+
   // In `codex-rs/app-server/src/thread_sample.rs`, `SampleInterceptor` returns
   // `text: null` whenever the model emitted a tool call (`FunctionCall`,
   // `CustomToolCall`, `LocalShellCall`, `ToolSearchCall`) or empty non-text output.

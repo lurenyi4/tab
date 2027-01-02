@@ -1609,10 +1609,7 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
   try {
     const predictionStore = new PredictionStore(db);
     const metrics = predictionStore.computeEvaluationMetrics();
-    const observedAdoptionRate = Math.max(
-      metrics.verbatimAdoptionRate,
-      metrics.substantiveAgreementRate,
-    );
+    const observedAdoptionRate = metrics.adoptionRate ?? metrics.verbatimAdoptionRate;
     const persistedScopes = predictionStore.listDisarmedScopes();
     const configScopes = config.v2.disarmedScopes ?? [];
     const effectiveScopeMap = new Map<string, DisarmedScope>();

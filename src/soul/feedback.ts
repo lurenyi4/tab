@@ -456,8 +456,16 @@ export function compareFeedback(input: FeedbackComparisonInput): FeedbackCompari
     };
   }
 
-  // 4. Different phrasing/input — still may achieve substantive decision agreement
-  const substantiveAgreement = hasActionAgreement;
+  // 4. Different phrasing/input — require BOTH action agreement AND either:
+  //    (a) real lexical/target overlap (`diff.similarity >= 0.35 && diff.shared.length >= 2`), or
+  //    (b) cross-script bilingual action agreement (e.g., EN <-> ZH where lexical tokens
+  //        cannot overlap across scripts).
+  //    Same-language unrelated prompts sharing only a coarse action verb (e.g. "fix X" vs "fix Y")
+  //    MUST NOT yield substantiveAgreement.
+  const isCrossScript = CJK_RE.test(predicted) !== CJK_RE.test(actualRaw);
+  const substantiveAgreement =
+    hasActionAgreement &&
+    ((diff.similarity >= 0.35 && diff.shared.length >= 2) || isCrossScript);
   const editInsight = deriveEditInsight(
     predicted,
     actualRaw,

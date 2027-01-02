@@ -388,6 +388,7 @@ export class SoulCalibrator {
       input.agent,
       input.sessionId,
       timestamp,
+      { projectKey: input.projectKey },
     );
 
     let comparison: FeedbackComparisonResult | null = null;
@@ -509,8 +510,14 @@ export class SoulCalibrator {
     agent: AgentId,
     sessionId: string,
     recordedAt = new Date().toISOString(),
+    projectKey?: string,
   ): CalibrationRecord | null {
-    const pending = this.predictionStore.findPendingPredictionForNextTurn(agent, sessionId);
+    const pending = this.predictionStore.findPendingPredictionForNextTurn(
+      agent,
+      sessionId,
+      undefined,
+      projectKey ? { projectKey } : {},
+    );
     if (!pending) return null;
     return this.recordUnobservedForPrediction(pending, recordedAt);
   }

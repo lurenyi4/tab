@@ -726,14 +726,24 @@ export class HistoryStore {
     return rows.map(mapMessageRow);
   }
 
-  /** Return the most recently ingested user message for a specific `(agent, sessionId)`. */
-  getLatestSessionUserMessage(agent: AgentId, sessionId: string): StoredMessage | null {
+  /** Return the most recently ingested user message for a specific `(agent, sessionId[, projectKey])`. */
+  getLatestSessionUserMessage(
+    agent: AgentId,
+    sessionId: string,
+    projectKey?: string,
+  ): StoredMessage | null {
+    const where = ["agent = ?", "session_id = ?", "role = 'user'"];
+    const params: Array<string | number> = [agent, sessionId];
+    if (projectKey) {
+      where.push("project_key = ?");
+      params.push(projectKey);
+    }
     const row = this.db.get<RawMessageRow>(
       `SELECT * FROM messages
-       WHERE agent = ? AND session_id = ? AND role = 'user'
+       WHERE ${where.join(" AND ")}
        ORDER BY id DESC
        LIMIT 1`,
-      [agent, sessionId],
+      params,
     );
     return row ? mapMessageRow(row) : null;
   }
@@ -747,21 +757,28 @@ export class HistoryStore {
     return new Set(rows.map((r) => r.source_message_id));
   }
 
-  /** Retrieve recent stored turns for a session in chronological order. */
+  /** Retrieve recent stored turns for a session in chronological order (optionally scoped to a project). */
   listSessionMessages(
     agent: AgentId,
     sessionId: string,
-    options: { limit?: number } = {},
+    options: { limit?: number; projectKey?: string } = {},
   ): StoredMessage[] {
     const limit = Math.max(1, Math.min(200, options.limit ?? 24));
+    const where = ["agent = ?", "session_id = ?"];
+    const params: Array<string | number> = [agent, sessionId];
+    if (options.projectKey) {
+      where.push("project_key = ?");
+      params.push(options.projectKey);
+    }
+    params.push(limit);
     const rows = this.db.all<RawMessageRow>(
       `SELECT * FROM (
          SELECT * FROM messages
-         WHERE agent = ? AND session_id = ?
+         WHERE ${where.join(" AND ")}
          ORDER BY message_index DESC, id DESC
          LIMIT ?
        ) ORDER BY message_index ASC, id ASC`,
-      [agent, sessionId, limit],
+      params,
     );
     return rows.map(mapMessageRow);
   }

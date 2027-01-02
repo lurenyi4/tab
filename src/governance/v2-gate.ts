@@ -895,10 +895,7 @@ export class V2GovernanceGate {
           );
         }
 
-        const adoptionRate = Math.max(
-          metrics.verbatimAdoptionRate,
-          metrics.substantiveAgreementRate,
-        );
+        const adoptionRate = metrics.adoptionRate ?? metrics.verbatimAdoptionRate;
         if (adoptionRate < v2.minV1AdoptionRate) {
           return deny(
             "v1_adoption_rate_too_low",
@@ -997,6 +994,16 @@ export class V2GovernanceGate {
           "safety_gate_triggered",
           `Deterministic safety gate blocked auto-injection (${safetyGate.patternName}): ${safetyGate.reason}`,
           { safetyGateTriggered: safetyGate.patternName },
+        );
+      }
+
+      if (
+        Array.isArray(pred.parseWarnings) &&
+        pred.parseWarnings.includes("defaulted_missing_or_invalid_kind_to_continue")
+      ) {
+        return deny(
+          "kind_not_auto_injectable",
+          `Suggestion kind was missing or unknown (defaulted to "${pred.kind ?? "null"}"); failing closed for V2 auto-injection.`,
         );
       }
 

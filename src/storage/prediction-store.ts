@@ -450,16 +450,22 @@ export class PredictionStore {
     agent: AgentId,
     sessionId: string,
     turnTimestamp?: string,
-    options: { clockSkewGraceMs?: number } = {},
+    options: { clockSkewGraceMs?: number; projectKey?: string } = {},
   ): PredictionRecord | null {
     const where: string[] = [
       "p.agent = ?",
       "p.session_id = ?",
       "p.stale = 0",
       "p.delivery_status != 'v2_injected'",
+      "NOT (p.decision = 'SUGGEST' AND p.delivery_status = 'abstained')",
       "NOT EXISTS (SELECT 1 FROM calibration_records c WHERE c.prediction_id = p.id)",
     ];
     const params: Array<string | number> = [agent, sessionId];
+
+    if (options.projectKey) {
+      where.push("p.project_key = ?");
+      params.push(options.projectKey);
+    }
 
     if (turnTimestamp) {
       const graceMs = Math.max(
@@ -797,6 +803,7 @@ export class PredictionStore {
     const observedHumanRequired = observedAll.filter((c) => c.predictedDecision === "HUMAN_REQUIRED");
 
     let verbatimCount = 0;
+    let adoptedCount = 0;
     let editDistanceSum = 0;
     let editDistanceCount = 0;
     let substantiveCount = 0;
@@ -809,7 +816,12 @@ export class PredictionStore {
     >();
 
     for (const c of observedSuggested) {
-      if (c.classification === "adopted_verbatim") verbatimCount++;
+      if (c.classification === "adopted_verbatim") {
+        verbatimCount++;
+        adoptedCount++;
+      } else if (c.classification === "adopted_edited" && c.substantiveAgreement !== false) {
+        adoptedCount++;
+      }
       if (typeof c.editDistance === "number" && Number.isFinite(c.editDistance)) {
         editDistanceSum += c.editDistance;
         editDistanceCount++;
@@ -855,6 +867,7 @@ export class PredictionStore {
       observedAbstainedCount: observedAbstained.length,
       observedHumanRequiredCount: observedHumanRequired.length,
       verbatimAdoptionRate: denom > 0 ? verbatimCount / denom : 0,
+      adoptionRate: denom > 0 ? adoptedCount / denom : 0,
       avgEditDistance: editDistanceCount > 0 ? editDistanceSum / editDistanceCount : 0,
       substantiveAgreementRate: denom > 0 ? substantiveCount / denom : 0,
       unnecessaryContinuationRate: denom > 0 ? unnecessaryCount / denom : 0,
