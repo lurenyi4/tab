@@ -56,7 +56,10 @@ export interface CacheTurnObservation {
   prefixTokens?: number | null;
   status?: CacheVerificationStatus;
   interrupted?: boolean;
+  /** Suffix-only stability check from tab runtime (NOT full-prompt invariance; never used to assert EVICTED). */
   prefixConsistent?: boolean | null;
+  /** Explicit full-prompt invariance signal (true only when full prompt including host system/tools/history was verified unchanged). */
+  fullPromptConsistent?: boolean | null;
   fingerprint?: PromptPrefixFingerprint | null;
 }
 
@@ -339,20 +342,40 @@ export function classifyCacheTurn(
     (d) => d.severity === "miss" || d.cause === "FIRST_WRITE" || d.cause === "NO_CACHE_DATA",
   );
 
-  if (
-    prev !== null &&
-    cacheDropped &&
-    !hasInvalidationCause &&
-    (fingerprintConfirmedUnchanged || cur.prefixConsistent === true) &&
-    (effectiveTtl === null || cacheAgeSeconds === null || cacheAgeSeconds <= effectiveTtl)
-  ) {
-    detected.push(
-      makeCauseDetail(
-        "EVICTED",
-        "Prefix remained unchanged within TTL, indicating capacity-based server-side KV-cache eviction.",
-        { cacheAgeSeconds, ttlSeconds: effectiveTtl, prevCachedTokens: prevCached, curCachedTokens: cachedRead },
-      ),
-    );
+  const fullPromptUnchanged =
+    fingerprintConfirmedUnchanged || cur.fullPromptConsistent === true;
+  const isVerifiedLruWithoutTtl =
+    providerSpec.apiStyle === "self_hosted" && effectiveTtl === null;
+  const withinVerifiedTtl =
+    effectiveTtl !== null && cacheAgeSeconds !== null && cacheAgeSeconds <= effectiveTtl;
+
+  if (prev !== null && cacheDropped && !hasInvalidationCause) {
+    if (fullPromptUnchanged && (isVerifiedLruWithoutTtl || withinVerifiedTtl)) {
+      detected.push(
+        makeCauseDetail(
+          "EVICTED",
+          isVerifiedLruWithoutTtl
+            ? "Full prompt prefix remained unchanged on self-hosted LRU KV-cache, indicating capacity-based server-side eviction."
+            : "Full prompt prefix remained unchanged within verified TTL, indicating capacity-based server-side KV-cache eviction.",
+          {
+            cacheAgeSeconds,
+            ttlSeconds: effectiveTtl,
+            prevCachedTokens: prevCached,
+            curCachedTokens: cachedRead,
+          },
+        ),
+      );
+    } else if (!fullPromptUnchanged && cur.prefixConsistent === true) {
+      caveats.push(
+        "Suffix-only prefixConsistent=true does not verify full-prompt invariance (host system prompt, tools, and history); degrading to UNKNOWN instead of asserting EVICTED.",
+      );
+    } else if (fullPromptUnchanged && !isVerifiedLruWithoutTtl && !withinVerifiedTtl) {
+      caveats.push(
+        effectiveTtl === null
+          ? `Provider "${providerSpec.provider}" has unknown cache TTL (not verified LRU); cannot distinguish TTL expiration from capacity eviction, degrading to UNKNOWN.`
+          : "Request send-time cacheAgeSeconds is unavailable; cannot verify whether miss occurred within TTL, degrading to UNKNOWN.",
+      );
+    }
   }
 
   if (prev !== null && hasVerifiedTelemetry && cachedRead! > 0 && !hasInvalidationCause) {

@@ -469,6 +469,26 @@ export function normalizeProviderCacheUsage(payload: LiveProviderUsageInput): {
       ? cacheCreate
       : 0;
 
+  const explicitStatus = cm?.status ?? payload.status;
+
+  if (explicitStatus === "unverified") {
+    return {
+      status: "unverified",
+      inputTokens: validRawInput ? rawInput : null,
+      cachedInputTokens: validCacheRead ? cacheRead : null,
+      cacheCreationInputTokens:
+        typeof cacheCreate === "number" && Number.isFinite(cacheCreate) && cacheCreate >= 0
+          ? cacheCreate
+          : null,
+      outputTokens:
+        typeof outputTokens === "number" && Number.isFinite(outputTokens) && outputTokens >= 0
+          ? outputTokens
+          : null,
+      hitRate: null,
+      prefixConsistent,
+    };
+  }
+
   if (validCacheRead && validRawInput) {
     // Distinguish additive semantics (tab CacheMetrics / SQLite CacheTelemetryRecord where
     // `inputTokens` is uncached input per src/core/types.ts:88, plus Anthropic/Pi usage objects)
@@ -489,7 +509,12 @@ export function normalizeProviderCacheUsage(payload: LiveProviderUsageInput): {
 
     if (totalInput > 0) {
       const computedHitRate = Number(Math.min(1, cacheRead / totalInput).toFixed(4));
-      const status: CacheMetrics["status"] = cacheRead > 0 ? "verified_hit" : "verified_miss";
+      const status: CacheMetrics["status"] =
+        explicitStatus === "expired_or_compacted"
+          ? "expired_or_compacted"
+          : cacheRead > 0
+            ? "verified_hit"
+            : "verified_miss";
 
       return {
         status,
@@ -507,7 +532,7 @@ export function normalizeProviderCacheUsage(payload: LiveProviderUsageInput): {
   }
 
   return {
-    status: "unverified",
+    status: explicitStatus === "expired_or_compacted" ? "expired_or_compacted" : "unverified",
     inputTokens: validRawInput ? rawInput : null,
     cachedInputTokens: validCacheRead ? cacheRead : null,
     cacheCreationInputTokens:
@@ -583,7 +608,6 @@ export function runCacheAcceptanceHarness(
         outputTokens: norm.outputTokens,
         status: norm.status,
         interrupted: payload.interrupted,
-        prefixConsistent: norm.prefixConsistent,
         fingerprint: payload.fingerprint ?? null,
       });
       const isVerified = norm.status === "verified_hit" || norm.status === "verified_miss";
@@ -797,7 +821,6 @@ export function runCacheAcceptanceHarness(
       outputTokens: 64,
       prefixTokens: HOST_BASE_CONTEXT_TOKENS + estimatedPrefixTokens,
       status,
-      prefixConsistent: (prefixByteMatchRatio ?? 1) >= 1,
       fingerprint: fp,
     });
 

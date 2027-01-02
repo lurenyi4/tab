@@ -12,6 +12,7 @@ import {
   createEphemeralSalt,
   fingerprintPromptSections,
   formatCacheDiagnosticsMarkdown,
+  normalizeProviderCacheUsage,
   openTabDatabase,
   PredictionStore,
   resolveProviderModelSpec,
@@ -694,5 +695,360 @@ describe("Prefixwise 19-cause prompt/prefix cache-miss classifier", () => {
     assert.equal(metricsJson.cacheDiagnostics.turnsClassified, 2);
     assert.equal(metricsJson.cacheDiagnostics.primaryCauseCounts.FIRST_WRITE, 1);
     assert.equal(metricsJson.cacheDiagnostics.primaryCauseCounts.GENERATION_TAIL, 1);
+  });
+
+  it("R1 P1-1: never falsely emits EVICTED from suffix-only prefixConsistent=true on real SQLite telemetry (classifyCacheSession, tab metrics --json, accept:cache --mode db)", async () => {
+    // 1. Direct classifyCacheSession with suffix-only prefixConsistent=true and NO full-prompt fingerprint
+    const direct = classifyCacheSession([
+      {
+        sessionId: "sess-real-claude",
+        agent: "claude",
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        createdAt: "2026-12-20T10:00:00.500Z",
+        latencyMs: 500,
+        inputTokens: 2000,
+        cachedInputTokens: 0,
+        cacheCreationInputTokens: 2000,
+        status: "verified_miss",
+        prefixConsistent: true,
+      },
+      {
+        sessionId: "sess-real-claude",
+        agent: "claude",
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        createdAt: "2026-12-20T10:01:00.500Z", // 60s <= 300s Anthropic TTL
+        latencyMs: 500,
+        inputTokens: 2200,
+        cachedInputTokens: 0,
+        cacheCreationInputTokens: 2200,
+        status: "verified_miss",
+        prefixConsistent: true,
+      },
+    ]);
+    assert.equal(direct.perTurn[0]?.primary, "FIRST_WRITE");
+    assert.equal(direct.perTurn[1]?.primary, "UNKNOWN");
+    assert.notEqual(direct.perTurn[1]?.primary, "EVICTED");
+    assert.ok(!direct.perTurn[1]?.secondary.includes("EVICTED"));
+    assert.ok(direct.perTurn[1]?.caveats.some((c) => c.includes("prefixConsistent")));
+
+    // 2. Real persisted SQLite cache_telemetry via `tab metrics --json` and `tab accept cache --mode db --json`
+    const tempHome = makeTempDir("tab-r1-p1-1-");
+    const env = { ...process.env, TAB_HOME: tempHome };
+    const paths = resolveTabPaths(undefined, env);
+    const db = openTabDatabase(paths.dbPath);
+    try {
+      const store = new PredictionStore(db);
+      store.savePrediction({
+        id: "pred-r1-miss-1",
+        agent: "claude",
+        sessionId: "sess-sqlite-miss",
+        turnId: "t1",
+        projectKey: "proj-r1",
+        decision: "SUGGEST",
+        suggestion: "Run tests",
+        suggestionSha256: "aaa",
+        kind: "verify",
+        confidence: 0.9,
+        reasoning: "verify",
+        model: "claude-sonnet-4-5",
+        provider: "anthropic",
+        cacheMetrics: {
+          status: "verified_miss",
+          prefixConsistent: true,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          cacheCreationInputTokens: 2000,
+          outputTokens: 30,
+          hitRate: 0,
+          latencyMs: 500,
+          extraCostUsd: null,
+        },
+        deliveryStatus: "clipboard",
+        stale: false,
+        createdAt: "2026-12-20T10:00:00.500Z",
+      });
+      store.savePrediction({
+        id: "pred-r1-miss-2",
+        agent: "claude",
+        sessionId: "sess-sqlite-miss",
+        turnId: "t2",
+        projectKey: "proj-r1",
+        decision: "SUGGEST",
+        suggestion: "Run lint",
+        suggestionSha256: "bbb",
+        kind: "verify",
+        confidence: 0.9,
+        reasoning: "verify",
+        model: "claude-sonnet-4-5",
+        provider: "anthropic",
+        cacheMetrics: {
+          status: "verified_miss",
+          prefixConsistent: true,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          cacheCreationInputTokens: 2200,
+          outputTokens: 30,
+          hitRate: 0,
+          latencyMs: 500,
+          extraCostUsd: null,
+        },
+        deliveryStatus: "clipboard",
+        stale: false,
+        createdAt: "2026-12-20T10:01:00.500Z",
+      });
+    } finally {
+      db.close();
+    }
+
+    let metricsOut = "";
+    const metricsCode = await runCli(["metrics", "--json"], {
+      env,
+      stdout: (s) => { metricsOut += s; },
+    });
+    assert.equal(metricsCode, 0);
+    const metricsJson = JSON.parse(metricsOut);
+    assert.equal(metricsJson.cacheDiagnostics.primaryCauseCounts.FIRST_WRITE, 1);
+    assert.equal(metricsJson.cacheDiagnostics.primaryCauseCounts.UNKNOWN, 1);
+    assert.equal(metricsJson.cacheDiagnostics.primaryCauseCounts.EVICTED ?? 0, 0);
+
+    let acceptDbOut = "";
+    const acceptDbCode = await runCli(["accept", "cache", "--mode", "db", "--min-hit-rate", "0", "--json"], {
+      env,
+      stdout: (s) => { acceptDbOut += s; },
+    });
+    assert.equal(acceptDbCode, 0);
+    const acceptDbJson = JSON.parse(acceptDbOut);
+    assert.equal(acceptDbJson.missDiagnostics.primaryCauseCounts.UNKNOWN, 1);
+    assert.equal(acceptDbJson.missDiagnostics.primaryCauseCounts.EVICTED ?? 0, 0);
+  });
+
+  it("R1 P1-1: never emits EVICTED on unknown-TTL providers (Gemini, OpenAI-compatible) or missing cacheAgeSeconds, while preserving verified self_hosted LRU eviction", () => {
+    const salt = createEphemeralSalt();
+    const fp = fingerprintPromptSections(
+      { system: ["Static system prompt. ".repeat(40)], messages: [{ role: "user", content: "Hello" }] },
+      { salt },
+    );
+
+    // 1. Gemini 3 hours later (effectiveTtl === null because unknown, NOT infinite LRU) -> UNKNOWN
+    const gemini3h = classifyCacheSession([
+      {
+        sessionId: "s-gem-3h",
+        provider: "gemini",
+        model: "gemini-2.5-pro",
+        sentAt: "2026-12-20T10:00:00.000Z",
+        inputTokens: 4000,
+        cachedInputTokens: 0,
+        cacheCreationInputTokens: 4000,
+        status: "verified_miss",
+        fingerprint: fp,
+      },
+      {
+        sessionId: "s-gem-3h",
+        provider: "gemini",
+        model: "gemini-2.5-pro",
+        sentAt: "2026-12-20T13:00:00.000Z", // 3 hours later
+        inputTokens: 4000,
+        cachedInputTokens: 0,
+        cacheCreationInputTokens: 4000,
+        status: "verified_miss",
+        fingerprint: fp,
+      },
+    ]);
+    assert.equal(gemini3h.perTurn[1]?.primary, "UNKNOWN");
+    assert.ok(!gemini3h.perTurn[1]?.secondary.includes("EVICTED"));
+    assert.ok(gemini3h.perTurn[1]?.caveats.some((c) => c.includes("unknown cache TTL")));
+
+    // 2. Generic OpenAI-compatible with cacheAgeSeconds === null -> UNKNOWN
+    const compatNullAge = classifyCacheSession([
+      {
+        sessionId: "s-compat",
+        provider: "openai-compatible",
+        model: "custom-70b",
+        inputTokens: 4000,
+        cachedInputTokens: 0,
+        cacheCreationInputTokens: 4000,
+        status: "verified_miss",
+        fingerprint: fp,
+      },
+      {
+        sessionId: "s-compat",
+        provider: "openai-compatible",
+        model: "custom-70b",
+        inputTokens: 4000,
+        cachedInputTokens: 0,
+        cacheCreationInputTokens: 4000,
+        status: "verified_miss",
+        fingerprint: fp,
+      },
+    ]);
+    assert.equal(compatNullAge.perTurn[1]?.primary, "UNKNOWN");
+    assert.equal(compatNullAge.perTurn[1]?.cacheAgeSeconds, null);
+
+    // 3. Anthropic (known TTL=300s) with missing timestamps (cacheAgeSeconds === null) -> UNKNOWN (not EVICTED)
+    const anthropicNullAge = classifyCacheTurn(
+      {
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        inputTokens: 2000,
+        cachedInputTokens: 0,
+        cacheCreationInputTokens: 2000,
+        status: "verified_miss",
+        fingerprint: fp,
+      },
+      {
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        inputTokens: 2000,
+        cachedInputTokens: 0,
+        cacheCreationInputTokens: 2000,
+        status: "verified_miss",
+        fingerprint: fp,
+      },
+    );
+    assert.equal(anthropicNullAge.primary, "UNKNOWN");
+    assert.equal(anthropicNullAge.cacheAgeSeconds, null);
+    assert.ok(anthropicNullAge.caveats.some((c) => c.includes("cacheAgeSeconds is unavailable")));
+
+    // 4. Verified self_hosted (vLLM & SGLang) with fingerprintConfirmedUnchanged === true -> EVICTED
+    for (const selfHosted of ["vllm", "sglang"] as const) {
+      const shRes = classifyCacheSession([
+        {
+          sessionId: `s-${selfHosted}`,
+          provider: selfHosted,
+          model: "qwen2.5-coder-32b",
+          inputTokens: 4000,
+          cachedInputTokens: 0,
+          cacheCreationInputTokens: 4000,
+          status: "verified_miss",
+          fingerprint: fp,
+        },
+        {
+          sessionId: `s-${selfHosted}`,
+          provider: selfHosted,
+          model: "qwen2.5-coder-32b",
+          inputTokens: 4000,
+          cachedInputTokens: 0,
+          cacheCreationInputTokens: 4000,
+          status: "verified_miss",
+          fingerprint: fp,
+        },
+      ]);
+      assert.equal(shRes.perTurn[1]?.primary, "EVICTED", `Expected ${selfHosted} LRU miss to classify as EVICTED`);
+    }
+  });
+
+  it("R1 P1-2: preserves explicit expired_or_compacted and unverified statuses through normalizeProviderCacheUsage into classifyCacheSession and tab metrics", async () => {
+    // 1. Direct normalizeProviderCacheUsage preservation
+    const expiredWithCounts = normalizeProviderCacheUsage({
+      status: "expired_or_compacted",
+      inputTokens: 200,
+      cachedInputTokens: 1200,
+      cacheCreationInputTokens: 600,
+      outputTokens: 40,
+      prefixConsistent: true,
+    });
+    assert.equal(expiredWithCounts.status, "expired_or_compacted");
+    assert.equal(expiredWithCounts.inputTokens, 2000);
+    assert.equal(expiredWithCounts.cachedInputTokens, 1200);
+
+    const expiredWithoutCounts = normalizeProviderCacheUsage({
+      status: "expired_or_compacted",
+      inputTokens: null,
+      cachedInputTokens: null,
+    });
+    assert.equal(expiredWithoutCounts.status, "expired_or_compacted");
+    assert.equal(expiredWithoutCounts.hitRate, null);
+
+    const explicitUnverifiedWithCounts = normalizeProviderCacheUsage({
+      status: "unverified",
+      inputTokens: 200,
+      cachedInputTokens: 1800,
+      cacheCreationInputTokens: 0,
+    });
+    assert.equal(explicitUnverifiedWithCounts.status, "unverified");
+    assert.equal(explicitUnverifiedWithCounts.hitRate, null);
+
+    // 2. End-to-end: persisted expired_or_compacted in SQLite reaches classifyCacheSession via `tab metrics --json`
+    // Turn 1 had 1500 cached; Turn 2 after 400s (>300s TTL) has 1200 cached (>= 50% of 1500 so cacheDropped=false),
+    // so TTL_EXPIRED ONLY triggers if status === "expired_or_compacted" actually survived normalizeProviderCacheUsage!
+    const tempHome = makeTempDir("tab-r1-p1-2-");
+    const env = { ...process.env, TAB_HOME: tempHome };
+    const paths = resolveTabPaths(undefined, env);
+    const db = openTabDatabase(paths.dbPath);
+    try {
+      const store = new PredictionStore(db);
+      store.savePrediction({
+        id: "pred-exp-1",
+        agent: "claude",
+        sessionId: "sess-exp",
+        turnId: "t1",
+        projectKey: "proj-exp",
+        decision: "SUGGEST",
+        suggestion: "Step 1",
+        suggestionSha256: "e1",
+        kind: "verify",
+        confidence: 0.9,
+        reasoning: "verify",
+        model: "claude-sonnet-4-5",
+        provider: "anthropic",
+        cacheMetrics: {
+          status: "verified_hit",
+          prefixConsistent: true,
+          inputTokens: 500,
+          cachedInputTokens: 1500,
+          cacheCreationInputTokens: 0,
+          outputTokens: 30,
+          hitRate: 0.75,
+          latencyMs: 500,
+          extraCostUsd: null,
+        },
+        deliveryStatus: "clipboard",
+        stale: false,
+        createdAt: "2026-12-20T10:00:00.500Z",
+      });
+      store.savePrediction({
+        id: "pred-exp-2",
+        agent: "claude",
+        sessionId: "sess-exp",
+        turnId: "t2",
+        projectKey: "proj-exp",
+        decision: "SUGGEST",
+        suggestion: "Step 2",
+        suggestionSha256: "e2",
+        kind: "verify",
+        confidence: 0.9,
+        reasoning: "verify",
+        model: "claude-sonnet-4-5",
+        provider: "anthropic",
+        cacheMetrics: {
+          status: "expired_or_compacted",
+          prefixConsistent: true,
+          inputTokens: 200,
+          cachedInputTokens: 1200,
+          cacheCreationInputTokens: 600,
+          outputTokens: 30,
+          hitRate: 0.6,
+          latencyMs: 500,
+          extraCostUsd: null,
+        },
+        deliveryStatus: "clipboard",
+        stale: false,
+        createdAt: "2026-12-20T10:06:40.500Z", // 400s > 300s TTL
+      });
+    } finally {
+      db.close();
+    }
+
+    let metricsOut = "";
+    const metricsCode = await runCli(["metrics", "--json"], {
+      env,
+      stdout: (s) => { metricsOut += s; },
+    });
+    assert.equal(metricsCode, 0);
+    const metricsJson = JSON.parse(metricsOut);
+    assert.equal(metricsJson.cacheBreakdown.expired_or_compacted, 1);
+    assert.equal(metricsJson.cacheDiagnostics.turnClassifications[1]?.primary, "TTL_EXPIRED");
   });
 });

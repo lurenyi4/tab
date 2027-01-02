@@ -1099,7 +1099,6 @@ async function cmdMetrics(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Pr
           cacheCreationInputTokens: norm.cacheCreationInputTokens,
           outputTokens: norm.outputTokens,
           status: norm.status,
-          prefixConsistent: norm.prefixConsistent,
         };
       }),
     );
