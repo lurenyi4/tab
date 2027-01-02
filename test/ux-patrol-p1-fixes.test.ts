@@ -627,3 +627,473 @@ describe("P1-6a & P1-6b: cmdV2 arm SQLite blocking check and deriveRuleStatus ex
     assert.equal(persisted?.status, "confirmed");
   });
 });
+
+describe("CR R1-1: Fail-closed malformed settings JSON in Claude and Antigravity adapters", () => {
+  it("fails closed in ClaudeAdapter.assertToolConstraintEnforced and doctor() on malformed .claude/settings.local.json or .claude/settings.json", async () => {
+    const claudeDir = makeTempDir("tab-claude-malformed-cfg-");
+    const repoDir = makeTempDir("tab-claude-malformed-repo-");
+
+    const adapter = new ClaudeAdapter({
+      claudeConfigDir: claudeDir,
+      probeBinary: () => ({ found: true, binaryPath: "/usr/bin/claude", version: "2.1.300" }),
+    });
+    await adapter.install({ scope: "user", tabBinPath: "/usr/local/bin/tab" });
+    assert.equal(adapter.assertToolConstraintEnforced(repoDir).enforced, true);
+
+    // Malformed .claude/settings.local.json must fail closed instead of falling back to user settings
+    mkdirSync(join(repoDir, ".claude"), { recursive: true });
+    const localSettingsPath = join(repoDir, ".claude", "settings.local.json");
+    writeFileSync(localSettingsPath, "{ invalid json", "utf8");
+
+    const localProof = adapter.assertToolConstraintEnforced(repoDir);
+    assert.equal(localProof.enforced, false);
+    assert.match(localProof.reason ?? "", /malformed JSON/i);
+    assert.match(localProof.reason ?? "", /settings\.local\.json/);
+
+    const localDoc = await adapter.doctor(repoDir);
+    assert.equal(localDoc.overall, "degraded");
+    assert.equal(
+      localDoc.checks.find((c) => c.name === "tool_constraint_enforced")?.status,
+      "fail",
+    );
+
+    // Remove malformed local settings; malformed project .claude/settings.json must also fail closed
+    rmSync(localSettingsPath);
+    writeFileSync(join(repoDir, ".claude", "settings.json"), "[not-an-object]", "utf8");
+    const projProof = adapter.assertToolConstraintEnforced(repoDir);
+    assert.equal(projProof.enforced, false);
+    assert.match(projProof.reason ?? "", /malformed JSON/i);
+  });
+
+  it("fails closed in AntigravityAdapter.assertToolConstraintEnforced on malformed .agents/hooks.json", async () => {
+    const geminiDir = makeTempDir("tab-agy-malformed-gemini-");
+    const agyDataDir = makeTempDir("tab-agy-malformed-data-");
+    const repoDir = makeTempDir("tab-agy-malformed-repo-");
+
+    const adapter = new AntigravityAdapter({
+      geminiConfigDir: geminiDir,
+      dataDir: agyDataDir,
+      probeBinary: () => ({ found: true, binaryPath: "/usr/bin/agy", version: "1.5.35" }),
+    });
+    await adapter.install({ scope: "user", tabBinPath: "/usr/local/bin/tab" });
+    assert.equal(adapter.assertToolConstraintEnforced(repoDir).enforced, true);
+
+    mkdirSync(join(repoDir, ".agents"), { recursive: true });
+    writeFileSync(join(repoDir, ".agents", "hooks.json"), "{ broken json", "utf8");
+
+    const proof = adapter.assertToolConstraintEnforced(repoDir);
+    assert.equal(proof.enforced, false);
+    assert.match(proof.reason ?? "", /malformed JSON/i);
+    assert.match(proof.reason ?? "", /hooks\.json/);
+  });
+});
+
+describe("CR R1-2 & R1-3: Remaining read-only CLI disk-mutation guards and tab soul show --json parity", () => {
+  it("never creates $TAB_HOME on unknown subcommands, soul history/drift/calibrate --dry-run, or tab eval / eval drift", async () => {
+    const baseDir = makeTempDir("tab-r1-readonly-");
+    const tabHome = join(baseDir, "fresh-tab-home");
+    const repoDir = join(baseDir, "repo");
+    mkdirSync(repoDir, { recursive: true });
+
+    const env: NodeJS.ProcessEnv = { ...process.env, TAB_HOME: tabHome };
+    const registry = new AdapterRegistry();
+
+    // Unknown subcommands must fail cleanly without creating $TAB_HOME
+    for (const badCmd of [
+      ["soul", "nonexistent-subcmd"],
+      ["clip", "nonexistent-subcmd"],
+      ["v2", "nonexistent-subcmd"],
+    ]) {
+      const res = await invokeCli(badCmd, { env, cwd: repoDir, registry });
+      assert.equal(res.code, 1, `Expected exit code 1 for \`tab ${badCmd.join(" ")}\``);
+      assert.equal(
+        existsSync(tabHome),
+        false,
+        `Unknown subcommand \`tab ${badCmd.join(" ")}\` mutated disk!`,
+      );
+    }
+
+    // Remaining read-only commands must never create $TAB_HOME, tab.db, or SOUL.md
+    for (const roCmd of [
+      ["soul", "history", "--json"],
+      ["soul", "calibrate", "--dry-run", "--json"],
+      ["soul", "drift", "--json"],
+      ["eval", "--cwd", repoDir, "--json"],
+      ["eval", "drift", "--json"],
+    ]) {
+      const res = await invokeCli(roCmd, { env, cwd: repoDir, registry });
+      assert.equal(
+        existsSync(tabHome),
+        false,
+        `Read-only command \`tab ${roCmd.join(" ")}\` created $TAB_HOME on disk!`,
+      );
+      if (roCmd[0] === "soul" && roCmd[1] === "history") {
+        assert.equal(res.code, 0, res.stderr);
+        const parsed = JSON.parse(res.stdout) as { count: number; revisions: unknown[] };
+        assert.equal(parsed.count, 0);
+        assert.deepEqual(parsed.revisions, []);
+      } else if (roCmd[0] === "soul" && roCmd[1] === "calibrate") {
+        assert.equal(res.code, 0, res.stderr);
+        const parsed = JSON.parse(res.stdout) as { candidatesScanned: number; sweptUnobserved: number };
+        assert.equal(parsed.candidatesScanned, 0);
+        assert.equal(parsed.sweptUnobserved, 0);
+      } else if (roCmd[0] === "eval" && roCmd[1] !== "drift") {
+        assert.equal(res.code, 0, res.stderr);
+        const parsed = JSON.parse(res.stdout) as { totalSamples?: number; summary?: unknown };
+        assert.ok(parsed && typeof parsed === "object");
+      }
+    }
+  });
+
+  it("emits identical RuntimePackResult object and initialized boolean across uninitialized and initialized tab soul show --json", async () => {
+    const baseDir = makeTempDir("tab-soul-show-parity-");
+    const tabHome = join(baseDir, "tab-home");
+    const repoDir = join(baseDir, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    const env: NodeJS.ProcessEnv = { ...process.env, TAB_HOME: tabHome };
+    const registry = new AdapterRegistry();
+
+    // 1) Completely uninitialized (no DB, no SOUL.md)
+    const uninitRes = await invokeCli(["soul", "show", "--json"], { env, cwd: repoDir, registry });
+    assert.equal(uninitRes.code, 0, uninitRes.stderr);
+    assert.equal(existsSync(tabHome), false);
+    const uninitJson = JSON.parse(uninitRes.stdout) as {
+      soulPath: string;
+      initialized: boolean;
+      markdown: string;
+      runtimePack: Record<string, unknown>;
+    };
+    assert.equal(uninitJson.initialized, false);
+    assert.equal(uninitJson.markdown, "");
+    assert.equal(typeof uninitJson.runtimePack, "object");
+    assert.notEqual(uninitJson.runtimePack, null);
+    assert.equal(typeof uninitJson.runtimePack.text, "string");
+    assert.ok(Array.isArray(uninitJson.runtimePack.includedRuleIds));
+
+    // 2) DB exists, but SOUL.md does not exist yet
+    const paths = resolveTabPaths(undefined, env);
+    mkdirSync(tabHome, { recursive: true });
+    const db = openTabDatabase(paths.dbPath);
+    db.close();
+
+    const dbOnlyRes = await invokeCli(["soul", "show", "--json"], { env, cwd: repoDir, registry });
+    assert.equal(dbOnlyRes.code, 0, dbOnlyRes.stderr);
+    const dbOnlyJson = JSON.parse(dbOnlyRes.stdout) as typeof uninitJson;
+    assert.equal(dbOnlyJson.initialized, false);
+    assert.equal(typeof dbOnlyJson.runtimePack, "object");
+    assert.deepEqual(Object.keys(dbOnlyJson).sort(), Object.keys(uninitJson).sort());
+
+    const dbOnlyText = await invokeCli(["soul", "show"], { env, cwd: repoDir, registry });
+    assert.equal(dbOnlyText.code, 0, dbOnlyText.stderr);
+    assert.match(dbOnlyText.stdout, /not initialized yet/i);
+
+    // 3) Both DB and SOUL.md exist
+    const soulStore = new SoulStore({ soulPath: paths.soulPath });
+    soulStore.ensureInitialized();
+    const initRes = await invokeCli(["soul", "show", "--json"], { env, cwd: repoDir, registry });
+    assert.equal(initRes.code, 0, initRes.stderr);
+    const initJson = JSON.parse(initRes.stdout) as typeof uninitJson;
+    assert.equal(initJson.initialized, true);
+    assert.equal(typeof initJson.runtimePack, "object");
+    assert.deepEqual(Object.keys(initJson).sort(), Object.keys(uninitJson).sort());
+  });
+});
+
+describe("CR R1-4: SoulStore.proposeOrApplyRule preserves confirmed status on subsequent updates", () => {
+  it("never demotes a confirmed rule to emerging on single-project updates, while still allowing explicit deprecation", () => {
+    const dir = makeTempDir("tab-soul-keep-confirmed-");
+    const soulStore = new SoulStore({ soulPath: join(dir, "SOUL.md") });
+    soulStore.ensureInitialized();
+
+    const created = soulStore.proposeOrApplyRule({
+      id: "rule_keep_confirmed_test",
+      section: "testing_verification",
+      slot: "verification.keep_confirmed",
+      appliesWhen: "After implementing changes",
+      judgment: "Run targeted tests first",
+      action: "Suggest the narrowest relevant test command",
+      status: "confirmed",
+      evidence: [
+        {
+          agent: "claude",
+          sessionId: "s1",
+          messageIndex: 1,
+          projectKey: "proj-single",
+          timestamp: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          agent: "claude",
+          sessionId: "s2",
+          messageIndex: 2,
+          projectKey: "proj-single",
+          timestamp: "2026-01-02T00:00:00.000Z",
+        },
+      ],
+    });
+    assert.equal(created.rule?.status, "confirmed");
+
+    // Subsequent calibration update with no explicit status in the same single project
+    const updated = soulStore.proposeOrApplyRule({
+      id: "rule_keep_confirmed_test",
+      section: "testing_verification",
+      slot: "verification.keep_confirmed",
+      appliesWhen: "After implementing changes",
+      judgment: "Run targeted tests first",
+      action: "Suggest the narrowest relevant test command",
+      evidence: [
+        {
+          agent: "claude",
+          sessionId: "s3",
+          messageIndex: 3,
+          projectKey: "proj-single",
+          timestamp: "2026-01-03T00:00:00.000Z",
+        },
+      ],
+    });
+    assert.equal(updated.rule?.status, "confirmed");
+    assert.equal(
+      soulStore.listRules().find((r) => r.id === "rule_keep_confirmed_test")?.status,
+      "confirmed",
+    );
+
+    // Explicit deprecation must still override confirmed status
+    const deprecated = soulStore.proposeOrApplyRule({
+      id: "rule_keep_confirmed_test",
+      section: "testing_verification",
+      slot: "verification.keep_confirmed",
+      appliesWhen: "After implementing changes",
+      judgment: "Run targeted tests first",
+      action: "Suggest the narrowest relevant test command",
+      status: "deprecated",
+      evidence: [
+        {
+          agent: "claude",
+          sessionId: "s4",
+          messageIndex: 4,
+          projectKey: "proj-single",
+          timestamp: "2026-01-04T00:00:00.000Z",
+        },
+      ],
+    });
+    assert.equal(deprecated.rule?.status, "deprecated");
+  });
+});
+
+describe("CR R1-5: HistoryStore session readers exclude legacy [noAI] rows", () => {
+  it("filters [noAI] rows in listSessionMessages and scans past legacy [noAI] rows in getLatestSessionUserMessage", () => {
+    const db = openTabDatabase(":memory:");
+    try {
+      const historyStore = new HistoryStore(db);
+
+      historyStore.ingestMessage({
+        agent: "claude",
+        sessionId: "sess-noai",
+        projectKey: "proj-noai",
+        projectRoot: "/tmp/proj-noai",
+        sourceMessageId: "m-1",
+        messageIndex: 0,
+        role: "user",
+        text: "Run the parser tests first",
+        provenance: "human_direct",
+      });
+      historyStore.ingestMessage({
+        agent: "claude",
+        sessionId: "sess-noai",
+        projectKey: "proj-noai",
+        projectRoot: "/tmp/proj-noai",
+        sourceMessageId: "m-2",
+        messageIndex: 1,
+        role: "assistant",
+        text: "Parser tests passed.",
+        provenance: "system_synthetic",
+      });
+
+      // Inject legacy [noAI] rows directly into SQLite (including as the very latest user message)
+      db.run(
+        `INSERT INTO messages (
+          agent, session_id, project_key, project_root, source_message_id,
+          message_index, role, text, fts_text, text_sha256,
+          provenance, learning_eligible, learning_reason, timestamp, ingested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          "claude",
+          "sess-noai",
+          "proj-noai",
+          "/tmp/proj-noai",
+          "legacy-noai-1",
+          2,
+          "user",
+          "[noAI] Secret board discussion",
+          "noai secret board discussion",
+          "hash-noai-1",
+          "human_direct",
+          0,
+          "no_ai_opt_out",
+          "2026-01-01T00:01:00.000Z",
+          "2026-01-01T00:01:00.000Z",
+        ],
+      );
+      db.run(
+        `INSERT INTO messages (
+          agent, session_id, project_key, project_root, source_message_id,
+          message_index, role, text, fts_text, text_sha256,
+          provenance, learning_eligible, learning_reason, timestamp, ingested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          "claude",
+          "sess-noai",
+          "proj-noai",
+          "/tmp/proj-noai",
+          "legacy-noai-2",
+          3,
+          "user",
+          "<!-- noAI --> Private HR memo",
+          "noai private hr memo",
+          "hash-noai-2",
+          "human_direct",
+          0,
+          "no_ai_opt_out",
+          "2026-01-01T00:02:00.000Z",
+          "2026-01-01T00:02:00.000Z",
+        ],
+      );
+
+      const sessionMsgs = historyStore.listSessionMessages("claude", "sess-noai");
+      assert.equal(sessionMsgs.length, 2);
+      assert.equal(sessionMsgs[0]?.text, "Run the parser tests first");
+      assert.equal(sessionMsgs[1]?.text, "Parser tests passed.");
+      assert.ok(sessionMsgs.every((m) => !/noai/i.test(m.text)));
+
+      const latestUser = historyStore.getLatestSessionUserMessage("claude", "sess-noai");
+      assert.equal(latestUser?.text, "Run the parser tests first");
+
+      // Session containing ONLY legacy [noAI] user rows must return null
+      db.run(
+        `INSERT INTO messages (
+          agent, session_id, project_key, project_root, source_message_id,
+          message_index, role, text, fts_text, text_sha256,
+          provenance, learning_eligible, learning_reason, timestamp, ingested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          "claude",
+          "sess-only-noai",
+          "proj-noai",
+          "/tmp/proj-noai",
+          "legacy-only-1",
+          0,
+          "user",
+          "Confidential #noAI",
+          "confidential noai",
+          "hash-only-1",
+          "human_direct",
+          0,
+          "no_ai_opt_out",
+          "2026-01-01T00:03:00.000Z",
+          "2026-01-01T00:03:00.000Z",
+        ],
+      );
+      assert.equal(historyStore.getLatestSessionUserMessage("claude", "sess-only-noai"), null);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("CR R1-6: cmdV2 arm hierarchical blocking-scope check", () => {
+  it("reports armed: false when a broader parent project path or agent-agnostic session scope still blocks the target scope", async () => {
+    const tabHome = makeTempDir("tab-v2-hier-home-");
+    const parentDir = makeTempDir("tab-v2-hier-parent-");
+    const childDir = join(parentDir, "packages", "web");
+    const siblingDir = join(parentDir, "packages", "api");
+    mkdirSync(childDir, { recursive: true });
+    mkdirSync(siblingDir, { recursive: true });
+
+    const env: NodeJS.ProcessEnv = { ...process.env, TAB_HOME: tabHome };
+    const registry = new AdapterRegistry();
+
+    // 1) Parent project path covers child project path
+    assert.equal(
+      (await invokeCli(["v2", "disarm", "--scope", `project:${parentDir}`, "--json"], {
+        env,
+        cwd: parentDir,
+        registry,
+      })).code,
+      0,
+    );
+    assert.equal(
+      (await invokeCli(["v2", "disarm", "--scope", `project:${childDir}`, "--json"], {
+        env,
+        cwd: parentDir,
+        registry,
+      })).code,
+      0,
+    );
+
+    const armChildRes = await invokeCli(["v2", "arm", "--scope", `project:${childDir}`, "--json"], {
+      env,
+      cwd: parentDir,
+      registry,
+    });
+    assert.equal(armChildRes.code, 0, armChildRes.stderr);
+    const armChildJson = JSON.parse(armChildRes.stdout) as {
+      armed: boolean;
+      stillDisarmedByState?: boolean;
+      blockingPersistedScopes?: Array<{ scope: string }>;
+    };
+    assert.equal(armChildJson.armed, false);
+    assert.equal(armChildJson.stillDisarmedByState, true);
+    assert.ok(
+      armChildJson.blockingPersistedScopes?.some((s) => s.scope === `project:${parentDir}`),
+    );
+
+    // Clear all before session hierarchy check
+    assert.equal(
+      (await invokeCli(["v2", "arm", "--all", "--json"], { env, cwd: parentDir, registry })).code,
+      0,
+    );
+
+    // 2) Agent-agnostic `session:<id>` covers `session:<agent>:<id>`
+    assert.equal(
+      (await invokeCli(["v2", "disarm", "--scope", "session:sess-42", "--json"], {
+        env,
+        cwd: parentDir,
+        registry,
+      })).code,
+      0,
+    );
+    const armAgentSess = await invokeCli(
+      ["v2", "arm", "--scope", "session:claude:sess-42", "--json"],
+      { env, cwd: parentDir, registry },
+    );
+    assert.equal(armAgentSess.code, 0, armAgentSess.stderr);
+    const armAgentSessJson = JSON.parse(armAgentSess.stdout) as {
+      armed: boolean;
+      stillDisarmedByState?: boolean;
+      blockingPersistedScopes?: Array<{ scope: string }>;
+    };
+    assert.equal(armAgentSessJson.armed, false);
+    assert.equal(armAgentSessJson.stillDisarmedByState, true);
+    assert.ok(armAgentSessJson.blockingPersistedScopes?.some((s) => s.scope === "session:sess-42"));
+
+    // Counterexample: different agent scope `session:codex:sess-99` does NOT block `session:claude:sess-99`
+    assert.equal(
+      (await invokeCli(["v2", "arm", "--all", "--json"], { env, cwd: parentDir, registry })).code,
+      0,
+    );
+    assert.equal(
+      (await invokeCli(["v2", "disarm", "--scope", "session:codex:sess-99", "--json"], {
+        env,
+        cwd: parentDir,
+        registry,
+      })).code,
+      0,
+    );
+    const armOtherAgent = await invokeCli(
+      ["v2", "arm", "--scope", "session:claude:sess-99", "--json"],
+      { env, cwd: parentDir, registry },
+    );
+    assert.equal(armOtherAgent.code, 0, armOtherAgent.stderr);
+    const armOtherAgentJson = JSON.parse(armOtherAgent.stdout) as { armed: boolean };
+    assert.equal(armOtherAgentJson.armed, true);
+  });
+});

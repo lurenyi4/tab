@@ -772,6 +772,15 @@ export class ClaudeAdapter implements AgentAdapter {
       }
     }
 
+    const parseError =
+      projLocalInspect?.parseError ?? projInspect?.parseError ?? userInspect.parseError;
+    if (parseError) {
+      return {
+        enforced: false,
+        reason: `Pre-launch tool-constraint proof failed: cannot verify Claude hook settings due to malformed JSON (${parseError}). Fix the JSON syntax before running predictions.`,
+      };
+    }
+
     if (userInspect.disableAllHooks || projInspect?.disableAllHooks || projLocalInspect?.disableAllHooks) {
       const disabledSource = projLocalInspect?.disableAllHooks
         ? "`.claude/settings.local.json`"

@@ -344,6 +344,14 @@ export class AntigravityAdapter implements AgentAdapter {
       }
     }
 
+    const parseError = projInspect?.parseError ?? userInspect.parseError;
+    if (parseError) {
+      return {
+        enforced: false,
+        reason: `Pre-launch tool-constraint proof failed: cannot verify Antigravity hooks.json due to malformed JSON (${parseError}). Fix the JSON syntax before running predictions.`,
+      };
+    }
+
     if (projInspect?.explicitlyDisabled) {
       return {
         enforced: false,

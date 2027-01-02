@@ -731,8 +731,89 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   });
 
   const action = positionals[0] ?? "show";
+  const knownSoulActions = new Set([
+    "show",
+    "rules",
+    "review",
+    "resolve",
+    "calibrate",
+    "drift",
+    "revert",
+    "undo",
+    "history",
+  ]);
+  if (!knownSoulActions.has(action)) {
+    writeErr(
+      io,
+      `Unknown soul subcommand "${action}". Expected: show, rules, review, resolve, calibrate, drift, revert, undo, history.\n`,
+    );
+    return 1;
+  }
+
   const paths = resolveTabPaths(undefined, env);
-  const isReadOnlySoulAction = action === "show" || action === "rules" || action === "review";
+  const isReadOnlySoulAction =
+    action === "show" ||
+    action === "rules" ||
+    action === "review" ||
+    action === "history" ||
+    action === "drift" ||
+    (action === "calibrate" && Boolean(values["dry-run"]));
+
+  const runDriftEvaluationForStore = async (
+    soulStoreLike: {
+      listRules: () => ReturnType<
+        InstanceType<Awaited<ReturnType<typeof loadSoulModule>>["SoulStore"]>["listRules"]
+      >;
+      renderRuntimePack: () => ReturnType<
+        InstanceType<Awaited<ReturnType<typeof loadSoulModule>>["SoulStore"]>["renderRuntimePack"]
+      >;
+    },
+    soulExistsFlag: boolean,
+  ): Promise<number> => {
+    const { runSoulDriftEvaluation, formatSoulDriftMarkdown } = await loadSoulModule();
+    const candidateRules = soulExistsFlag ? soulStoreLike.listRules() : [];
+    const candidateSoulPack = soulStoreLike.renderRuntimePack().text;
+    let suite = undefined;
+    if (values.fixtures) {
+      const fixturePath = resolve(values.fixtures);
+      if (!existsSync(fixturePath)) {
+        writeErr(io, `Calibration fixtures file not found: ${fixturePath}\n`);
+        return 1;
+      }
+      suite = JSON.parse(readFileSync(fixturePath, "utf8"));
+    }
+    const thresholds: Record<string, number> = {};
+    if (values["min-lift"] !== undefined) {
+      const parsed = Number.parseFloat(values["min-lift"]);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+        writeErr(io, `Invalid --min-lift "${values["min-lift"]}". Expected a number in [0, 1].\n`);
+        return 1;
+      }
+      thresholds.minLiftOverBaseline = parsed;
+      thresholds.minLiftOverPlatitude = parsed;
+    }
+    if (values["max-bad-rate"] !== undefined) {
+      const parsed = Number.parseFloat(values["max-bad-rate"]);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+        writeErr(io, `Invalid --max-bad-rate "${values["max-bad-rate"]}". Expected a number in [0, 1].\n`);
+        return 1;
+      }
+      thresholds.maxBadOutputRate = parsed;
+    }
+    const report = await runSoulDriftEvaluation({
+      candidateRules,
+      candidateSoulPack,
+      suite,
+      thresholds,
+    });
+    if (values.json) {
+      printJson(io, report);
+    } else {
+      const md = formatSoulDriftMarkdown(report);
+      writeOut(io, md.endsWith("\n") ? md : `${md}\n`);
+    }
+    return report.passed ? 0 : 1;
+  };
 
   if (isReadOnlySoulAction && !existsSync(paths.dbPath)) {
     const soulExists = existsSync(paths.soulPath);
@@ -741,7 +822,7 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
 
     if (action === "show") {
       const markdown = soulExists ? readFileSync(paths.soulPath, "utf8") : "";
-      const pack = soulExists ? readOnlySoulStore.renderRuntimePack() : "";
+      const pack = readOnlySoulStore.renderRuntimePack();
       if (values.json) {
         printJson(io, {
           soulPath: paths.soulPath,
@@ -776,6 +857,39 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
       return 0;
     }
 
+    if (action === "history") {
+      if (values.json) {
+        printJson(io, { count: 0, revisions: [] });
+      } else {
+        writeOut(io, "No SOUL.md revision history yet.\n");
+      }
+      return 0;
+    }
+
+    if (action === "drift") {
+      return runDriftEvaluationForStore(readOnlySoulStore, soulExists);
+    }
+
+    if (action === "calibrate") {
+      const emptyResult = {
+        candidatesScanned: 0,
+        patternsMatched: 0,
+        promotedRules: [],
+        promotedProjectPreferences: [],
+        skippedBelowThreshold: [],
+        sweptUnobserved: 0,
+      };
+      if (values.json) {
+        printJson(io, emptyResult);
+      } else {
+        writeOut(
+          io,
+          "Scanned 0 learning candidate(s); matched 0 pattern(s); promoted 0 global rule(s) and 0 project preference(s); swept 0 idle unobserved prediction(s).\n",
+        );
+      }
+      return 0;
+    }
+
     // action === "review" without tab.db: no history to calibrate; read-only inspection only.
     const existingRules = soulExists ? readOnlySoulStore.listRules() : [];
     const items = buildSoulReviewItems(existingRules, []);
@@ -801,7 +915,7 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   }
   const [
     { openTabDatabase, HistoryStore, PredictionStore },
-    { SoulStore, SoulCalibrator, runSoulDriftEvaluation, formatSoulDriftMarkdown },
+    { SoulStore, SoulCalibrator },
   ] = await Promise.all([loadStorageModule(), loadSoulModule()]);
   const db = openTabDatabase(paths.dbPath);
 
@@ -814,10 +928,18 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
     }
 
     if (action === "show") {
-      const markdown = existsSync(paths.soulPath) ? readFileSync(paths.soulPath, "utf8") : "";
+      const soulExists = existsSync(paths.soulPath);
+      const markdown = soulExists ? readFileSync(paths.soulPath, "utf8") : "";
       const pack = soulStore.renderRuntimePack();
       if (values.json) {
-        printJson(io, { soulPath: paths.soulPath, markdown, runtimePack: pack });
+        printJson(io, {
+          soulPath: paths.soulPath,
+          initialized: soulExists,
+          markdown,
+          runtimePack: pack,
+        });
+      } else if (!soulExists) {
+        writeOut(io, "SOUL.md is not initialized yet. Run `tab init` to create it.\n");
       } else {
         writeOut(io, markdown.endsWith("\n") ? markdown : `${markdown}\n`);
       }
@@ -982,48 +1104,7 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
     }
 
     if (action === "drift") {
-      const candidateRules = soulStore.listRules();
-      const candidateSoulPack = soulStore.renderRuntimePack().text;
-      let suite = undefined;
-      if (values.fixtures) {
-        const fixturePath = resolve(values.fixtures);
-        if (!existsSync(fixturePath)) {
-          writeErr(io, `Calibration fixtures file not found: ${fixturePath}\n`);
-          return 1;
-        }
-        suite = JSON.parse(readFileSync(fixturePath, "utf8"));
-      }
-      const thresholds: Record<string, number> = {};
-      if (values["min-lift"] !== undefined) {
-        const parsed = Number.parseFloat(values["min-lift"]);
-        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
-          writeErr(io, `Invalid --min-lift "${values["min-lift"]}". Expected a number in [0, 1].\n`);
-          return 1;
-        }
-        thresholds.minLiftOverBaseline = parsed;
-        thresholds.minLiftOverPlatitude = parsed;
-      }
-      if (values["max-bad-rate"] !== undefined) {
-        const parsed = Number.parseFloat(values["max-bad-rate"]);
-        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
-          writeErr(io, `Invalid --max-bad-rate "${values["max-bad-rate"]}". Expected a number in [0, 1].\n`);
-          return 1;
-        }
-        thresholds.maxBadOutputRate = parsed;
-      }
-      const report = await runSoulDriftEvaluation({
-        candidateRules,
-        candidateSoulPack,
-        suite,
-        thresholds,
-      });
-      if (values.json) {
-        printJson(io, report);
-      } else {
-        const md = formatSoulDriftMarkdown(report);
-        writeOut(io, md.endsWith("\n") ? md : `${md}\n`);
-      }
-      return report.passed ? 0 : 1;
+      return await runDriftEvaluationForStore(soulStore, existsSync(paths.soulPath));
     }
 
     writeErr(
@@ -1061,6 +1142,14 @@ async function cmdClip(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   if (values.help || action === "help") {
     writeOut(io, formatClipHelp());
     return 0;
+  }
+
+  if (action !== "latest" && action !== "list" && action !== "copy" && action !== "osc52") {
+    writeErr(
+      io,
+      `Unknown clip subcommand "${action}". Expected: latest, list, copy [id] [--alt <n>], osc52 [id] [--alt <n>].\n`,
+    );
+    return 1;
   }
 
   let altIndex: number | undefined;
@@ -1841,7 +1930,6 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
   });
 
   const paths = resolveTabPaths(undefined, env);
-  ensureTabHome(paths);
   const config = loadConfig(paths);
   const projectKey = values.cwd ? deriveProjectIdentity(values.cwd).projectKey : undefined;
   const agent = values.agent && isAgentId(values.agent) ? values.agent : undefined;
@@ -1905,12 +1993,12 @@ async function cmdEval(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
       formatUnsupportedStandaloneReplayError,
     },
   ] = await Promise.all([loadStorageModule(), loadSoulModule(), loadEvalModule()]);
-  const db = openTabDatabase(paths.dbPath);
+  const dbExists = existsSync(paths.dbPath);
+  const db = openTabDatabase(dbExists ? paths.dbPath : ":memory:");
   try {
     const historyStore = new HistoryStore(db);
     const predictionStore = new PredictionStore(db);
-    const soulStore = new SoulStore({ soulPath: paths.soulPath, db });
-    soulStore.ensureInitialized();
+    const soulStore = new SoulStore({ soulPath: paths.soulPath, ...(dbExists ? { db } : {}) });
 
     let modelRunner:
       | ReturnType<typeof createLiveAdapterReplayRunner>
@@ -2091,6 +2179,20 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
   });
 
   const action = positionals[0] ?? "status";
+  if (
+    action !== "status" &&
+    action !== "enable" &&
+    action !== "disable" &&
+    action !== "disarm" &&
+    action !== "arm" &&
+    action !== "resume"
+  ) {
+    writeErr(
+      io,
+      `Unknown v2 subcommand "${action}". Expected: status, enable, disable, disarm, arm, resume.\n`,
+    );
+    return 1;
+  }
   const paths = resolveTabPaths(undefined, env);
   const config = loadConfig(paths);
 
@@ -2442,12 +2544,17 @@ async function cmdV2(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promise
         saveConfig(config, paths);
       }
 
-      // Check whether a broader scope (e.g. "*") in EITHER config.json OR SQLite state
-      // still keeps this scope disarmed.
+      // Check whether a broader scope (e.g. "*", parent project path, or agent-agnostic session:<id>)
+      // in EITHER config.json OR SQLite state still keeps this scope disarmed.
+      const { doesDisarmScopeCoverScope } = await loadGovernanceModule();
       const remainingPersistedScopes = predictionStore.listDisarmedScopes();
-      const isBlockingScope = (entry: DisarmedScope): boolean =>
-        entry.forbidden !== false &&
-        (entry.scope.trim() === "*" || entry.scope.trim() === scope);
+      const isBlockingScope = (entry: DisarmedScope): boolean => {
+        if (entry.forbidden === false) return false;
+        if (entry.workKeys && entry.workKeys.length > 0) {
+          return entry.workKeys.includes(scope);
+        }
+        return doesDisarmScopeCoverScope(entry.scope, scope);
+      };
       const blockingConfigScopes = remainingConfigScopes.filter(isBlockingScope);
       const blockingPersistedScopes = remainingPersistedScopes.filter(isBlockingScope);
       if (blockingConfigScopes.length > 0 || blockingPersistedScopes.length > 0) {

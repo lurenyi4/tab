@@ -312,12 +312,64 @@ export function evaluateProgressState(
   return "progressed";
 }
 
-function isPathInsideOrEqual(childPath: string, parentPath: string): boolean {
+export function isPathInsideOrEqual(childPath: string, parentPath: string): boolean {
   const normChild = resolve(childPath);
   const normParent = resolve(parentPath);
   if (normChild === normParent) return true;
   const prefix = normParent.endsWith(sep) ? normParent : `${normParent}${sep}`;
   return normChild.startsWith(prefix);
+}
+
+function extractScopeProjectPath(rawScope: string): string | null {
+  const trimmed = rawScope.trim();
+  const candidatePath = trimmed.startsWith("project:")
+    ? trimmed.slice("project:".length).trim()
+    : trimmed;
+  if (
+    candidatePath &&
+    candidatePath !== "*" &&
+    !candidatePath.startsWith("session:") &&
+    (candidatePath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(candidatePath))
+  ) {
+    return candidatePath;
+  }
+  return null;
+}
+
+/**
+ * Determine whether `broaderScope` hierarchically covers `targetScope` under the
+ * same rules used by `evaluateDisarmScopes()`:
+ * - `"*"` covers every scope
+ * - exact trimmed match
+ * - parent project path (`project:<parentPath>` or `<parentPath>`) covering a
+ *   child project path (`project:<childPath>` or `<childPath>`)
+ * - agent-agnostic `session:<id>` covering agent-scoped `session:<agent>:<id>`
+ */
+export function doesDisarmScopeCoverScope(broaderScope: string, targetScope: string): boolean {
+  const broader = broaderScope.trim();
+  const target = targetScope.trim();
+  if (!broader || !target) return false;
+  if (broader === "*" || broader === target) return true;
+
+  // Agent-agnostic `session:<id>` covers `session:<agent>:<id>`
+  if (broader.startsWith("session:") && target.startsWith("session:")) {
+    const broaderRest = broader.slice("session:".length).trim();
+    const targetRest = target.slice("session:".length).trim();
+    const colonIdx = targetRest.indexOf(":");
+    if (colonIdx > 0 && targetRest.slice(colonIdx + 1) === broaderRest) {
+      return true;
+    }
+    return false;
+  }
+
+  // Project path containment (`project:<parentPath>` / `<parentPath>` covering child path)
+  const broaderPath = extractScopeProjectPath(broader);
+  const targetPath = extractScopeProjectPath(target);
+  if (broaderPath && targetPath) {
+    return isPathInsideOrEqual(targetPath, broaderPath);
+  }
+
+  return false;
 }
 
 /**

@@ -1237,7 +1237,11 @@ export class SoulStore {
             input.confidence ?? Math.min(0.95, 0.55 + mergedEvidence.length * 0.1),
           ),
         );
-        const nextStatus = deriveRuleStatus(mergedEvidence, mergedProjects, input.status);
+        const nextStatus = deriveRuleStatus(
+          mergedEvidence,
+          mergedProjects,
+          input.status ?? (existing.status === "confirmed" ? "confirmed" : undefined),
+        );
 
         nextRule = {
           ...existing,
