@@ -53,6 +53,11 @@ import {
   type ParsedPrediction,
 } from "../predictor/index.ts";
 import { openTabDatabase } from "../storage/db.ts";
+import {
+  diagnoseFailure,
+  getVerifyStatusWord,
+  scrubInternalJargon,
+} from "../ux/index.ts";
 
 export type VerifyProbeName =
   | "model_fidelity"
@@ -831,7 +836,11 @@ export async function runLiveVerification(
   };
 }
 
-export function formatLiveVerificationMarkdown(report: LiveVerificationReport): string {
+export function formatLiveVerificationMarkdown(
+  report: LiveVerificationReport,
+  options: { verbose?: boolean } = {},
+): string {
+  const verbose = options.verbose === true;
   const lines: string[] = [
     `# tab verify — ${report.passed ? "PASSED" : "FAILED"}`,
     "",
@@ -848,7 +857,7 @@ export function formatLiveVerificationMarkdown(report: LiveVerificationReport): 
     } else if (report.summary.passed === 0) {
       lines.push(
         report.summary.skippedUnsupported > 0
-          ? "Reason: 0 standalone-capable agent CLIs verified (targeted agents were uninstalled or do not support standalone out-of-process probes, e.g. codex/pi); failing closed rather than reporting a false-positive pass."
+          ? "Reason: 0 standalone-capable agent CLIs verified (targeted agents were uninstalled or do not support standalone single-turn verification, e.g. codex/pi); failing closed rather than reporting a false-positive pass."
           : "Reason: 0 installed agent CLIs verified; failing closed rather than reporting a false-positive pass.",
       );
     }
@@ -856,13 +865,35 @@ export function formatLiveVerificationMarkdown(report: LiveVerificationReport): 
   lines.push("");
 
   for (const agentReport of report.agents) {
+    const agentWord = getVerifyStatusWord(agentReport.status);
+    const statusLabel =
+      verbose || agentReport.status === "skipped_unsupported_standalone"
+        ? `${agentWord.pill} (${agentReport.status.toUpperCase()})`
+        : agentWord.pill;
     lines.push(
-      `## ${agentReport.agent} — ${agentReport.status.toUpperCase()}${agentReport.model ? ` (model=${agentReport.model})` : ""}`,
+      `## ${agentReport.agent} — ${statusLabel}${agentReport.model ? ` (model=${agentReport.model})` : ""}`,
     );
+    if (!verbose) {
+      lines.push(`Status: ${agentWord.end}`);
+    }
     for (const probe of agentReport.probes) {
-      lines.push(`- [${probe.status}] ${probe.probe}: ${probe.summary}`);
+      const probeWord = getVerifyStatusWord(probe.status);
+      const probeBadge = verbose ? probe.status : probeWord.pill;
+      const summaryText = verbose ? probe.summary : scrubInternalJargon(probe.summary);
+      lines.push(`- [${probeBadge}] ${probe.probe}: ${summaryText}`);
+      if (probe.status === "failed" || probe.status === "unverified") {
+        const diag = diagnoseFailure(probe.summary, `${agentReport.agent} ${probe.probe}`);
+        lines.push(`  - Boundary: ${diag.boundaryLabel} | Next action: ${diag.nextAction}`);
+        if (verbose && probe.details) {
+          lines.push(`  - Raw details: ${JSON.stringify(probe.details)}`);
+        }
+      }
     }
     lines.push("");
+  }
+
+  if (!verbose) {
+    lines.push("Tip: run `tab verify --verbose` for raw probe status codes and technical details.");
   }
 
   return `${lines.join("\n").trimEnd()}\n`;
