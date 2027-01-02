@@ -335,6 +335,32 @@ describe("Pillar 2: Internal-jargon scrubbing, honest 4-boundary attribution & n
     const verboseText = formatPlainDiagnostic(localDiag, { verbose: true });
     assert.match(verboseText, /Technical detail:/);
   });
+
+  it("does not misattribute local FS/config/hook/statusLine/binary errors mentioning vendor names as vendor_model (CR-4)", () => {
+    const cases: Array<[string, string]> = [
+      ["ENOENT: no such file or directory, open '/home/user/.gemini/antigravity-cli/settings.json'", "gemini settings ENOENT"],
+      ["EACCES: permission denied, open '/home/user/.gemini/antigravity-cli/hooks.json'", "gemini hooks EACCES"],
+      ["EPERM: operation not permitted updating statusLine for anthropic", "anthropic statusLine EPERM"],
+      ["openai binary not found on PATH", "openai binary missing"],
+      ["Invalid JSON contract in ~/.tab/config.json for gemini", "local config.json takes precedence"],
+    ];
+
+    for (const [msg, label] of cases) {
+      const diag = diagnoseFailure(msg);
+      assert.equal(diag.boundary, "local_cli_config", `${label} must attribute to local_cli_config`);
+      assert.equal(diag.boundaryLabel, "Local CLI / Config");
+    }
+
+    const explicitVendorCases = [
+      "OpenAI API error: model not found",
+      "Anthropic provider error: service overloaded",
+      "Gemini quota exceeded while predicting",
+    ];
+    for (const msg of explicitVendorCases) {
+      const diag = diagnoseFailure(msg);
+      assert.equal(diag.boundary, "vendor_model", `"${msg}" must attribute to vendor_model`);
+    }
+  });
 });
 
 describe("Pillar 4: Dual-Citizen Architecture (sanitized machine-readable JSON contract)", () => {
@@ -406,13 +432,28 @@ describe("Pillar 4: Dual-Citizen Architecture (sanitized machine-readable JSON c
     assert.equal(doctorJson.code, 0);
     const doctorParsed = JSON.parse(doctorJson.stdout) as {
       contract: { surface: string; sanitized: boolean; permissionBoundary: string; humanControl: { interrupt: string } };
-      disclosure: { inspectedTools: unknown[] };
+      disclosure: { inspectedTools: unknown[]; privacyBoundary: string };
     };
     assert.equal(doctorParsed.contract.surface, "machine");
     assert.equal(doctorParsed.contract.sanitized, true);
     assert.equal(doctorParsed.contract.permissionBoundary, "read_only");
     assert.match(doctorParsed.contract.humanControl.interrupt, /tab v2 disarm/);
     assert.equal(doctorParsed.disclosure.inspectedTools.length, 4);
+    assert.notEqual(doctorParsed.disclosure.privacyBoundary, "[REDACTED_NO_AI]");
+    assert.match(doctorParsed.disclosure.privacyBoundary, /no-AI opt-out markers\/fields/i);
+    assert.match(doctorParsed.disclosure.privacyBoundary, /machine JSON output/i);
+
+    const initJson = await invokeCli(["init", "--discover", "--yes", "--json"], {
+      env,
+      cwd: repoDir,
+      registry: new AdapterRegistry([makeMockAdapter("claude", { overall: "ready" })]),
+    });
+    assert.equal(initJson.code, 0, initJson.stderr);
+    const initParsed = JSON.parse(initJson.stdout) as {
+      discovery: { disclosure: { privacyBoundary: string } };
+    };
+    assert.notEqual(initParsed.discovery.disclosure.privacyBoundary, "[REDACTED_NO_AI]");
+    assert.match(initParsed.discovery.disclosure.privacyBoundary, /no-AI opt-out markers\/fields/i);
   });
 });
 

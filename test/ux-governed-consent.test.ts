@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, it } from "node:test";
 import {
   AdapterRegistry,
   ClaudeAdapter,
   HistoryStore,
+  PredictionStore,
+  SoulCalibrator,
   SoulStore,
   buildDiscoveryDisclosure,
   buildSoulReviewItems,
+  createTtyConfirm,
   openTabDatabase,
   resolveTabPaths,
   runCli,
@@ -200,6 +204,60 @@ describe("Pillar 3: Explicit opt-in consent & boundary disclosure for local tool
     const disclosure = buildDiscoveryDisclosure({ operation: "init", cwd: repoDir });
     assert.equal(disclosure.inspectedTools.length, 4);
   });
+
+  it("prints disclosure before prompting in non-JSON mode without duplicating it, and supports createTtyConfirm (CR-2)", async () => {
+    const tabHome = makeTempDir("tab-ux-order-home-");
+    const repoDir = makeTempDir("tab-ux-order-repo-");
+    let doctorCalls = 0;
+    const registry = new AdapterRegistry([makeDiscoveryMockAdapter(() => { doctorCalls++; })]);
+
+    let stdout = "";
+    let disclosureSeenBeforePrompt = false;
+    const code = await runCli(["init", "--discover", "--cwd", repoDir], {
+      env: { ...process.env, TAB_HOME: tabHome },
+      cwd: repoDir,
+      registry,
+      stdout: (chunk) => {
+        stdout += chunk;
+      },
+      stderr: () => {},
+      confirm: async (prompt) => {
+        assert.match(prompt, /\[y\/N\]/);
+        disclosureSeenBeforePrompt = stdout.includes("Local Discovery Scope & Boundaries (read-only):");
+        return true;
+      },
+    });
+    assert.equal(code, 0);
+    assert.equal(doctorCalls, 1);
+    assert.equal(disclosureSeenBeforePrompt, true, "Disclosure MUST be printed before confirm prompt");
+    const occurrences = stdout.split("Local Discovery Scope & Boundaries (read-only):").length - 1;
+    assert.equal(occurrences, 1, "Disclosure MUST NOT be duplicated after confirm prompt");
+
+    const runTtyCase = async (inputChunk: string | null): Promise<{ accepted: boolean; prompted: string }> => {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      let prompted = "";
+      output.on("data", (chunk: Buffer) => {
+        prompted += chunk.toString("utf8");
+      });
+      const confirm = createTtyConfirm({ input, output });
+      const promise = confirm("Proceed? [y/N] ");
+      if (inputChunk !== null) {
+        input.write(inputChunk);
+      }
+      input.end();
+      const accepted = await promise;
+      return { accepted, prompted };
+    };
+
+    const yesShort = await runTtyCase("y\n");
+    assert.equal(yesShort.accepted, true);
+    assert.match(yesShort.prompted, /Proceed\? \[y\/N\]/);
+    assert.equal((await runTtyCase("YES\n")).accepted, true);
+    assert.equal((await runTtyCase("n\n")).accepted, false);
+    assert.equal((await runTtyCase("\n")).accepted, false);
+    assert.equal((await runTtyCase(null)).accepted, false);
+  });
 });
 
 describe("Pillar 5: Governed Autonomy (Impact & Evidence previews + SOUL conflict resolution)", () => {
@@ -321,6 +379,21 @@ describe("Pillar 5: Governed Autonomy (Impact & Evidence previews + SOUL conflic
       { env, cwd: repoDir },
     );
     assert.equal(keepOld.code, 0, keepOld.stderr);
+    const keepOldPayload = JSON.parse(keepOld.stdout) as {
+      applied: boolean;
+      choice: string;
+      contract: { permissionBoundary: string };
+    };
+    assert.equal(keepOldPayload.applied, true);
+    assert.equal(keepOldPayload.choice, "keep_old");
+    assert.equal(keepOldPayload.contract.permissionBoundary, "local_state_write");
+
+    const declinedPath = join(tabHome, "state", "soul-declined.json");
+    assert.equal(existsSync(declinedPath), true, "keep-old MUST persist state/soul-declined.json");
+    if (process.platform !== "win32") {
+      assert.equal(statSync(declinedPath).mode & 0o777, 0o600);
+    }
+
     const rulesAfterOld = await invokeCli(["soul", "rules", "--json"], { env, cwd: repoDir });
     const rulesAfterOldJson = JSON.parse(rulesAfterOld.stdout) as {
       rules: Array<{ id: string; status: string }>;
@@ -328,6 +401,62 @@ describe("Pillar 5: Governed Autonomy (Impact & Evidence previews + SOUL conflic
     assert.ok(
       rulesAfterOldJson.rules.some((r) => r.id === "rule_custom_tests_slot" && r.status === "confirmed"),
       "Existing rule MUST remain confirmed after keep-old",
+    );
+
+    // Declined candidate MUST be skipped in both `tab soul review` and `calibrateFromHistory()`
+    const reviewAfterDecline = await invokeCli(["soul", "review", "--json"], { env, cwd: repoDir });
+    assert.equal(reviewAfterDecline.code, 0, reviewAfterDecline.stderr);
+    const reviewAfterDeclineJson = JSON.parse(reviewAfterDecline.stdout) as {
+      count: number;
+      items: Array<{ ruleId: string }>;
+    };
+    assert.equal(
+      reviewAfterDeclineJson.items.some((i) => i.ruleId === "rule_verify_tests_before_finish"),
+      false,
+      "Declined candidate MUST NOT reappear in tab soul review without new evidence",
+    );
+
+    const dbCheck = openTabDatabase(paths.dbPath);
+    try {
+      const calibrator = new SoulCalibrator({
+        soulStore: new SoulStore({ soulPath: paths.soulPath, db: dbCheck }),
+        historyStore: new HistoryStore(dbCheck),
+        predictionStore: new PredictionStore(dbCheck),
+      });
+      const calRes = calibrator.calibrateFromHistory();
+      assert.equal(
+        calRes.promotedRules.some((r) => r.rule?.id === "rule_verify_tests_before_finish"),
+        false,
+        "SoulCalibrator.calibrateFromHistory() MUST skip declined candidate on unchanged evidence",
+      );
+
+      // Ingest genuinely new evidence so the candidate re-surfaces for review
+      const historyStore = new HistoryStore(dbCheck);
+      historyStore.ingestMessage({
+        agent: "claude",
+        sessionId: "s-rev-4",
+        projectKey: "proj-d",
+        projectRoot: "/proj-d",
+        sourceMessageId: "m-rev-4",
+        messageIndex: 0,
+        role: "user",
+        text: "Always run unit tests first before finishing new modules.",
+        provenance: "human_direct",
+        timestamp: "2027-01-01T13:00:00.000Z",
+      });
+    } finally {
+      dbCheck.close();
+    }
+
+    const reviewAfterNewEvidence = await invokeCli(["soul", "review", "--json"], { env, cwd: repoDir });
+    assert.equal(reviewAfterNewEvidence.code, 0, reviewAfterNewEvidence.stderr);
+    const reviewAfterNewEvidenceJson = JSON.parse(reviewAfterNewEvidence.stdout) as {
+      items: Array<{ ruleId: string }>;
+    };
+    assert.equal(
+      reviewAfterNewEvidenceJson.items.some((i) => i.ruleId === "rule_verify_tests_before_finish"),
+      true,
+      "Declined candidate MUST re-surface once genuinely new evidence arrives",
     );
 
     const keepNew = await invokeCli(
@@ -346,6 +475,13 @@ describe("Pillar 5: Governed Autonomy (Impact & Evidence previews + SOUL conflic
         (r) => r.id === "rule_verify_tests_before_finish" && r.status === "confirmed",
       ),
       "New rule MUST be confirmed after keep-new",
+    );
+
+    const verifyClearedStore = new SoulStore({ soulPath: paths.soulPath });
+    assert.equal(
+      verifyClearedStore.getDeclinedCandidate("rule_verify_tests_before_finish"),
+      null,
+      "keep-new MUST clear declined candidate record",
     );
 
     assert.deepEqual(buildSoulReviewItems([], []), []);

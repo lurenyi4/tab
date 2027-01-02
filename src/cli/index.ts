@@ -53,6 +53,7 @@ import {
   buildMachineContract,
   buildSoulReviewItems,
   buildV2MutationUndoNote,
+  createTtyConfirm,
   diagnoseFailure,
   evaluateDiscoveryConsent,
   formatDiscoveryDisclosure,
@@ -206,7 +207,24 @@ async function cmdInit(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
         }
       | undefined;
 
+    let disclosurePrinted = false;
+
     if (values.discover || values["consent-scan"] || values["no-scan"]) {
+      const disclosure = buildDiscoveryDisclosure({
+        operation: "init",
+        cwd,
+        env,
+      });
+
+      if (!values.json) {
+        writeOut(io, `${formatDiscoveryDisclosure(disclosure)}\n\n`);
+        disclosurePrinted = true;
+      }
+
+      const isRealTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+      const confirmFn =
+        io.confirm ?? (isRealTty && !values.json ? createTtyConfirm() : undefined);
+
       const decision = await evaluateDiscoveryConsent({
         operation: "init",
         cwd,
@@ -214,7 +232,7 @@ async function cmdInit(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
         yes: Boolean(values.yes),
         consentScan: Boolean(values["consent-scan"]),
         declineScan: Boolean(values["no-scan"]),
-        confirm: io.confirm,
+        confirm: confirmFn,
       });
 
       if (decision.granted) {
@@ -262,7 +280,9 @@ async function cmdInit(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
         "  Boundary: 100% local state (~/.tab, 0700/0600); 0 extra cloud LLM calls.",
       ];
       if (discovery) {
-        lines.push("", formatDiscoveryDisclosure(discovery.disclosure));
+        if (!disclosurePrinted) {
+          lines.push("", formatDiscoveryDisclosure(discovery.disclosure));
+        }
         if (discovery.consented && discovery.adapters) {
           lines.push("", "Discovered Local Coding Agents:");
           for (const rep of discovery.adapters) {
@@ -802,7 +822,7 @@ async function cmdSoul(args: string[], io: CliIo, env: NodeJS.ProcessEnv): Promi
         printJson(io, {
           ...resolution,
           contract: buildMachineContract({
-            permissionBoundary: choice === "keep_new" ? "local_state_write" : "read_only",
+            permissionBoundary: "local_state_write",
             override: `tab soul revert ${ruleId}`,
             interrupt: "tab soul undo",
             rollback: "tab soul undo",
