@@ -22,7 +22,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { ProjectIdentity, VisibleTurn } from "../../core/index.ts";
-import { deriveProjectIdentity, scanJsonlHeadLines } from "../../core/index.ts";
+import { deriveProjectIdentity, readJsonlFromByteOffset, scanJsonlHeadLines } from "../../core/index.ts";
 import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
 
 export interface PiTranscriptParseOptions extends TranscriptParseOptions {
@@ -168,8 +168,16 @@ export async function parsePiTranscript(
   let provider: string | undefined;
 
   let rawContent: string;
+  let nextByteOffset: number | undefined;
   try {
-    rawContent = await readFile(transcriptPath, "utf8");
+    if (options.fromByteOffset !== undefined && options.fromByteOffset > 0) {
+      const slice = await readJsonlFromByteOffset(transcriptPath, options.fromByteOffset);
+      rawContent = slice.content;
+      nextByteOffset = slice.nextByteOffset;
+    } else {
+      rawContent = await readFile(transcriptPath, "utf8");
+      nextByteOffset = Buffer.byteLength(rawContent, "utf8");
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     warnings.push(`Failed to read Pi session file: ${msg}`);
@@ -421,6 +429,7 @@ export async function parsePiTranscript(
     ...(latestUsedTokens !== undefined
       ? { contextWindow: { usedTokens: latestUsedTokens } }
       : {}),
+    ...(nextByteOffset !== undefined ? { nextByteOffset } : {}),
     warnings,
   };
 }

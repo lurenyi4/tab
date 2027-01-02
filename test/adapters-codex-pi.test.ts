@@ -332,7 +332,8 @@ describe("CodexAdapter — RFC-6455 WS-over-UDS thread/sample & safety invariant
       assert.equal(hitRes.stale, false);
       assert.equal(hitRes.toolCallBlocked, false);
       assert.equal(hitRes.responseId, "resp_hit_1");
-      assert.equal(hitRes.model, "gpt-6.3-astra");
+      assert.equal(hitRes.model, undefined);
+      assert.equal(hitRes.configuredModel, "gpt-6.3-astra");
       assert.ok(hitRes.rawText?.includes("Run pnpm test"));
       assert.equal(hitRes.cacheMetrics.status, "verified_hit");
       assert.equal(hitRes.cacheMetrics.cachedInputTokens, 8_500);

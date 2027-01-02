@@ -728,18 +728,30 @@ export class ClaudeAdapter implements AgentAdapter {
 
     const userSettingsPath = resolveClaudeSettingsPath("user", undefined, this.installerOptions);
     const userInspect = inspectClaudeSettingsHooks(userSettingsPath);
+    let projInspect: ReturnType<typeof inspectClaudeSettingsHooks> | null = null;
+    if (cwd) {
+      const projectSettingsPath = resolveClaudeSettingsPath("project", cwd, this.installerOptions);
+      if (projectSettingsPath !== userSettingsPath) {
+        projInspect = inspectClaudeSettingsHooks(projectSettingsPath);
+      }
+    }
+
+    if (userInspect.disableAllHooks || projInspect?.disableAllHooks) {
+      return {
+        enforced: false,
+        reason:
+          "Pre-launch tool-constraint proof failed: Claude settings.json has `disableAllHooks: true`, which disables the mandatory PreToolUse guard. Remove `disableAllHooks: true` before running predictions.",
+      };
+    }
+
     let hasGuardBlock = userInspect.hasPreToolGuardOnFailureBlock;
     let hasGuardWithoutBlock = userInspect.hasPreToolGuard && !hasGuardBlock;
 
-    if (!hasGuardBlock && cwd) {
-      const projectSettingsPath = resolveClaudeSettingsPath("project", cwd, this.installerOptions);
-      if (projectSettingsPath !== userSettingsPath) {
-        const projInspect = inspectClaudeSettingsHooks(projectSettingsPath);
-        if (projInspect.hasPreToolGuardOnFailureBlock) {
-          hasGuardBlock = true;
-        } else if (projInspect.hasPreToolGuard) {
-          hasGuardWithoutBlock = true;
-        }
+    if (!hasGuardBlock && projInspect) {
+      if (projInspect.hasPreToolGuardOnFailureBlock) {
+        hasGuardBlock = true;
+      } else if (projInspect.hasPreToolGuard) {
+        hasGuardWithoutBlock = true;
       }
     }
 
@@ -747,7 +759,7 @@ export class ClaudeAdapter implements AgentAdapter {
       return {
         enforced: false,
         reason: hasGuardWithoutBlock
-          ? `Pre-launch tool-constraint proof failed: Claude PreToolUse guard is missing onFailure: "block". Re-run \`tab install claude\`.`
+          ? `Pre-launch tool-constraint proof failed: Claude PreToolUse guard must use a catch-all matcher ("*"/""/omitted), type: "command", and onFailure: "block". Re-run \`tab install claude\`.`
           : `Pre-launch tool-constraint proof failed: mandatory Claude PreToolUse guard (\`hook claude pretool-guard\` with \`onFailure: "block"\`) is not installed. Run \`tab install claude\`.`,
       };
     }

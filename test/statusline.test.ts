@@ -392,6 +392,14 @@ describe("statusline: CLI `tab statusline`, fast state lookup & SQLite read-only
       projectKey,
       createdAt: nowIso,
       updatedAt: nowIso,
+      clipboard: {
+        written: true,
+        status: "written",
+        managerStatus: "written",
+        backend: "pbcopy",
+        writtenAt: nowIso,
+        ownerPid: process.pid,
+      },
     }));
 
     const stdinA = JSON.stringify({
@@ -839,6 +847,7 @@ describe("statusline: Antigravity native statusLine installer & stdin JSON", () 
       env,
       platform: "darwin",
       nowMs,
+      isClipboardOwnerLive: () => true,
     });
     assert.equal(report.effectiveWidth, 96);
     assert.equal(report.snapshot?.agent, "antigravity");

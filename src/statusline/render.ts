@@ -273,7 +273,10 @@ export function resolveStatuslineViewModel(
       ? true
       : options.activeClipboard !== null &&
         options.activeClipboard.predictionId === snapshot.predictionId;
-  const ownershipConfirmedLive = options.clipboardOwnershipLive !== false;
+  const ownershipConfirmedLive =
+    options.clipboardOwnershipLive === undefined
+      ? true
+      : options.clipboardOwnershipLive === true;
   const clipboardReady = snapshotClaimsWritten && matchesActiveClipboard && ownershipConfirmedLive;
 
   if (clipboardReady) {

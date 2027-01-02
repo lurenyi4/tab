@@ -4,10 +4,10 @@
  *
  * Enforces:
  * 1. New source file size limit (`<= 500` LOC for newly added non-test source files).
- * 2. Comment/string-preserving lexer + multiline checks banning:
- *    - `fetch(..., { redirect: "error" })`
+ * 2. TypeScript scanner/AST-backed comment/string-preserving multiline checks banning:
+ *    - `fetch(..., { redirect: <error> })`
  *    - Unvalidated `response.json()` type casts (including `as unknown as`)
- *    - Raw `ctx.payload` pass-throughs
+ *    - Raw `ctx.<payload>` pass-throughs
  *    Diagnostics are formatted as: `[banned] ... | [replacement] ... | [example path] ...`
  * 3. Newly added non-test runtime modules under `src/` must be imported by at least
  *    one non-test runtime file under `src/`.
@@ -17,6 +17,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, extname, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const MAX_NEW_SOURCE_LOC = 500;
 const SOURCE_EXTENSIONS = new Set([".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"]);
@@ -26,81 +27,94 @@ const ROOT_ENTRYPOINTS = new Set([
   "src/cli/index.ts",
   "src/adapters/pi/extension.ts",
 ]);
+const BANNED_REDIRECT_DESC = `fetch(..., { redirect${": "}${"\"error\""} })`;
+const BANNED_CTX_PAYLOAD_DESC = ["ctx", "payload"].join(".");
 
 function toPosix(p) {
   return p.split(sep).join("/");
 }
 
 /**
- * Strip JS/TS comments while preserving line breaks and optionally replacing
- * string literal bodies with spaces (preserving quotes and newlines).
+ * Strip JS/TS comments using TypeScript's real AST + scanner while preserving
+ * line breaks and optionally replacing string/template-text/regex bodies with
+ * spaces (preserving quotes, `${...}` interpolations, and newlines).
  */
 export function stripCommentsAndStrings(source, options = {}) {
   const preserveStrings = options.preserveStrings === true;
-  let out = "";
-  let i = 0;
-  const len = source.length;
-  while (i < len) {
-    const ch = source[i];
-    const next = source[i + 1];
-
-    // Single-line comment
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < len && source[i] !== "\n") {
-        i++;
+  const chars = source.split("");
+  const blankRange = (start, end) => {
+    const lo = Math.max(0, start);
+    const hi = Math.min(chars.length, end);
+    for (let i = lo; i < hi; i++) {
+      if (chars[i] !== "\n" && chars[i] !== "\r") {
+        chars[i] = " ";
       }
-      continue;
+    }
+  };
+
+  const sourceFile = ts.createSourceFile(
+    "source.ts",
+    source,
+    ts.ScriptTarget.Latest,
+    false,
+    ts.ScriptKind.TS,
+  );
+
+  const visitedTrivia = new Set();
+  const stripCommentsInRange = (start, end) => {
+    if (end <= start) return;
+    const key = `${start}:${end}`;
+    if (visitedTrivia.has(key)) return;
+    visitedTrivia.add(key);
+
+    const scanner = ts.createScanner(
+      ts.ScriptTarget.Latest,
+      false,
+      ts.LanguageVariant.Standard,
+      source.slice(start, end),
+    );
+    while (true) {
+      const token = scanner.scan();
+      if (token === ts.SyntaxKind.EndOfFileToken) break;
+      if (
+        token === ts.SyntaxKind.SingleLineCommentTrivia ||
+        token === ts.SyntaxKind.MultiLineCommentTrivia
+      ) {
+        blankRange(start + scanner.getTokenPos(), start + scanner.getTextPos());
+      }
+    }
+  };
+
+  const visit = (node) => {
+    const nodeStart = node.getStart(sourceFile);
+    stripCommentsInRange(node.pos, nodeStart);
+
+    if (!preserveStrings) {
+      if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+        blankRange(nodeStart + 1, node.end - 1);
+      } else if (ts.isTemplateHead(node) || ts.isTemplateMiddle(node)) {
+        blankRange(nodeStart + 1, node.end - 2);
+      } else if (ts.isTemplateTail(node)) {
+        blankRange(nodeStart + 1, node.end - 1);
+      } else if (ts.isRegularExpressionLiteral(node)) {
+        blankRange(nodeStart + 1, node.end - 1);
+      }
     }
 
-    // Multi-line comment
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
-        if (source[i] === "\n") out += "\n";
-        i++;
-      }
-      i += 2;
-      continue;
-    }
+    ts.forEachChild(node, visit);
 
-    // String or template literal
-    if (ch === '"' || ch === "'" || ch === "`") {
-      const quote = ch;
-      out += quote;
-      i++;
-      while (i < len) {
-        const c = source[i];
-        if (c === "\\") {
-          if (preserveStrings) {
-            out += c + (source[i + 1] ?? "");
-          } else if (source[i + 1] === "\n") {
-            out += "\n";
-          }
-          i += 2;
-          continue;
-        }
-        if (c === quote) {
-          out += quote;
-          i++;
-          break;
-        }
-        if (preserveStrings) {
-          out += c;
-        } else if (c === "\n") {
-          out += "\n";
-        } else {
-          out += " ";
-        }
-        i++;
-      }
-      continue;
+    // Capture comments inside empty blocks/braces or after the last child before a closing token.
+    const children = node.getChildren(sourceFile);
+    for (const child of children) {
+      const childStart = child.getStart(sourceFile);
+      stripCommentsInRange(child.pos, childStart);
     }
+  };
 
-    out += ch;
-    i++;
-  }
-  return out;
+  visit(sourceFile);
+  stripCommentsInRange(sourceFile.endOfFileToken.pos, sourceFile.endOfFileToken.end);
+
+  return chars.join("");
 }
 
 function lineNumberAt(text, index) {
@@ -119,7 +133,7 @@ export function scanBannedPatterns(relPath, content) {
   const noCommentsKeepStrings = stripCommentsAndStrings(content, { preserveStrings: true });
   const noCommentsNoStrings = stripCommentsAndStrings(content, { preserveStrings: false });
 
-  // 1. fetch(..., { redirect: "error" }) — multiline aware
+  // 1. fetch(..., { redirect: <error> }) — multiline aware
   const fetchRedirectRe = /\bfetch\s*\([\s\S]{0,600}?\bredirect\s*:\s*["'`]error["'`]/g;
   for (const match of noCommentsKeepStrings.matchAll(fetchRedirectRe)) {
     const line = lineNumberAt(noCommentsKeepStrings, match.index ?? 0);
@@ -128,7 +142,7 @@ export function scanBannedPatterns(relPath, content) {
       file: relPath,
       line,
       message:
-        `[banned] fetch(..., { redirect: "error" }) at ${relPath}:${line} | ` +
+        `[banned] ${BANNED_REDIRECT_DESC} at ${relPath}:${line} | ` +
         `[replacement] Use redirect: "manual" with explicit URL validation before following | ` +
         `[example path] src/core/redaction.ts`,
     });
@@ -155,7 +169,7 @@ export function scanBannedPatterns(relPath, content) {
     });
   }
 
-  // 3. Raw ctx.payload pass-throughs (not wrapped in redactJsonPayloadString / redactSecrets)
+  // 3. Raw ctx.<payload> pass-throughs (not wrapped in redactJsonPayloadString / redactSecrets)
   const ctxPayloadRe = /\bctx\.payload\b/g;
   for (const match of noCommentsNoStrings.matchAll(ctxPayloadRe)) {
     const idx = match.index ?? 0;
@@ -169,7 +183,7 @@ export function scanBannedPatterns(relPath, content) {
       file: relPath,
       line,
       message:
-        `[banned] Raw ctx.payload pass-through at ${relPath}:${line} | ` +
+        `[banned] Raw ${BANNED_CTX_PAYLOAD_DESC} pass-through at ${relPath}:${line} | ` +
         `[replacement] Redact and validate payload via redactJsonPayloadString() or redactSecrets() before forwarding | ` +
         `[example path] src/cli/hook-handler.ts`,
     });

@@ -23,6 +23,7 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import {
   deriveProjectIdentity,
+  readJsonlFromByteOffset,
   scanJsonlHeadLines,
   scanJsonlTailRecords,
   sha256,
@@ -601,8 +602,20 @@ export async function parseClaudeTranscript(
 ): Promise<ClaudeTranscriptParseResult> {
   const absPath = resolve(transcriptPath);
   const fallbackSessionId = basename(absPath, ".jsonl");
+  if (options.fromByteOffset !== undefined && options.fromByteOffset > 0) {
+    const slice = await readJsonlFromByteOffset(absPath, options.fromByteOffset);
+    const parsed = parseClaudeTranscriptContent(slice.content, fallbackSessionId, options);
+    return {
+      ...parsed,
+      nextByteOffset: slice.nextByteOffset,
+    };
+  }
   const content = await readFile(absPath, "utf8");
-  return parseClaudeTranscriptContent(content, fallbackSessionId, options);
+  const parsed = parseClaudeTranscriptContent(content, fallbackSessionId, options);
+  return {
+    ...parsed,
+    nextByteOffset: Buffer.byteLength(content, "utf8"),
+  };
 }
 
 async function peekClaudeTranscriptCwd(filePath: string): Promise<string | null> {

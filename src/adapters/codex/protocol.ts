@@ -53,6 +53,8 @@ export interface CodexThreadSampleResponse {
   inputTokens: number | null;
   cachedInputTokens: number | null;
   outputTokens: number | null;
+  model?: string;
+  provider?: string;
 }
 
 export interface CodexWriterLockStatus {
@@ -890,7 +892,15 @@ function asNullableInt(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : null;
 }
 
+function asNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 function normalizeThreadSampleResponse(raw: Record<string, unknown>): CodexThreadSampleResponse {
+  const model = asNonEmptyString(raw.model);
+  const provider = asNonEmptyString(raw.provider);
   return {
     sourceTurnId: typeof raw.sourceTurnId === "string" ? raw.sourceTurnId : "",
     responseId: typeof raw.responseId === "string" ? raw.responseId : "",
@@ -898,6 +908,8 @@ function normalizeThreadSampleResponse(raw: Record<string, unknown>): CodexThrea
     inputTokens: asNullableInt(raw.inputTokens),
     cachedInputTokens: asNullableInt(raw.cachedInputTokens),
     outputTokens: asNullableInt(raw.outputTokens),
+    ...(model ? { model } : {}),
+    ...(provider ? { provider } : {}),
   };
 }
 
@@ -1008,8 +1020,10 @@ export function mapCodexSampleToBranchResponse(
       rawText: null,
       toolCallBlocked: true,
       stale: false,
-      model: sessionModel,
-      provider: sessionProvider,
+      ...(sample.model ? { model: sample.model } : {}),
+      ...(sample.provider ? { provider: sample.provider } : {}),
+      ...(sessionModel ? { configuredModel: sessionModel } : {}),
+      ...(sessionProvider ? { configuredProvider: sessionProvider } : {}),
       responseId: sample.responseId || undefined,
       cacheMetrics: buildCodexCacheMetrics(
         sample,
@@ -1023,8 +1037,10 @@ export function mapCodexSampleToBranchResponse(
     rawText: sample.text,
     toolCallBlocked: false,
     stale: false,
-    model: sessionModel,
-    provider: sessionProvider,
+    ...(sample.model ? { model: sample.model } : {}),
+    ...(sample.provider ? { provider: sample.provider } : {}),
+    ...(sessionModel ? { configuredModel: sessionModel } : {}),
+    ...(sessionProvider ? { configuredProvider: sessionProvider } : {}),
     responseId: sample.responseId || undefined,
     cacheMetrics: buildCodexCacheMetrics(sample, latencyMs),
   };
@@ -1042,8 +1058,8 @@ export function mapCodexSampleErrorToBranchResponse(
     rawText: null,
     toolCallBlocked: false,
     stale: isStale,
-    model: sessionModel,
-    provider: sessionProvider,
+    ...(sessionModel ? { configuredModel: sessionModel } : {}),
+    ...(sessionProvider ? { configuredProvider: sessionProvider } : {}),
     cacheMetrics: buildUnverifiedCodexCacheMetrics(
       latencyMs,
       isStale ? `codex_sample_stale: ${message}` : `codex_sample_error: ${message}`,

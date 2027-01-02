@@ -21,6 +21,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   deriveProjectIdentity,
+  readJsonlFromByteOffset,
   scanJsonlTailRecords,
   type ProjectIdentity,
   type SessionRef,
@@ -449,8 +450,18 @@ export async function parseAntigravityTranscript(
 ): Promise<AntigravityTranscriptParseResult> {
   const resolvedFile = resolveAntigravityTranscriptFile(transcriptPath);
   const sessionId = inferConversationIdFromTranscriptPath(resolvedFile);
-  const content = await readFile(resolvedFile, "utf8");
+  let content: string;
+  let nextByteOffset: number;
+  if (options.fromByteOffset !== undefined && options.fromByteOffset > 0) {
+    const slice = await readJsonlFromByteOffset(resolvedFile, options.fromByteOffset);
+    content = slice.content;
+    nextByteOffset = slice.nextByteOffset;
+  } else {
+    content = await readFile(resolvedFile, "utf8");
+    nextByteOffset = Buffer.byteLength(content, "utf8");
+  }
   const result = parseAntigravityTranscriptContent(content, sessionId, options);
+  result.nextByteOffset = nextByteOffset;
 
   if (!result.cwd) {
     const candidateHistoryPaths: string[] = [];

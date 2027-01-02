@@ -540,6 +540,72 @@ export function detectClipboardBackend(
  * - Windows (`powershell`): `user32.dll` `GetClipboardSequenceNumber()`
  * - Linux / none: returns `null` (ownership tracked via detached owner PID instead)
  */
+function parseClipboardChangeTokenOutput(
+  backend: ClipboardBackend,
+  res: CommandExecResult,
+): string | null {
+  if (!res.ok) return null;
+  if (backend === "pbcopy") {
+    const trimmed = res.stdout.trim();
+    if (!/^-?\d+$/.test(trimmed)) return null;
+    return `macos:${trimmed}`;
+  }
+  if (backend === "powershell") {
+    const lines = res.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const last = lines[lines.length - 1] ?? "";
+    if (!/^\d+$/.test(last)) return null;
+    return `win32:${last}`;
+  }
+  return null;
+}
+
+/**
+ * Synchronous zero-content-read clipboard change token reader for non-blocking
+ * statusline ownership checks on macOS (`pbcopy`) and Windows (`powershell`).
+ */
+export function readClipboardChangeTokenSync(
+  backend: ClipboardBackend,
+  deps: Pick<ClipboardRuntimeDeps, "env" | "hasCommand" | "runCommand">,
+): string | null {
+  try {
+    if (backend === "pbcopy") {
+      const res = deps.runCommand(
+        "osascript",
+        ["-l", "JavaScript", "-e", MACOS_CHANGE_COUNT_JXA],
+        {
+          stdio: "capture_stdout",
+          timeoutMs: 1500,
+          env: deps.env,
+        },
+      );
+      if (res instanceof Promise) return null;
+      return parseClipboardChangeTokenOutput(backend, res);
+    }
+
+    if (backend === "powershell") {
+      const psCmd = deps.hasCommand("powershell.exe") ? "powershell.exe" : "powershell";
+      const res = deps.runCommand(
+        psCmd,
+        ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SEQ_NUMBER_PS],
+        {
+          stdio: "capture_stdout",
+          timeoutMs: 1500,
+          env: deps.env,
+        },
+      );
+      if (res instanceof Promise) return null;
+      return parseClipboardChangeTokenOutput(backend, res);
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function readClipboardChangeToken(
   backend: ClipboardBackend,
   deps: ClipboardRuntimeDeps,
@@ -555,10 +621,7 @@ export async function readClipboardChangeToken(
           env: deps.env,
         },
       );
-      if (!res.ok) return null;
-      const trimmed = res.stdout.trim();
-      if (!/^-?\d+$/.test(trimmed)) return null;
-      return `macos:${trimmed}`;
+      return parseClipboardChangeTokenOutput(backend, res);
     }
 
     if (backend === "powershell") {
@@ -572,14 +635,7 @@ export async function readClipboardChangeToken(
           env: deps.env,
         },
       );
-      if (!res.ok) return null;
-      const lines = res.stdout
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const last = lines[lines.length - 1] ?? "";
-      if (!/^\d+$/.test(last)) return null;
-      return `win32:${last}`;
+      return parseClipboardChangeTokenOutput(backend, res);
     }
 
     return null;

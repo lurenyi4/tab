@@ -422,6 +422,30 @@ export class PredictionStore {
    * `p.created_at` against `turnTimestamp` so slight clock skew between host
    * transcript timestamps and prediction persistence never drops valid matches.
    */
+  updatePredictionDeliveryStatus(
+    predictionId: string,
+    deliveryStatus: PredictionDeliveryStatus,
+    options: { stale?: boolean; reasoning?: string } = {},
+  ): boolean {
+    if (!predictionId) return false;
+    const sets: string[] = ["delivery_status = ?"];
+    const params: Array<string | number> = [deliveryStatus];
+    if (options.stale !== undefined) {
+      sets.push("stale = ?");
+      params.push(options.stale ? 1 : 0);
+    }
+    if (options.reasoning !== undefined) {
+      sets.push("reasoning = ?");
+      params.push(redactSecrets(options.reasoning));
+    }
+    params.push(predictionId);
+    const res = this.db.run(
+      `UPDATE predictions SET ${sets.join(", ")} WHERE id = ?`,
+      params,
+    );
+    return res.changes > 0;
+  }
+
   findPendingPredictionForNextTurn(
     agent: AgentId,
     sessionId: string,
@@ -1014,6 +1038,18 @@ export class PredictionStore {
       [agent, sessionId, turnId],
     );
     return row !== null;
+  }
+
+  /**
+   * Roll back an uncommitted turn admission when a host commit boundary cancels
+   * a V2 injection before it was delivered to the host.
+   */
+  unadmitTurn(agent: AgentId, sessionId: string, turnId: string): boolean {
+    const res = this.db.run(
+      "DELETE FROM admitted_turns WHERE agent = ? AND session_id = ? AND turn_id = ?",
+      [agent, sessionId, turnId],
+    );
+    return res.changes > 0;
   }
 
   getSessionCircuitState(

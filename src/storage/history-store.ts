@@ -44,6 +44,10 @@ export interface TranscriptCursorRecord {
   byteOffset: number;
   lastRecordId: string | null;
   lastTurnCount: number;
+  model?: string | null;
+  provider?: string | null;
+  contextUsedTokens?: number | null;
+  contextMaxTokens?: number | null;
   updatedAt: string;
 }
 
@@ -233,6 +237,24 @@ export class HistoryStore {
     });
 
     return digests;
+  }
+
+  /**
+   * Remove uncommitted generated digest entries associated with a cancelled/aborted
+   * prediction (e.g. when a host commit boundary cancels an uncommitted `v2_injected` turn).
+   */
+  deleteGeneratedDigestByPredictionId(
+    predictionId: string,
+    kind?: GeneratedDigestKind,
+  ): number {
+    if (!predictionId) return 0;
+    const res = kind
+      ? this.db.run(
+          `DELETE FROM generated_digests WHERE prediction_id = ? AND kind = ?`,
+          [predictionId, kind],
+        )
+      : this.db.run(`DELETE FROM generated_digests WHERE prediction_id = ?`, [predictionId]);
+    return res.changes;
   }
 
   /**
@@ -753,6 +775,10 @@ export class HistoryStore {
       byte_offset: number;
       last_record_id: string | null;
       last_turn_count: number;
+      model: string | null;
+      provider: string | null;
+      context_used_tokens: number | null;
+      context_max_tokens: number | null;
       updated_at: string;
     }>(
       `SELECT * FROM transcript_cursors WHERE agent = ? AND session_id = ?`,
@@ -767,6 +793,16 @@ export class HistoryStore {
       byteOffset: Number(row.byte_offset),
       lastRecordId: row.last_record_id,
       lastTurnCount: Number(row.last_turn_count),
+      model: row.model ?? null,
+      provider: row.provider ?? null,
+      contextUsedTokens:
+        row.context_used_tokens !== null && row.context_used_tokens !== undefined
+          ? Number(row.context_used_tokens)
+          : null,
+      contextMaxTokens:
+        row.context_max_tokens !== null && row.context_max_tokens !== undefined
+          ? Number(row.context_max_tokens)
+          : null,
       updatedAt: row.updated_at,
     };
   }
@@ -777,14 +813,19 @@ export class HistoryStore {
     this.db.run(
       `INSERT INTO transcript_cursors (
          agent, session_id, transcript_path, file_size, byte_offset,
-         last_record_id, last_turn_count, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         last_record_id, last_turn_count, model, provider,
+         context_used_tokens, context_max_tokens, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(agent, session_id) DO UPDATE SET
          transcript_path = excluded.transcript_path,
          file_size = excluded.file_size,
          byte_offset = excluded.byte_offset,
          last_record_id = excluded.last_record_id,
          last_turn_count = excluded.last_turn_count,
+         model = excluded.model,
+         provider = excluded.provider,
+         context_used_tokens = excluded.context_used_tokens,
+         context_max_tokens = excluded.context_max_tokens,
          updated_at = excluded.updated_at`,
       [
         cursor.agent,
@@ -794,6 +835,10 @@ export class HistoryStore {
         cursor.byteOffset,
         cursor.lastRecordId ?? null,
         cursor.lastTurnCount,
+        cursor.model ?? null,
+        cursor.provider ?? null,
+        cursor.contextUsedTokens ?? null,
+        cursor.contextMaxTokens ?? null,
         updatedAt,
       ],
     );

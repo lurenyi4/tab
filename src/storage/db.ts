@@ -487,6 +487,16 @@ const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 6,
+    name: "transcript_cursor_metadata_columns",
+    sql: `
+      ALTER TABLE transcript_cursors ADD COLUMN model TEXT;
+      ALTER TABLE transcript_cursors ADD COLUMN provider TEXT;
+      ALTER TABLE transcript_cursors ADD COLUMN context_used_tokens INTEGER;
+      ALTER TABLE transcript_cursors ADD COLUMN context_max_tokens INTEGER;
+    `,
+  },
 ];
 
 export class TabDatabase {

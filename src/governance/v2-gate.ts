@@ -141,6 +141,8 @@ export interface V2GateAllowedDecision {
   reason: "allowed";
   payload: AutoInjectedPayload;
   consecutiveAutoTurns: number;
+  /** Progress fingerprint prior to this admission (used to restore state on rollback). */
+  previousProgressFingerprint?: string | null;
   failOpenToHostStop: false;
 }
 
@@ -226,6 +228,7 @@ export interface PersistedSessionCircuitState {
  */
 export interface V2StatePersistence {
   admitTurnOnce?(sessionKey: string, turnId: string): boolean;
+  unadmitTurn?(sessionKey: string, turnId: string): boolean;
   hasAdmittedTurn?(sessionKey: string, turnId: string): boolean;
   getConsecutiveAutoTurns?(sessionKey: string): number;
   setConsecutiveAutoTurns?(sessionKey: string, count: number): void;
@@ -647,6 +650,46 @@ export class V2GovernanceGate {
   }
 
   /**
+   * Atomically roll back an uncommitted V2 turn admission (`admitOnce`,
+   * `consecutiveAutoTurns`, `recentSuggestionHashes`, and `lastProgressFingerprint`)
+   * when a host commit boundary cancels injection before delivery.
+   */
+  rollbackUncommittedAdmission(params: {
+    sessionKey: string;
+    turnId: string;
+    suggestionText: string;
+    previousProgressFingerprint?: string | null;
+  }): void {
+    const apply = (): void => {
+      const trimmedTurnId = params.turnId.trim();
+      if (trimmedTurnId) {
+        const compositeKey = `${params.sessionKey}\0${trimmedTurnId}`;
+        this.admittedTurns.delete(compositeKey);
+        this.persistence?.unadmitTurn?.(params.sessionKey, trimmedTurnId);
+      }
+
+      const state = this.getOrCreateSessionState(params.sessionKey);
+      state.consecutiveAutoTurns = Math.max(0, state.consecutiveAutoTurns - 1);
+      const cleanSuggestion = sanitizeSingleLine(params.suggestionText, 1000);
+      if (cleanSuggestion) {
+        state.recentSuggestionHashes.delete(sha256(cleanSuggestion.toLowerCase()));
+      }
+      if (params.previousProgressFingerprint !== undefined) {
+        state.lastProgressFingerprint = params.previousProgressFingerprint;
+      } else if (state.consecutiveAutoTurns === 0) {
+        state.lastProgressFingerprint = null;
+      }
+      this.persistSessionState(params.sessionKey, state);
+    };
+
+    if (this.persistence?.runInTransaction) {
+      this.persistence.runInTransaction(apply);
+    } else {
+      apply();
+    }
+  }
+
+  /**
    * Reset consecutive auto-turn counter, duplicate/stagnation breakers, AND
    * any active `HUMAN_REQUIRED` pause state ONLY when authentic human input
    * arrives. Automated wakes MUST NEVER call this.
@@ -1025,7 +1068,7 @@ export class V2GovernanceGate {
 
       const runCriticalSection = ():
         | { denied: V2GateDeniedDecision }
-        | { denied: null; nextCount: number } => {
+        | { denied: null; nextCount: number; previousProgressFingerprint: string | null } => {
         // Re-check sticky HUMAN_REQUIRED pause inside the BEGIN IMMEDIATE transaction
         // to eliminate TOCTOU races with concurrent workers persisting a pause.
         const activePauseInTx = this.getHumanRequiredPause(sessionKey);
@@ -1100,6 +1143,7 @@ export class V2GovernanceGate {
 
         // All safeguards passed: increment consecutive counter, record circuit-breaker state,
         // and tag payload with `ai_auto_injected` provenance + SHA-256 digest.
+        const previousProgressFingerprint = sessionState.lastProgressFingerprint;
         const nextCount = sessionState.consecutiveAutoTurns + 1;
         sessionState.consecutiveAutoTurns = nextCount;
         sessionState.recentSuggestionHashes.add(normalizedSuggestionHash);
@@ -1107,7 +1151,7 @@ export class V2GovernanceGate {
           sessionState.lastProgressFingerprint = progressFingerprint;
         }
         this.persistSessionState(sessionKey, sessionState);
-        return { denied: null, nextCount };
+        return { denied: null, nextCount, previousProgressFingerprint };
       };
 
       const criticalResult = this.persistence?.runInTransaction
@@ -1117,7 +1161,7 @@ export class V2GovernanceGate {
       if (criticalResult.denied) {
         return criticalResult.denied;
       }
-      const { nextCount } = criticalResult;
+      const { nextCount, previousProgressFingerprint } = criticalResult;
 
       const payload = createAutoInjectedPayload({
         text: cleanSuggestion,
@@ -1135,6 +1179,7 @@ export class V2GovernanceGate {
         reason: "allowed",
         payload,
         consecutiveAutoTurns: nextCount,
+        previousProgressFingerprint,
         failOpenToHostStop: false,
       };
     } catch (err) {

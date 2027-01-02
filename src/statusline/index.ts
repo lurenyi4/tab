@@ -4,6 +4,12 @@
  */
 
 import {
+  createDefaultClipboardDeps,
+  isLinuxProcOwnerAlive,
+  readClipboardChangeTokenSync,
+  type ClipboardRuntimeDeps,
+} from "../clipboard/backends.ts";
+import {
   deriveProjectIdentity,
   resolveTabPaths,
   type AgentId,
@@ -42,10 +48,34 @@ export interface BuildStatuslineOptions {
   env?: NodeJS.ProcessEnv;
   /** Optional non-blocking live clipboard ownership verifier (primarily for tests/platforms). */
   isClipboardOwnerLive?: (ownership: ActiveClipboardOwnership) => boolean | null;
+  /** Optional clipboard runtime deps for zero-read macOS/Windows token verification (primarily for tests). */
+  clipboardDeps?: Pick<ClipboardRuntimeDeps, "env" | "hasCommand" | "runCommand">;
 }
 
-function defaultCheckClipboardOwnerLive(ownership: ActiveClipboardOwnership): boolean | null {
+export function defaultCheckClipboardOwnerLive(
+  ownership: ActiveClipboardOwnership,
+  options: {
+    env?: NodeJS.ProcessEnv;
+    clipboardDeps?: Pick<ClipboardRuntimeDeps, "env" | "hasCommand" | "runCommand">;
+  } = {},
+): boolean | null {
+  if (
+    (ownership.backend === "pbcopy" || ownership.backend === "powershell") &&
+    typeof ownership.token === "string" &&
+    ownership.token.length > 0
+  ) {
+    const deps = options.clipboardDeps ?? createDefaultClipboardDeps(options.env ?? process.env);
+    const currentToken = readClipboardChangeTokenSync(ownership.backend, deps);
+    if (currentToken === null) {
+      return null;
+    }
+    return currentToken === ownership.token;
+  }
+
   if (typeof ownership.ownerPid === "number" && Number.isFinite(ownership.ownerPid) && ownership.ownerPid > 0) {
+    if (process.platform === "linux" && (ownership.backend === "wl-copy" || ownership.backend === "xclip" || ownership.backend === "xsel")) {
+      return isLinuxProcOwnerAlive(ownership.ownerPid, ownership.backend);
+    }
     try {
       process.kill(ownership.ownerPid, 0);
       return true;
@@ -97,16 +127,25 @@ export function buildStatuslineReport(options: BuildStatuslineOptions = {}): Sta
     });
   }
 
-  const clipboardOwnershipLive =
-    lookup.activeClipboard && lookup.snapshot && lookup.activeClipboard.predictionId === lookup.snapshot.predictionId
-      ? (options.isClipboardOwnerLive ?? defaultCheckClipboardOwnerLive)(lookup.activeClipboard)
-      : null;
+  const hasMatchingOwnership = Boolean(
+    lookup.activeClipboard &&
+      lookup.snapshot &&
+      lookup.activeClipboard.predictionId === lookup.snapshot.predictionId,
+  );
+  const clipboardOwnershipLive = hasMatchingOwnership
+    ? options.isClipboardOwnerLive
+      ? options.isClipboardOwnerLive(lookup.activeClipboard!)
+      : defaultCheckClipboardOwnerLive(lookup.activeClipboard!, {
+          env,
+          clipboardDeps: options.clipboardDeps,
+        })
+    : undefined;
 
   const viewModel = resolveStatuslineViewModel({
     host,
     snapshot: lookup.snapshot,
     ...(lookup.activeClipboard !== undefined ? { activeClipboard: lookup.activeClipboard } : {}),
-    clipboardOwnershipLive,
+    ...(clipboardOwnershipLive !== undefined ? { clipboardOwnershipLive } : {}),
     platform: options.platform ?? process.platform,
     nowMs: options.nowMs ?? Date.now(),
     staleTtlMs: options.staleTtlMs ?? DEFAULT_STATUSLINE_TTL_MS,

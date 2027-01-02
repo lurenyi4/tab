@@ -324,12 +324,12 @@ export async function handleStopHookCommand(
       });
       let finalStopHookDecision = result.stopHookDecision;
       if (finalStopHookDecision.mode === "v2_inject" && result.session) {
-        let invalidated = false;
+        let invalidationReason: string | null = null;
         if (existsSync(paths.configPath)) {
           try {
             const freshConfig = loadConfig(paths);
             if (!freshConfig.enabled || !freshConfig.v2.enabled) {
-              invalidated = true;
+              invalidationReason = "v2_disabled";
             } else {
               const disarmCheck = orchestrator.v2Gate.isDisarmed(
                 {
@@ -341,23 +341,24 @@ export async function handleStopHookCommand(
                 freshConfig.v2.disarmedScopes,
               );
               if (disarmCheck.disarmed) {
-                invalidated = true;
+                invalidationReason = "scope_disarmed";
               }
             }
           } catch {
-            invalidated = true;
+            invalidationReason = "config_validation_error";
           }
         }
         const expectedFp = result.record?.baseFingerprint ?? stopEvent.sessionFingerprint ?? null;
-        if (!invalidated && expectedFp) {
+        if (!invalidationReason && expectedFp) {
           const freshFp = await adapter
             .snapshotSessionFingerprint(result.session)
             .catch(() => null);
           if (freshFp !== null && freshFp !== expectedFp) {
-            invalidated = true;
+            invalidationReason = "session_mutated";
           }
         }
-        if (invalidated) {
+        if (invalidationReason) {
+          orchestrator.rollbackUncommittedV2Injection(result, invalidationReason);
           finalStopHookDecision = { mode: "v1_observe" };
         }
       }

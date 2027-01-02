@@ -89,6 +89,12 @@ export interface TranscriptParseOptions {
   afterLastCompaction?: boolean;
   /** Cap the number of trailing visible turns returned. */
   maxTurns?: number;
+  /**
+   * Optional starting byte offset for incremental JSONL parsing.
+   * When > 0 on append-only JSONL files, parsers read ONLY newly appended bytes
+   * starting at this offset instead of re-reading from byte 0.
+   */
+  fromByteOffset?: number;
 }
 
 export interface TranscriptParseResult {
@@ -112,6 +118,8 @@ export interface TranscriptParseResult {
     usedTokens?: number;
     maxTokens?: number;
   };
+  /** Advanced byte offset after parsing complete lines (used to advance `transcript_cursors`). */
+  nextByteOffset?: number;
   warnings: string[];
 }
 
@@ -144,9 +152,14 @@ export interface BranchPredictionResponse {
   toolCallBlocked: boolean;
   /** True if the main session mutated mid-flight (stale prediction must be discarded). */
   stale: boolean;
-  /** Concrete active model reported by the branch response (audited against main session). */
+  /** Concrete active model reported by the provider/branch response (undefined if unreported). */
   model?: string;
+  /** Concrete active provider reported by the provider/branch response (undefined if unreported). */
   provider?: string;
+  /** Host-configured/session model identity (kept separate from provider-reported `model`). */
+  configuredModel?: string;
+  /** Host-configured/session provider identity (kept separate from provider-reported `provider`). */
+  configuredProvider?: string;
   /** Host-native response ID or ephemeral fork session ID for audit logs. */
   responseId?: string;
   cacheMetrics: CacheMetrics;

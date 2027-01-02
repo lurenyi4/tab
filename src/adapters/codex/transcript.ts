@@ -20,7 +20,7 @@ import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import * as zlib from "node:zlib";
 import type { ProjectIdentity, VisibleTurn } from "../../core/index.ts";
-import { deriveProjectIdentity, scanJsonlHeadLines } from "../../core/index.ts";
+import { deriveProjectIdentity, readJsonlFromByteOffset, scanJsonlHeadLines } from "../../core/index.ts";
 import type { TranscriptParseOptions, TranscriptParseResult } from "../types.ts";
 import { resolveCodexHome } from "./protocol.ts";
 
@@ -186,6 +186,7 @@ export async function parseCodexTranscript(
   let lastRecordId: string | undefined;
 
   let rawContent: string;
+  let nextByteOffset: number | undefined;
   try {
     if (transcriptPath.endsWith(".zst")) {
       const decompress = options.zstdDecompress ?? defaultZstdDecompress;
@@ -206,8 +207,13 @@ export async function parseCodexTranscript(
           warnings,
         };
       }
+    } else if (options.fromByteOffset !== undefined && options.fromByteOffset > 0) {
+      const slice = await readJsonlFromByteOffset(transcriptPath, options.fromByteOffset);
+      rawContent = slice.content;
+      nextByteOffset = slice.nextByteOffset;
     } else {
       rawContent = await readFile(transcriptPath, "utf8");
+      nextByteOffset = Buffer.byteLength(rawContent, "utf8");
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -597,6 +603,7 @@ export async function parseCodexTranscript(
     totalRecordsParsed: parsedLines.length,
     compacted,
     ...(contextWindow ? { contextWindow } : {}),
+    ...(nextByteOffset !== undefined ? { nextByteOffset } : {}),
     warnings,
   };
 }

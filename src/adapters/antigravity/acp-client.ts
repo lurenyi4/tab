@@ -871,8 +871,7 @@ export async function runAgyAcpForkPrediction(
           ...(resolvedUsageModel ? { model: resolvedUsageModel } : {}),
         }
       : null;
-    const effectiveModel =
-      resolvedUsageModel ?? modelCheck.reportedModel ?? params.expectedModel;
+    const effectiveModel = resolvedUsageModel ?? modelCheck.reportedModel;
 
     // Re-audit BOTH `latestTokenUsage.model` and `promptUsage.model` against `expectedModel`
     // so a `PromptResponse.usage` without `model` can never mask a `token_usage` model mismatch.
@@ -945,6 +944,7 @@ export async function runAgyAcpForkPrediction(
       toolCallBlocked: false,
       stale: false,
       ...(effectiveModel ? { model: effectiveModel } : {}),
+      ...(params.expectedModel ? { configuredModel: params.expectedModel } : {}),
       responseId: forkedSessionId,
       cacheMetrics,
       ...(observedContextWindow ? { contextWindow: observedContextWindow } : {}),

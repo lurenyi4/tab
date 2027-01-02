@@ -336,18 +336,30 @@ export class AntigravityAdapter implements AgentAdapter {
 
     const userHooksPath = resolveAntigravityHooksPath("user", undefined, this.installerOptions);
     const userInspect = inspectAntigravityHooksFile(userHooksPath);
+    let projInspect: ReturnType<typeof inspectAntigravityHooksFile> | null = null;
+    if (cwd) {
+      const projectHooksPath = resolveAntigravityHooksPath("project", cwd, this.installerOptions);
+      if (projectHooksPath !== userHooksPath) {
+        projInspect = inspectAntigravityHooksFile(projectHooksPath);
+      }
+    }
+
+    if (projInspect?.explicitlyDisabled) {
+      return {
+        enforced: false,
+        reason:
+          "Pre-launch tool-constraint proof failed: project-level `<cwd>/.agents/hooks.json` disables `tab-intent-predictor` (`enabled: false`), overriding the mandatory PreToolUse guard.",
+      };
+    }
+
     let hasEnabledGuard = userInspect.explicitlyEnabled && userInspect.hasPreToolGuard;
     let hasDisabledGuard = !userInspect.explicitlyEnabled && userInspect.hasPreToolGuard;
 
-    if (!hasEnabledGuard && cwd) {
-      const projectHooksPath = resolveAntigravityHooksPath("project", cwd, this.installerOptions);
-      if (projectHooksPath !== userHooksPath) {
-        const projInspect = inspectAntigravityHooksFile(projectHooksPath);
-        if (projInspect.explicitlyEnabled && projInspect.hasPreToolGuard) {
-          hasEnabledGuard = true;
-        } else if (!projInspect.explicitlyEnabled && projInspect.hasPreToolGuard) {
-          hasDisabledGuard = true;
-        }
+    if (!hasEnabledGuard && projInspect) {
+      if (projInspect.explicitlyEnabled && projInspect.hasPreToolGuard) {
+        hasEnabledGuard = true;
+      } else if (!projInspect.explicitlyEnabled && projInspect.hasPreToolGuard) {
+        hasDisabledGuard = true;
       }
     }
 
@@ -355,8 +367,8 @@ export class AntigravityAdapter implements AgentAdapter {
       return {
         enforced: false,
         reason: hasDisabledGuard
-          ? `Pre-launch tool-constraint proof failed: Antigravity \`tab-intent-predictor\` PreToolUse guard is not explicitly enabled (\`enabled: true\`). Re-run \`tab install antigravity\`.`
-          : `Pre-launch tool-constraint proof failed: mandatory Antigravity \`tab-intent-predictor\` PreToolUse guard is not installed with \`enabled: true\` in hooks.json. Run \`tab install antigravity\`.`,
+          ? `Pre-launch tool-constraint proof failed: Antigravity \`tab-intent-predictor\` PreToolUse guard is not explicitly enabled (\`enabled: true\`) with a catch-all matcher ("*"/""/omitted). Re-run \`tab install antigravity\`.`
+          : `Pre-launch tool-constraint proof failed: mandatory Antigravity \`tab-intent-predictor\` PreToolUse guard is not installed with \`enabled: true\` and a catch-all matcher in hooks.json. Run \`tab install antigravity\`.`,
       };
     }
 
