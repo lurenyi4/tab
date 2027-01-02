@@ -878,8 +878,10 @@ export async function runPiInProcessBranchPrediction(
         rawText: null,
         toolCallBlocked: false,
         stale: false,
-        model: reportedModel ?? model.id,
-        provider: reportedProvider ?? model.provider,
+        ...(reportedModel ? { model: reportedModel } : {}),
+        ...(reportedProvider ? { provider: reportedProvider } : {}),
+        configuredModel: model.id,
+        configuredProvider: model.provider,
         responseId: assistantMsg.responseId,
         cacheMetrics: buildPiCacheMetrics(
           assistantMsg.usage,
@@ -1038,7 +1040,15 @@ export function extractLatestRealUserMessage(
   if (!messages) return null;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (!msg || msg.role !== "user") continue;
+    if (!msg) continue;
+    // If a trailing V2 auto-injected custom turn (`tab-intent-v2`) is encountered
+    // before any real `role: "user"` message, stop immediately and return null so
+    // index shifts or cwd switches on auto-continued leaves never re-ingest an older
+    // human prompt and reset V2 guards.
+    if (msg.role === "custom" && msg.customType === "tab-intent-v2") {
+      return null;
+    }
+    if (msg.role !== "user") continue;
     let text = "";
     if (typeof msg.content === "string") {
       text = msg.content.trim();
@@ -1586,17 +1596,16 @@ export default function tabPiExtension(
     const snapshotMessages = capturedContextMessages
       ? structuredClone(capturedContextMessages)
       : null;
-    let latestUserMessage = extractLatestRealUserMessage(snapshotMessages);
-    if (latestUserMessage === null) {
+    let effectiveMessages: readonly PiAgentMessage[] | null = snapshotMessages;
+    if (effectiveMessages === null || effectiveMessages.length === 0) {
       try {
-        latestUserMessage = extractLatestRealUserMessage(
-          ctx.sessionManager.buildSessionProjection().messages,
-        );
+        effectiveMessages = ctx.sessionManager.buildSessionProjection().messages;
       } catch {
-        latestUserMessage = null;
+        effectiveMessages = snapshotMessages;
       }
     }
-    const toolOutcomes = extractPiToolOutcomes(snapshotMessages);
+    const latestUserMessage = extractLatestRealUserMessage(effectiveMessages);
+    const toolOutcomes = extractPiToolOutcomes(effectiveMessages);
     const contextWindow = extractPiContextWindow(ctx.model, lastAssistantMessage);
 
     const stopEvent: StopEventContext = {

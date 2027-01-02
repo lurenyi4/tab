@@ -415,8 +415,8 @@ export class PiAdapter implements AgentAdapter {
       rawText: null,
       toolCallBlocked: false,
       stale: false,
-      model: request.session.model,
-      provider: request.session.provider,
+      ...(request.session.model ? { configuredModel: request.session.model } : {}),
+      ...(request.session.provider ? { configuredProvider: request.session.provider } : {}),
       cacheMetrics: buildPiCacheMetrics(
         undefined,
         Math.round(performance.now() - started),

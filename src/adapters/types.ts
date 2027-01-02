@@ -110,6 +110,11 @@ export interface TranscriptParseOptions {
    * when performing an incremental read (`fromByteOffset > 0`) that skips line-0 headers.
    */
   inheritedCwd?: string;
+  /**
+   * Last persisted record/entry ID from `transcript_cursors.last_record_id` so
+   * tree-structured transcripts (e.g. Pi JSONL) can detect branch switches on incremental reads.
+   */
+  lastRecordId?: string | null;
 }
 
 export interface TranscriptParseResult {
@@ -128,6 +133,11 @@ export interface TranscriptParseResult {
   totalRecordsParsed: number;
   /** True when a compaction boundary was encountered and active context was sliced. */
   compacted: boolean;
+  /**
+   * True when an incremental read encountered an operation (e.g. Pi `context_edit` or
+   * branch switch) that invalidated incremental offsets and required a full-file re-sync.
+   */
+  requiresFullSync?: boolean;
   /** Context window usage extracted from the active post-compaction transcript, if available. */
   contextWindow?: {
     usedTokens?: number;

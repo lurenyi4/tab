@@ -610,7 +610,9 @@ export function runCacheAcceptanceHarness(
         interrupted: payload.interrupted,
         fingerprint: payload.fingerprint ?? null,
       });
-      const isVerified = norm.status === "verified_hit" || norm.status === "verified_miss";
+      const isInterrupted = payload.interrupted === true;
+      const isVerified =
+        !isInterrupted && (norm.status === "verified_hit" || norm.status === "verified_miss");
       if (isVerified) {
         verifiedSamples++;
         const read = norm.cachedInputTokens ?? 0;
@@ -632,7 +634,7 @@ export function runCacheAcceptanceHarness(
         unverifiedSamples++;
       }
 
-      if (norm.prefixConsistent !== null) {
+      if (!isInterrupted && norm.prefixConsistent !== null) {
         prefixVerifiedCount++;
         if (norm.prefixConsistent) {
           prefixConsistentCount++;
@@ -645,8 +647,7 @@ export function runCacheAcceptanceHarness(
         cacheablePrefixBytes: 0,
         totalPromptBytes: 0,
         sharedBytesWithPrev: null,
-        prefixByteMatchRatio:
-          norm.prefixConsistent === null ? null : norm.prefixConsistent ? 1 : 0,
+        prefixByteMatchRatio: null,
         estimatedPrefixTokens: norm.cachedInputTokens ?? 0,
         estimatedTotalTokens: norm.inputTokens ?? 0,
         volatileViolations: [],
@@ -709,7 +710,7 @@ export function runCacheAcceptanceHarness(
       adversarialDriftCaught: null,
       summary: {
         turnsEvaluated: payloads.length,
-        prefixByteMatchRatio: prefixRatio,
+        prefixByteMatchRatio: null,
         estimatedSharedPrefixTokens: null,
         verifiedSamples,
         unverifiedSamples,

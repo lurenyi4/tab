@@ -736,10 +736,12 @@ export class TabOrchestrator {
           let turnsToIngest: VisibleTurn[] = [];
           let turnsToObserve: VisibleTurn[] = [];
           let usedIncremental = false;
+          let shouldPruneRemovedTurns = false;
           let parsedByteOffset = transcriptStat.size;
           let cursorCwd: string | null = existingCursor?.cwd ?? null;
           let cursorModel: string | null = existingCursor?.model ?? session.model ?? null;
           let cursorProvider: string | null = existingCursor?.provider ?? session.provider ?? null;
+          let cursorLastRecordId: string | null = existingCursor?.lastRecordId ?? null;
 
           if (fileUnchanged) {
             restoreCursorMetadata(existingCursor);
@@ -749,17 +751,29 @@ export class TabOrchestrator {
             }
           } else {
             let parsedDelta: Awaited<ReturnType<typeof adapter.parseTranscript>> | null = null;
+            let fullFallbackResult: Awaited<ReturnType<typeof adapter.parseTranscript>> | null = null;
             if (canReadIncremental) {
               restoreCursorMetadata(existingCursor);
               const candidateDelta = await adapter.parseTranscript(session.transcriptPath, {
                 fromByteOffset: existingCursor.byteOffset,
                 ...(existingCursor.cwd ? { inheritedCwd: existingCursor.cwd } : {}),
+                ...(existingCursor.lastRecordId ? { lastRecordId: existingCursor.lastRecordId } : {}),
               });
-              if (!candidateDelta.compacted) {
+              if (!candidateDelta.compacted && !candidateDelta.requiresFullSync) {
                 parsedDelta = candidateDelta;
                 usedIncremental = true;
+              } else {
+                shouldPruneRemovedTurns = true;
+                if (candidateDelta.requiresFullSync) {
+                  fullFallbackResult = candidateDelta;
+                }
               }
             }
+
+            const maxExistingMessageIndex = this.historyStore.getMaxSessionMessageIndex(
+              session.agent,
+              session.sessionId,
+            );
 
             if (usedIncremental && parsedDelta && existingCursor) {
               cursorCwd = parsedDelta.cwd ?? existingCursor.cwd ?? null;
@@ -774,8 +788,14 @@ export class TabOrchestrator {
               if (parsedDelta.contextWindow) {
                 transcriptContextWindow = parsedDelta.contextWindow;
               }
+              if (parsedDelta.lastRecordId) {
+                cursorLastRecordId = parsedDelta.lastRecordId;
+              }
               parsedByteOffset = parsedDelta.nextByteOffset ?? transcriptStat.size;
-              const baseIndex = existingCursor.lastTurnCount;
+              const baseIndex = Math.max(
+                existingCursor.lastTurnCount,
+                maxExistingMessageIndex + 1,
+              );
               turnsToIngest = tagV2InjectedTurns(parsedDelta.turns).map((turn, idx) => ({
                 ...turn,
                 turnIndex: baseIndex + idx,
@@ -783,7 +803,11 @@ export class TabOrchestrator {
               }));
               turnsToObserve = turnsToIngest;
             } else {
-              const parsedTranscript = await adapter.parseTranscript(session.transcriptPath);
+              const parsedTranscript =
+                fullFallbackResult ?? (await adapter.parseTranscript(session.transcriptPath));
+              if (parsedTranscript.compacted || parsedTranscript.requiresFullSync || fileTruncated) {
+                shouldPruneRemovedTurns = true;
+              }
               cursorCwd = parsedTranscript.cwd ?? null;
               if (parsedTranscript.model) {
                 cursorModel = parsedTranscript.model;
@@ -796,6 +820,7 @@ export class TabOrchestrator {
               if (parsedTranscript.contextWindow) {
                 transcriptContextWindow = parsedTranscript.contextWindow;
               }
+              cursorLastRecordId = parsedTranscript.lastRecordId ?? null;
               parsedByteOffset = parsedTranscript.nextByteOffset ?? transcriptStat.size;
               turnsToIngest = tagV2InjectedTurns(parsedTranscript.turns);
               turnsToObserve = turnsToIngest;
@@ -881,6 +906,20 @@ export class TabOrchestrator {
           }
 
           if (!fileUnchanged) {
+            if (shouldPruneRemovedTurns) {
+              const retainedIds = new Set<string>();
+              for (const turn of turnsToIngest) {
+                const msgIndex = turn.messageIndex ?? turn.turnIndex;
+                const sourceId =
+                  turn.recordId ?? `${turn.role}:${msgIndex}:${sha256(turn.text).slice(0, 12)}`;
+                retainedIds.add(sourceId);
+              }
+              this.historyStore.pruneSessionMessagesNotIn(
+                session.agent,
+                session.sessionId,
+                retainedIds,
+              );
+            }
             if (turnsToIngest.length > 0) {
               this.historyStore.ingestVisibleTurns(session, turnsToIngest);
             }
@@ -891,10 +930,21 @@ export class TabOrchestrator {
               }
             }
             const lastTurn = turnsToIngest[turnsToIngest.length - 1];
-            const nextTurnCount =
+            let maxIngestedMessageIndex = this.historyStore.getMaxSessionMessageIndex(
+              session.agent,
+              session.sessionId,
+            );
+            for (const turn of turnsToIngest) {
+              const idx = turn.messageIndex ?? turn.turnIndex;
+              if (idx > maxIngestedMessageIndex) {
+                maxIngestedMessageIndex = idx;
+              }
+            }
+            const baseTurnCount =
               usedIncremental && existingCursor
                 ? existingCursor.lastTurnCount + turnsToIngest.length
-                : turnsToIngest.length;
+                : Math.max(existingCursor?.lastTurnCount ?? 0, turnsToIngest.length);
+            const nextTurnCount = Math.max(baseTurnCount, maxIngestedMessageIndex + 1);
             this.historyStore.setTranscriptCursor({
               agent: session.agent,
               sessionId: session.sessionId,
@@ -902,7 +952,9 @@ export class TabOrchestrator {
               fileSize: transcriptStat.size,
               byteOffset: parsedByteOffset,
               lastRecordId:
-                lastTurn?.recordId ?? (usedIncremental ? (existingCursor?.lastRecordId ?? null) : null),
+                cursorLastRecordId ??
+                lastTurn?.recordId ??
+                (usedIncremental ? (existingCursor?.lastRecordId ?? null) : null),
               lastTurnCount: nextTurnCount,
               cwd: cursorCwd,
               model: cursorModel ?? session.model ?? null,
@@ -1163,8 +1215,8 @@ export class TabOrchestrator {
           rawText: null,
           toolCallBlocked: false,
           stale: controller.signal.aborted,
-          model: session.model,
-          provider: session.provider,
+          ...(session.model ? { configuredModel: session.model } : {}),
+          ...(session.provider ? { configuredProvider: session.provider } : {}),
           cacheMetrics: makeUnverifiedCacheMetrics(
             redactSecrets(`adapter_error: ${err instanceof Error ? err.message : String(err)}`),
           ),
@@ -1957,17 +2009,16 @@ export function createPiRuntimeDeps(
       const cwd = ctx.cwd || ctx.sessionManager.getCwd();
       const identity = deriveProjectIdentity(cwd);
       const contextWindow = extractPiContextWindow(ctx.model, handle.lastAssistantMessage);
-      let latestUserMessage = extractLatestRealUserMessage(handle.capturedContextMessages);
-      if (latestUserMessage === null) {
+      let effectiveMessages = handle.capturedContextMessages;
+      if (effectiveMessages === null || effectiveMessages.length === 0) {
         try {
-          latestUserMessage = extractLatestRealUserMessage(
-            ctx.sessionManager.buildSessionProjection().messages,
-          );
+          effectiveMessages = ctx.sessionManager.buildSessionProjection().messages;
         } catch {
-          latestUserMessage = null;
+          effectiveMessages = handle.capturedContextMessages;
         }
       }
-      const toolOutcomes = extractPiToolOutcomes(handle.capturedContextMessages);
+      const latestUserMessage = extractLatestRealUserMessage(effectiveMessages);
+      const toolOutcomes = extractPiToolOutcomes(effectiveMessages);
       const stopEvent: StopEventContext = {
         agent: "pi",
         sessionId: ctx.sessionManager.getSessionId(),

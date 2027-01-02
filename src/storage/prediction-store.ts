@@ -507,6 +507,7 @@ export class PredictionStore {
     const where: string[] = [
       "p.stale = 0",
       "p.delivery_status != 'v2_injected'",
+      "NOT (p.decision = 'SUGGEST' AND p.delivery_status = 'abstained')",
       "p.created_at <= ?",
       "NOT EXISTS (SELECT 1 FROM calibration_records c WHERE c.prediction_id = p.id)",
     ];
@@ -1926,9 +1927,14 @@ export class PredictionStore {
     const extraCostUsd =
       typeof entry.extraCostUsd === "number" &&
       Number.isFinite(entry.extraCostUsd) &&
-      entry.extraCostUsd > 0
+      entry.extraCostUsd >= 0
         ? entry.extraCostUsd
-        : 0;
+        : estimateConservativeUsageCostUsd({
+            inputTokens,
+            cachedInputTokens,
+            cacheCreationInputTokens,
+            outputTokens,
+          });
     if (totalTokens === 0 && extraCostUsd === 0) {
       return;
     }
@@ -1989,4 +1995,35 @@ export class PredictionStore {
       invocationCount: Number(row?.invocation_count ?? 0),
     };
   }
+}
+
+/**
+ * Conservative USD cost rates per token when a host/provider omits `extraCostUsd`.
+ * Prevents silent dollar-budget bypass on hosts that only report token counters.
+ */
+export const CONSERVATIVE_COST_USD_PER_TOKEN = {
+  input: 3.0 / 1_000_000,
+  cacheCreation: 3.75 / 1_000_000,
+  cachedInput: 0.3 / 1_000_000,
+  output: 15.0 / 1_000_000,
+} as const;
+
+export function estimateConservativeUsageCostUsd(tokens: {
+  inputTokens?: number | null;
+  cachedInputTokens?: number | null;
+  cacheCreationInputTokens?: number | null;
+  outputTokens?: number | null;
+}): number {
+  const clean = (v: number | null | undefined): number =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+  const input = clean(tokens.inputTokens);
+  const cached = clean(tokens.cachedInputTokens);
+  const cacheCreate = clean(tokens.cacheCreationInputTokens);
+  const output = clean(tokens.outputTokens);
+  const raw =
+    input * CONSERVATIVE_COST_USD_PER_TOKEN.input +
+    cacheCreate * CONSERVATIVE_COST_USD_PER_TOKEN.cacheCreation +
+    cached * CONSERVATIVE_COST_USD_PER_TOKEN.cachedInput +
+    output * CONSERVATIVE_COST_USD_PER_TOKEN.output;
+  return Number(raw.toFixed(8));
 }

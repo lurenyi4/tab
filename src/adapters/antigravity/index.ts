@@ -673,7 +673,8 @@ export class AntigravityAdapter implements AgentAdapter {
           rawText: null,
           toolCallBlocked: false,
           stale: false,
-          ...(request.session.model ? { model: request.session.model } : {}),
+          ...(request.session.model ? { configuredModel: request.session.model } : {}),
+          ...(request.session.provider ? { configuredProvider: request.session.provider } : {}),
           cacheMetrics: buildAntigravityCacheMetrics(
             null,
             Date.now() - startedAt,
@@ -692,7 +693,8 @@ export class AntigravityAdapter implements AgentAdapter {
         rawText: null,
         toolCallBlocked: false,
         stale: false,
-        ...(request.session.model ? { model: request.session.model } : {}),
+        ...(request.session.model ? { configuredModel: request.session.model } : {}),
+        ...(request.session.provider ? { configuredProvider: request.session.provider } : {}),
         cacheMetrics: buildAntigravityCacheMetrics(
           null,
           Date.now() - startedAt,

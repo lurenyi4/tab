@@ -182,6 +182,82 @@ export interface DeterministicSignalTemplate {
   textPattern: RegExp;
 }
 
+const ENGLISH_PRECEDING_NEGATION_RE =
+  /(?:^|[\s(])(?:don'?t|do\s+not|never|not|no\s+need\s+to|stop|avoid|skip|without|instead\s+of|rather\s+than|shouldn'?t|should\s+not|won'?t|will\s+not|can'?t|cannot)\s*(?:auto[-\s]*)?$/i;
+
+const CJK_PRECEDING_NEGATION_RE =
+  /(?:不是|不要再?|别再?|不用|无需|不必|切勿|禁止|没必要|非)\s*(?:自动)?$/;
+
+const CLAUSE_DELIMITER_RE = /[,;.!?，。；！？\r\n]/;
+
+/**
+ * Returns true if the regex match in `text` is immediately preceded (within the
+ * same clause) by an English or Chinese negation marker, so negated instructions
+ * (e.g. "don't run unit tests first", "不要先跑单测") are never learned as positive rules.
+ */
+export function isMatchInNegationContext(text: string, matchIndex: number): boolean {
+  if (matchIndex <= 0) return false;
+  const rawPrefix = text.slice(Math.max(0, matchIndex - 32), matchIndex);
+  let clauseStart = 0;
+  for (let i = rawPrefix.length - 1; i >= 0; i--) {
+    if (CLAUSE_DELIMITER_RE.test(rawPrefix[i]!)) {
+      clauseStart = i + 1;
+      break;
+    }
+  }
+  const clausePrefix = rawPrefix.slice(clauseStart);
+  if (!clausePrefix.trim()) return false;
+  return (
+    ENGLISH_PRECEDING_NEGATION_RE.test(clausePrefix) ||
+    CJK_PRECEDING_NEGATION_RE.test(clausePrefix)
+  );
+}
+
+/**
+ * Test whether `tpl.textPattern` matches `text` in a non-negated context.
+ */
+export function matchesTemplateWithoutNegation(
+  tpl: Pick<DeterministicSignalTemplate, "textPattern">,
+  text: string,
+): boolean {
+  const flags = tpl.textPattern.flags.includes("g")
+    ? tpl.textPattern.flags
+    : `${tpl.textPattern.flags}g`;
+  const re = new RegExp(tpl.textPattern.source, flags);
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (!isMatchInNegationContext(text, m.index)) {
+      return true;
+    }
+    if (m[0].length === 0) {
+      re.lastIndex++;
+    }
+  }
+  return false;
+}
+
+function hasAnyNegatedTemplateMatch(
+  tpl: Pick<DeterministicSignalTemplate, "textPattern">,
+  text: string,
+): boolean {
+  const flags = tpl.textPattern.flags.includes("g")
+    ? tpl.textPattern.flags
+    : `${tpl.textPattern.flags}g`;
+  const re = new RegExp(tpl.textPattern.source, flags);
+  let sawMatch = false;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    sawMatch = true;
+    if (!isMatchInNegationContext(text, m.index)) {
+      return false;
+    }
+    if (m[0].length === 0) {
+      re.lastIndex++;
+    }
+  }
+  return sawMatch;
+}
+
 /**
  * Curated, strictly project-agnostic behavioral preference templates.
  * Every template is guaranteed free of paths, repo names, branches, and secrets,
@@ -823,7 +899,7 @@ export class SoulCalibrator {
 
     for (const msg of eligibleMessages) {
       for (const tpl of SIGNAL_TEMPLATES) {
-        if (tpl.textPattern.test(msg.text)) {
+        if (matchesTemplateWithoutNegation(tpl, msg.text)) {
           queueTemplateCandidate(
             tpl.id,
             {
@@ -865,7 +941,7 @@ export class SoulCalibrator {
       for (const tpl of SIGNAL_TEMPLATES) {
         const insightMatch =
           Boolean(tpl.editInsightPrefix && cal.editInsight?.startsWith(tpl.editInsightPrefix));
-        if (insightMatch) {
+        if (insightMatch && !hasAnyNegatedTemplateMatch(tpl, cal.actualUserText)) {
           matchedTemplate = true;
           queueTemplateCandidate(
             tpl.id,

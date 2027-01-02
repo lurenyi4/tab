@@ -291,9 +291,9 @@ async function runDefaultHostToolGuardProof(
   }
 
   return {
-    verified: true,
+    verified: false,
     reason:
-      "Pre-launch assertToolConstraintEnforced passed and adversarial tool-trigger probe completed with zero unblocked tool execution and intact workspace SHA-256.",
+      "Adversarial tool-trigger probe completed without host tool-guard proof (`toolCallBlocked !== true`); model abstention alone does not verify host tool blocking.",
   };
 }
 

@@ -757,6 +757,43 @@ export class HistoryStore {
     return new Set(rows.map((r) => r.source_message_id));
   }
 
+  /** Return the highest stored `message_index` for `(agent, sessionId)`, or `-1` if none exist. */
+  getMaxSessionMessageIndex(agent: AgentId, sessionId: string): number {
+    const row = this.db.get<{ max_idx: number | null }>(
+      `SELECT MAX(message_index) AS max_idx FROM messages WHERE agent = ? AND session_id = ?`,
+      [agent, sessionId],
+    );
+    return row?.max_idx !== null && row?.max_idx !== undefined ? Number(row.max_idx) : -1;
+  }
+
+  /**
+   * Prune pre-compaction or pre-branch-switch rows for `(agent, sessionId)` whose
+   * `source_message_id` is no longer present in the retained active transcript slice.
+   */
+  pruneSessionMessagesNotIn(
+    agent: AgentId,
+    sessionId: string,
+    retainedSourceMessageIds: ReadonlySet<string>,
+  ): number {
+    if (retainedSourceMessageIds.size === 0) {
+      const res = this.db.run(
+        `DELETE FROM messages WHERE agent = ? AND session_id = ?`,
+        [agent, sessionId],
+      );
+      return res.changes;
+    }
+    const ids = [...retainedSourceMessageIds];
+    const placeholders = ids.map(() => "?").join(", ");
+    const res = this.db.run(
+      `DELETE FROM messages
+       WHERE agent = ?
+         AND session_id = ?
+         AND source_message_id NOT IN (${placeholders})`,
+      [agent, sessionId, ...ids],
+    );
+    return res.changes;
+  }
+
   /** Retrieve recent stored turns for a session in chronological order (optionally scoped to a project). */
   listSessionMessages(
     agent: AgentId,

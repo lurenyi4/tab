@@ -238,6 +238,51 @@ export async function parsePiTranscript(
     });
   }
 
+  // When reading incrementally (`fromByteOffset > 0`), any `context_edit`, `branch_summary`,
+  // `compaction`, or non-linear `parentId` branch switch invalidates incremental offsets —
+  // fall back to a full-file parse from byte 0 and mark `requiresFullSync: true`.
+  if (options.fromByteOffset !== undefined && options.fromByteOffset > 0) {
+    let invalidatedIncremental = false;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      if (
+        entry.type === "context_edit" ||
+        entry.type === "branch_summary" ||
+        entry.type === "compaction"
+      ) {
+        invalidatedIncremental = true;
+        break;
+      }
+      if (i === 0) {
+        if (
+          options.lastRecordId &&
+          entry.parentId !== undefined &&
+          entry.parentId !== options.lastRecordId
+        ) {
+          invalidatedIncremental = true;
+          break;
+        }
+      } else {
+        const prev = entries[i - 1];
+        if (entry.parentId !== undefined && prev?.id !== undefined && entry.parentId !== prev.id) {
+          invalidatedIncremental = true;
+          break;
+        }
+      }
+    }
+    if (invalidatedIncremental) {
+      const fullResult = await parsePiTranscript(transcriptPath, {
+        ...options,
+        fromByteOffset: undefined,
+        lastRecordId: undefined,
+      });
+      return {
+        ...fullResult,
+        requiresFullSync: true,
+      };
+    }
+  }
+
   const { branch, leafId } = resolveActiveBranchEntries(entries, options.leafId);
 
   // Extract latest model & provider across the full active branch path.

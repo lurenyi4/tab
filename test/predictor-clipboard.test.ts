@@ -735,6 +735,7 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
       predictionTimestampMs: 1000,
       predictionSequence: 1,
       stateBefore: before1,
+      manual: true,
     });
     assert.equal(res1.status, "written");
     assert.equal(res1.clipboardStatus, "written");
@@ -797,6 +798,7 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
       text: "继续运行所有测试",
       predictionTimestampMs: 1000,
       stateBefore: before,
+      manual: true,
     });
     assert.equal(res1.status, "written");
     assert.equal(res1.ownershipToken, "win32:103");
@@ -852,7 +854,7 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
     });
 
     const wlMgr = new ClipboardManager({ deps: wl.deps, config: { mode: "guard" } });
-    const w1 = await wlMgr.writeSuggestion({ text: "Wayland prompt 1", predictionTimestampMs: 100 });
+    const w1 = await wlMgr.writeSuggestion({ text: "Wayland prompt 1", predictionTimestampMs: 100, manual: true });
     assert.equal(w1.status, "written");
     assert.equal(w1.backend, "wl-copy");
     assert.equal(w1.ownershipToken, "linux:wl-copy:43210");
@@ -883,7 +885,7 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
       },
     });
     const xclipMgr = new ClipboardManager({ deps: xclip.deps, config: { mode: "guard" } });
-    const x1 = await xclipMgr.writeSuggestion({ text: "X11 xclip prompt 1", predictionTimestampMs: 100 });
+    const x1 = await xclipMgr.writeSuggestion({ text: "X11 xclip prompt 1", predictionTimestampMs: 100, manual: true });
     assert.equal(x1.status, "written");
     assert.equal(x1.backend, "xclip");
     assert.equal(x1.ownershipToken, "linux:xclip:55101");
@@ -906,7 +908,7 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
       onRun: () => ({ ok: true, exitCode: 0, stdout: "" }),
     });
     const xclipNoPidMgr = new ClipboardManager({ deps: xclipNoPid.deps, config: { mode: "guard" } });
-    const xnp1 = await xclipNoPidMgr.writeSuggestion({ text: "X11 no-pid 1", predictionTimestampMs: 100 });
+    const xnp1 = await xclipNoPidMgr.writeSuggestion({ text: "X11 no-pid 1", predictionTimestampMs: 100, manual: true });
     assert.equal(xnp1.status, "written");
     const xnp2 = await xclipNoPidMgr.writeSuggestion({ text: "X11 no-pid 2", predictionTimestampMs: 200 });
     assert.equal(xnp2.status, "skipped_user_owns_clipboard");
@@ -932,7 +934,7 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
       },
     });
     const xselMgr = new ClipboardManager({ deps: xsel.deps, config: { mode: "guard" } });
-    const xs1 = await xselMgr.writeSuggestion({ text: "X11 xsel prompt 1", predictionTimestampMs: 100 });
+    const xs1 = await xselMgr.writeSuggestion({ text: "X11 xsel prompt 1", predictionTimestampMs: 100, manual: true });
     assert.equal(xs1.status, "written");
     assert.equal(xs1.backend, "xsel");
     assert.equal(xs1.ownershipToken, "linux:xsel:55202");
@@ -1126,6 +1128,7 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
       const firstWrite = await mgrA.writeSuggestion({
         text: "Persisted write 1",
         predictionTimestampMs: 1000,
+        manual: true,
       });
       assert.equal(firstWrite.status, "written");
       assert.equal(firstWrite.ownershipToken, "macos:8");
@@ -1231,7 +1234,7 @@ describe("clipboard: cross-platform write-only backends & race guards", () => {
       const mgr1 = new ClipboardManager({ deps: macDeps.deps, config: { mode: "guard" }, db });
       const mgr2 = new ClipboardManager({ deps: macDeps.deps, config: { mode: "guard" }, db });
 
-      const w1 = await mgr1.writeSuggestion({ text: "Suggestion 1", predictionTimestampMs: 1000 });
+      const w1 = await mgr1.writeSuggestion({ text: "Suggestion 1", predictionTimestampMs: 1000, manual: true });
       assert.equal(w1.status, "written");
       assert.equal(w1.ownershipToken, "macos:21");
       assert.equal(mgr2.getLastOwnership()?.token, "macos:21");

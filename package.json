@@ -46,6 +46,7 @@
     "accept:cache": "node --disable-warning=ExperimentalWarning ./dist/cli/index.js accept cache",
     "verify": "node --disable-warning=ExperimentalWarning ./dist/cli/index.js verify",
     "verify:coldstart": "node --disable-warning=ExperimentalWarning ./scripts/verify-coldstart.mjs",
+    "verify:all": "node --disable-warning=ExperimentalWarning ./scripts/verify-all.mjs",
     "prepack": "npm run build",
     "prepublishOnly": "npm run typecheck && npm run build && npm test && npm run accept:cache"
   },

@@ -606,12 +606,31 @@ export class ClipboardManager {
             };
           }
 
-          // 5c. Guard-mode ownership check against our previous write
-          if (
-            this.config.mode === "guard" &&
-            this.lastOwnership &&
-            this.lastOwnership.backend === detected.backend
-          ) {
+          // 5c. Guard-mode ownership check against our previous write (fail closed when
+          // ownership is missing or recorded on a different backend).
+          if (this.config.mode === "guard") {
+            if (!this.lastOwnership) {
+              return {
+                status: "skipped_user_owns_clipboard",
+                clipboardStatus: "skipped_user_owns_clipboard",
+                backend: detected.backend,
+                changeTokenBefore,
+                changeTokenAfter: currentToken,
+                reason: `No prior tab clipboard ownership recorded for ${detected.backend}; failing closed in guard mode to preserve user clipboard (use \`tab clip\` or clipboard.mode="always")`,
+                queuedOnly: true,
+              };
+            }
+            if (this.lastOwnership.backend !== detected.backend) {
+              return {
+                status: "skipped_user_owns_clipboard",
+                clipboardStatus: "skipped_user_owns_clipboard",
+                backend: detected.backend,
+                changeTokenBefore,
+                changeTokenAfter: currentToken,
+                reason: `Prior tab clipboard ownership backend "${this.lastOwnership.backend}" differs from active backend "${detected.backend}"; failing closed in guard mode to preserve user clipboard`,
+                queuedOnly: true,
+              };
+            }
             if (
               this.lastOwnership.token === null ||
               currentToken !== this.lastOwnership.token
@@ -631,12 +650,27 @@ export class ClipboardManager {
             }
           }
         } else if (detected.ownershipCapability === "linux_owner_pid") {
-          // 5d. Linux selection-owner PID liveness check in guard mode
-          if (
-            this.config.mode === "guard" &&
-            this.lastOwnership &&
-            this.lastOwnership.backend === detected.backend
-          ) {
+          // 5d. Linux selection-owner PID liveness check in guard mode (fail closed when
+          // ownership is missing or recorded on a different backend).
+          if (this.config.mode === "guard") {
+            if (!this.lastOwnership) {
+              return {
+                status: "skipped_user_owns_clipboard",
+                clipboardStatus: "skipped_user_owns_clipboard",
+                backend: detected.backend,
+                reason: `No prior tab clipboard ownership recorded for ${detected.backend}; failing closed in guard mode to preserve user clipboard (use \`tab clip\` or clipboard.mode="always")`,
+                queuedOnly: true,
+              };
+            }
+            if (this.lastOwnership.backend !== detected.backend) {
+              return {
+                status: "skipped_user_owns_clipboard",
+                clipboardStatus: "skipped_user_owns_clipboard",
+                backend: detected.backend,
+                reason: `Prior tab clipboard ownership backend "${this.lastOwnership.backend}" differs from active backend "${detected.backend}"; failing closed in guard mode to preserve user clipboard`,
+                queuedOnly: true,
+              };
+            }
             if (this.lastOwnership.ownerPid === undefined || !this.deps.isOwnerProcessAlive) {
               return {
                 status: "skipped_user_owns_clipboard",
