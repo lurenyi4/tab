@@ -18,6 +18,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { stat as statFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  UNATTRIBUTED_PROJECT_KEY,
   collectObjectiveProjectState,
   createDefaultConfig,
   deriveProjectIdentity,
@@ -662,6 +663,7 @@ export class TabOrchestrator {
           let turnsToObserve: VisibleTurn[] = [];
           let usedIncremental = false;
           let parsedByteOffset = transcriptStat.size;
+          let cursorCwd: string | null = existingCursor?.cwd ?? null;
           let cursorModel: string | null = existingCursor?.model ?? session.model ?? null;
           let cursorProvider: string | null = existingCursor?.provider ?? session.provider ?? null;
 
@@ -677,6 +679,7 @@ export class TabOrchestrator {
               restoreCursorMetadata(existingCursor);
               const candidateDelta = await adapter.parseTranscript(session.transcriptPath, {
                 fromByteOffset: existingCursor.byteOffset,
+                ...(existingCursor.cwd ? { inheritedCwd: existingCursor.cwd } : {}),
               });
               if (!candidateDelta.compacted) {
                 parsedDelta = candidateDelta;
@@ -685,6 +688,7 @@ export class TabOrchestrator {
             }
 
             if (usedIncremental && parsedDelta && existingCursor) {
+              cursorCwd = parsedDelta.cwd ?? existingCursor.cwd ?? null;
               if (parsedDelta.model) {
                 cursorModel = parsedDelta.model;
                 if (!explicitSessionModel) session.model = parsedDelta.model;
@@ -706,6 +710,7 @@ export class TabOrchestrator {
               turnsToObserve = turnsToIngest;
             } else {
               const parsedTranscript = await adapter.parseTranscript(session.transcriptPath);
+              cursorCwd = parsedTranscript.cwd ?? null;
               if (parsedTranscript.model) {
                 cursorModel = parsedTranscript.model;
                 if (!explicitSessionModel) session.model = parsedTranscript.model;
@@ -747,13 +752,19 @@ export class TabOrchestrator {
             const sourceMessageId =
               latestUserTurn.recordId ??
               `user:${msgIndex}:${sha256(latestUserTurn.text).slice(0, 12)}`;
+            const latestUserProjectKey = latestUserTurn.projectUnattributed
+              ? UNATTRIBUTED_PROJECT_KEY
+              : (latestUserTurn.projectKey ?? session.projectKey);
+            const latestUserProjectRoot = latestUserTurn.projectUnattributed
+              ? ""
+              : (latestUserTurn.projectRoot ?? latestUserTurn.cwd ?? session.projectRoot);
 
             if (pendingPred) {
               calibrationOutcome = this.calibrator.observeNextUserTurn({
                 agent: session.agent,
                 sessionId: session.sessionId,
-                projectKey: session.projectKey,
-                projectRoot: session.projectRoot,
+                projectKey: latestUserProjectKey,
+                projectRoot: latestUserProjectRoot,
                 sourceMessageId,
                 messageIndex: msgIndex,
                 text: latestUserTurn.text,
@@ -774,8 +785,8 @@ export class TabOrchestrator {
               const ingestCheck = this.historyStore.ingestMessage({
                 agent: session.agent,
                 sessionId: session.sessionId,
-                projectKey: session.projectKey,
-                projectRoot: session.projectRoot,
+                projectKey: latestUserProjectKey,
+                projectRoot: latestUserProjectRoot,
                 sourceMessageId,
                 messageIndex: msgIndex,
                 role: "user",
@@ -818,6 +829,7 @@ export class TabOrchestrator {
               lastRecordId:
                 lastTurn?.recordId ?? (usedIncremental ? (existingCursor?.lastRecordId ?? null) : null),
               lastTurnCount: nextTurnCount,
+              cwd: cursorCwd,
               model: cursorModel ?? session.model ?? null,
               provider: cursorProvider ?? session.provider ?? null,
               contextUsedTokens: transcriptContextWindow?.usedTokens ?? null,
@@ -1744,10 +1756,16 @@ export function createPiRuntimeDeps(
           updatedAt: result.record.createdAt,
         };
         const statuslineState = readStatuslineStateFile(orchestrator.getPaths().statuslineStatePath);
+        const activeClipboard = statuslineState?.activeClipboard ?? null;
+        const clipboardOwnershipLive =
+          clipboardWritten &&
+          activeClipboard !== null &&
+          activeClipboard.predictionId === piSnapshot.predictionId;
         handle.ctx.ui.setStatus(
           "tab-intent",
           formatPiStatusline(piSnapshot, {
-            ...(statuslineState ? { activeClipboard: statuslineState.activeClipboard ?? null } : {}),
+            activeClipboard,
+            clipboardOwnershipLive,
           }),
         );
       }

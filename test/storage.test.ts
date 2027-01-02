@@ -65,7 +65,7 @@ test("SQLite + FTS5 schema migrations, CJK normalization, and project-isolated s
   const { dir, dbPath } = makeTempDb();
   const db = openTabDatabase(dbPath);
   try {
-    assert.equal(db.getSchemaVersion(), 6);
+    assert.equal(db.getSchemaVersion(), 7);
     assert.equal(normalizeForFts("帮我重构 auth middleware"), "帮 我 重 构 auth middleware");
     assert.ok(buildFtsQuery("重构 auth").includes('"重 构"'));
     assert.ok(buildFtsQuery("重构 auth").includes('"auth"'));
@@ -685,7 +685,7 @@ test("Concurrent multi-process openTabDatabase/migrate(), monotonic nextPredicti
 
     for (const r of results) {
       assert.equal(r.code, 0, `Concurrent openTabDatabase failed: ${r.stderr}`);
-      assert.equal(r.stdout.trim(), "6");
+      assert.equal(r.stdout.trim(), "7");
     }
 
     // 2. Monotonic cross-instance prediction sequences & exact >100-row telemetry breakdown

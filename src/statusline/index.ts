@@ -127,25 +127,27 @@ export function buildStatuslineReport(options: BuildStatuslineOptions = {}): Sta
     });
   }
 
+  const activeClipboard = lookup.activeClipboard ?? null;
   const hasMatchingOwnership = Boolean(
-    lookup.activeClipboard &&
+    activeClipboard &&
       lookup.snapshot &&
-      lookup.activeClipboard.predictionId === lookup.snapshot.predictionId,
+      activeClipboard.predictionId === lookup.snapshot.predictionId,
   );
-  const clipboardOwnershipLive = hasMatchingOwnership
+  const rawOwnershipLive = hasMatchingOwnership
     ? options.isClipboardOwnerLive
-      ? options.isClipboardOwnerLive(lookup.activeClipboard!)
-      : defaultCheckClipboardOwnerLive(lookup.activeClipboard!, {
+      ? options.isClipboardOwnerLive(activeClipboard!)
+      : defaultCheckClipboardOwnerLive(activeClipboard!, {
           env,
           clipboardDeps: options.clipboardDeps,
         })
-    : undefined;
+    : false;
+  const clipboardOwnershipLive = hasMatchingOwnership ? (rawOwnershipLive ?? false) : false;
 
   const viewModel = resolveStatuslineViewModel({
     host,
     snapshot: lookup.snapshot,
-    ...(lookup.activeClipboard !== undefined ? { activeClipboard: lookup.activeClipboard } : {}),
-    ...(clipboardOwnershipLive !== undefined ? { clipboardOwnershipLive } : {}),
+    activeClipboard,
+    clipboardOwnershipLive,
     platform: options.platform ?? process.platform,
     nowMs: options.nowMs ?? Date.now(),
     staleTtlMs: options.staleTtlMs ?? DEFAULT_STATUSLINE_TTL_MS,

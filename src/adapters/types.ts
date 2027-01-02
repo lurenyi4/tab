@@ -95,6 +95,11 @@ export interface TranscriptParseOptions {
    * starting at this offset instead of re-reading from byte 0.
    */
   fromByteOffset?: number;
+  /**
+   * Inherited `cwd` from an earlier full parse (e.g. stored on `transcript_cursors.cwd`)
+   * when performing an incremental read (`fromByteOffset > 0`) that skips line-0 headers.
+   */
+  inheritedCwd?: string;
 }
 
 export interface TranscriptParseResult {

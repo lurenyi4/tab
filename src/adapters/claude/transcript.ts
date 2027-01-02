@@ -346,7 +346,8 @@ export function parseClaudeTranscriptContent(
 
   // Locate latest `compact_boundary` system marker & extract metadata + deduplicated usage.
   let sessionId = fallbackSessionId;
-  let cwd: string | undefined;
+  const inheritedCwd = asNonEmptyString(options.inheritedCwd);
+  let cwd: string | undefined = inheritedCwd;
   let model: string | undefined;
   let lastRecordId: string | undefined;
   let lastPromptId: string | undefined;
@@ -415,7 +416,7 @@ export function parseClaudeTranscriptContent(
       projectRoot: identity.projectRoot,
     };
   };
-  let runningCwd: string | undefined;
+  let runningCwd: string | undefined = inheritedCwd;
 
   for (let i = 0; i < dedupOrder.length; i++) {
     const entry = dedupOrder[i]!;

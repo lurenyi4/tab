@@ -44,6 +44,7 @@ export interface TranscriptCursorRecord {
   byteOffset: number;
   lastRecordId: string | null;
   lastTurnCount: number;
+  cwd?: string | null;
   model?: string | null;
   provider?: string | null;
   contextUsedTokens?: number | null;
@@ -775,6 +776,7 @@ export class HistoryStore {
       byte_offset: number;
       last_record_id: string | null;
       last_turn_count: number;
+      cwd: string | null;
       model: string | null;
       provider: string | null;
       context_used_tokens: number | null;
@@ -793,6 +795,7 @@ export class HistoryStore {
       byteOffset: Number(row.byte_offset),
       lastRecordId: row.last_record_id,
       lastTurnCount: Number(row.last_turn_count),
+      cwd: row.cwd ?? null,
       model: row.model ?? null,
       provider: row.provider ?? null,
       contextUsedTokens:
@@ -813,15 +816,16 @@ export class HistoryStore {
     this.db.run(
       `INSERT INTO transcript_cursors (
          agent, session_id, transcript_path, file_size, byte_offset,
-         last_record_id, last_turn_count, model, provider,
+         last_record_id, last_turn_count, cwd, model, provider,
          context_used_tokens, context_max_tokens, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(agent, session_id) DO UPDATE SET
          transcript_path = excluded.transcript_path,
          file_size = excluded.file_size,
          byte_offset = excluded.byte_offset,
          last_record_id = excluded.last_record_id,
          last_turn_count = excluded.last_turn_count,
+         cwd = excluded.cwd,
          model = excluded.model,
          provider = excluded.provider,
          context_used_tokens = excluded.context_used_tokens,
@@ -835,6 +839,7 @@ export class HistoryStore {
         cursor.byteOffset,
         cursor.lastRecordId ?? null,
         cursor.lastTurnCount,
+        cursor.cwd ?? null,
         cursor.model ?? null,
         cursor.provider ?? null,
         cursor.contextUsedTokens ?? null,

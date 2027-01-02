@@ -265,18 +265,14 @@ export function resolveStatuslineViewModel(
   }
 
   // Truthful clipboard readiness gate: ONLY true when actually written, fresh,
-  // still the global active clipboard owner (when known), and live ownership has not been lost.
+  // verified as the global active clipboard owner, and live ownership is explicitly confirmed.
   const snapshotClaimsWritten =
     snapshot.clipboard.written === true && snapshot.clipboard.status === "written";
   const matchesActiveClipboard =
-    options.activeClipboard === undefined
-      ? true
-      : options.activeClipboard !== null &&
-        options.activeClipboard.predictionId === snapshot.predictionId;
-  const ownershipConfirmedLive =
-    options.clipboardOwnershipLive === undefined
-      ? true
-      : options.clipboardOwnershipLive === true;
+    options.activeClipboard !== null &&
+    options.activeClipboard !== undefined &&
+    options.activeClipboard.predictionId === snapshot.predictionId;
+  const ownershipConfirmedLive = options.clipboardOwnershipLive === true;
   const clipboardReady = snapshotClaimsWritten && matchesActiveClipboard && ownershipConfirmedLive;
 
   if (clipboardReady) {

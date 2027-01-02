@@ -181,7 +181,11 @@ export async function parseCodexTranscript(
   const warnings: string[] = [];
   const afterLastCompaction = options.afterLastCompaction ?? true;
   let sessionId = extractSessionIdFromFilename(transcriptPath);
-  let cwd: string | undefined;
+  const inheritedCwd =
+    typeof options.inheritedCwd === "string" && options.inheritedCwd.trim()
+      ? options.inheritedCwd.trim()
+      : undefined;
+  let cwd: string | undefined = inheritedCwd;
   let model: string | undefined;
   let lastRecordId: string | undefined;
 
@@ -295,7 +299,7 @@ export async function parseCodexTranscript(
     afterLastCompaction && compacted ? lastCompactionLineIdx + 1 : 0;
 
   const buckets: RawTurnBucket[] = [];
-  let activeCwd: string | undefined;
+  let activeCwd: string | undefined = inheritedCwd;
   for (let idx = 0; idx < startOffset; idx++) {
     const pre = parsedLines[idx]?.obj;
     const prePayload = pre && isRecord(pre.payload) ? pre.payload : undefined;

@@ -497,6 +497,13 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE transcript_cursors ADD COLUMN context_max_tokens INTEGER;
     `,
   },
+  {
+    version: 7,
+    name: "transcript_cursor_cwd_column",
+    sql: `
+      ALTER TABLE transcript_cursors ADD COLUMN cwd TEXT;
+    `,
+  },
 ];
 
 export class TabDatabase {

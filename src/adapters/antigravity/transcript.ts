@@ -241,8 +241,9 @@ export function parseAntigravityTranscriptContent(
 
   const allEntries: ParsedEntry[] = [];
   let totalRecordsParsed = 0;
-  let cwd: string | undefined;
-  let runningCwd: string | undefined;
+  const inheritedCwd = normalizeAntigravityWorkspacePath(options.inheritedCwd);
+  let cwd: string | undefined = inheritedCwd;
+  let runningCwd: string | undefined = inheritedCwd;
   let runningCwdAmbiguous = false;
   let model: string | undefined;
   let lastStepIndex: number | undefined;
@@ -480,6 +481,21 @@ export async function parseAntigravityTranscript(
     );
     if (historyWorkspace) {
       result.cwd = historyWorkspace;
+      const identity = deriveProjectIdentity(historyWorkspace);
+      const backfillTurn = (turn: VisibleTurn): VisibleTurn => {
+        if (!turn.projectUnattributed) return turn;
+        const { projectUnattributed: _ignored, ...rest } = turn;
+        return {
+          ...rest,
+          cwd: identity.cwd,
+          projectKey: identity.projectKey,
+          projectRoot: identity.projectRoot,
+        };
+      };
+      result.turns = result.turns.map(backfillTurn);
+      if (result.initialGoal) {
+        result.initialGoal = backfillTurn(result.initialGoal);
+      }
     }
   }
 

@@ -610,7 +610,7 @@ export function readStatuslineSnapshot(
   query: StatuslineLookupQuery = {},
 ): StatuslineLookupResult {
   const state = readStatuslineStateFile(paths.statuslineStatePath);
-  const activeClipboard = state ? (state.activeClipboard ?? null) : undefined;
+  const activeClipboard = state ? (state.activeClipboard ?? null) : null;
 
   if (state) {
     if (query.sessionId) {
@@ -648,13 +648,13 @@ export function readStatuslineSnapshot(
     return {
       snapshot: fromDb,
       source: "sqlite_readonly",
-      ...(activeClipboard !== undefined ? { activeClipboard } : {}),
+      activeClipboard,
     };
   }
 
   return {
     snapshot: null,
     source: "none",
-    ...(activeClipboard !== undefined ? { activeClipboard } : {}),
+    activeClipboard,
   };
 }

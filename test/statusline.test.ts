@@ -239,7 +239,19 @@ describe("statusline: truthful states, paste hints, sanitization & truncation", 
       ["linux", "Ctrl+Shift+V"],
       ["win32", "Ctrl+V"],
     ] as const) {
-      const vm = resolveStatuslineViewModel({ host: null, snapshot: snap, platform, nowMs });
+      const vm = resolveStatuslineViewModel({
+        host: null,
+        snapshot: snap,
+        activeClipboard: {
+          predictionId: snap.predictionId,
+          sessionId: snap.sessionId,
+          backend: "pbcopy",
+          writtenAt: snap.createdAt,
+        },
+        clipboardOwnershipLive: true,
+        platform,
+        nowMs,
+      });
       assert.equal(vm.state, "clipboard_ready");
       assert.equal(vm.clipboardReady, true);
       assert.equal(vm.pasteShortcut, shortcut);
@@ -496,9 +508,10 @@ describe("statusline: CLI `tab statusline`, fast state lookup & SQLite read-only
       platform: "linux",
     });
     assert.equal(sqlReport.snapshotSource, "sqlite_readonly");
-    assert.equal(sqlReport.viewModel.clipboardReady, true);
+    assert.equal(sqlReport.viewModel.clipboardReady, false);
+    assert.equal(sqlReport.viewModel.state, "queued");
     assert.equal(sqlReport.viewModel.kvCacheHitRate, 0.8);
-    assert.ok(sqlReport.text.includes("Ctrl+Shift+V to paste"));
+    assert.ok(!sqlReport.text.includes("to paste"));
   });
 });
 
@@ -893,6 +906,13 @@ describe("statusline: responsive width truncation, freshness indicator, stalled-
         },
       },
       snapshot: snap,
+      activeClipboard: {
+        predictionId: snap.predictionId,
+        sessionId: snap.sessionId,
+        backend: "pbcopy",
+        writtenAt: snap.createdAt,
+      },
+      clipboardOwnershipLive: true,
       platform: "darwin",
       nowMs,
     });

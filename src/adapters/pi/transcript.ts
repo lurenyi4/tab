@@ -163,7 +163,11 @@ export async function parsePiTranscript(
   const warnings: string[] = [];
   const afterLastCompaction = options.afterLastCompaction ?? true;
   let sessionId = extractSessionIdFromFilename(transcriptPath);
-  let cwd: string | undefined;
+  const inheritedCwd =
+    typeof options.inheritedCwd === "string" && options.inheritedCwd.trim()
+      ? options.inheritedCwd.trim()
+      : undefined;
+  let cwd: string | undefined = inheritedCwd;
   let model: string | undefined;
   let provider: string | undefined;
 
@@ -321,6 +325,7 @@ export async function parsePiTranscript(
   for (const entry of selectedEntries) {
     if (typeof entry.raw.cwd === "string" && entry.raw.cwd.trim()) {
       activeCwd = entry.raw.cwd.trim();
+      cwd = activeCwd;
     }
     // Strictly ignore `custom_message`, `custom`, `usage`, `label`, `session_info`,
     // `compaction`, `branch_summary`, `context_edit`, `model_change`, `thinking_level_change`.
